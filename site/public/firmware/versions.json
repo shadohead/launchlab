@@ -1,7 +1,12 @@
 {
-  "latest": "0.20.10",
-  "beta": "0.21.0",
+  "latest": "0.21.0",
+  "beta": null,
   "releases": [
+    {
+      "version": "0.21.0",
+      "catalog": "firmware/0.21.0/catalog.json",
+      "channel": "stable"
+    },
     {
       "version": "0.20.10",
       "catalog": "firmware/0.20.10/catalog.json",
@@ -104,11 +109,6 @@
     }
   ],
   "betaReleases": [
-    {
-      "version": "0.21.0",
-      "catalog": "firmware/0.21.0/catalog.json",
-      "channel": "beta"
-    },
     {
       "version": "0.20.11",
       "catalog": "firmware/0.20.11/catalog.json",
