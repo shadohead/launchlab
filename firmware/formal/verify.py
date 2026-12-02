@@ -13,7 +13,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-TLC_SHA256 = 'fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713'
+TLC_SHA256 = '71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7'
 THEOREMS = {
     'wrapped_difference_eq_gap_mod', 'wrapped_difference_recovers_gap', 'after_recovers_delta',
     'true_times_recover_gap', 'no_recovery_at_or_past_full_wrap', 'full_wrap_is_invisible',

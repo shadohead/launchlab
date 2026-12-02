@@ -10,7 +10,7 @@ The abstract model assumes truthful button samples, durable acknowledged storage
 
 ## Run before pushing
 
-With JDK and a C++17 compiler installed, set `LAUNCHLAB_TLC_JAR` to the [official TLC jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) with SHA-256 `fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713`. Set `LAUNCHLAB_LEAN` to the matching [Lean 4.30.0](https://github.com/leanprover/lean4/releases/tag/v4.30.0) executable if it is not already on PATH. Optionally set `LAUNCHLAB_JAVA` to an explicit Java path and `CXX=clang++` to match GitHub CI. Then:
+With JDK and a C++17 compiler installed, set `LAUNCHLAB_TLC_JAR` to the [official TLC jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) with SHA-256 `71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7`. Set `LAUNCHLAB_LEAN` to the matching [Lean 4.30.0](https://github.com/leanprover/lean4/releases/tag/v4.30.0) executable if it is not already on PATH. Optionally set `LAUNCHLAB_JAVA` to an explicit Java path and `CXX=clang++` to match GitHub CI. Then:
 
 ```sh
 python3 firmware/formal/verify.py

@@ -24,9 +24,9 @@ fetch() {
   fi
   mv "$tmp/asset" "$path"
 }
-fetch "$root/tla2tools.jar" fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713 \
+fetch "$root/tla2tools.jar" 71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7 \
   https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
-  https://api.github.com/repos/tlaplus/tlaplus/releases/assets/768714348
+  https://api.github.com/repos/tlaplus/tlaplus/releases/assets/819078360
 fetch "$root/lean-4.30.0-linux.tar.zst" 4dad74141c2c119ca1aa626656be83b8e14238afba97271fd7bf1eb3f081b319 \
   https://github.com/leanprover/lean4/releases/download/v4.30.0/lean-4.30.0-linux.tar.zst \
   https://api.github.com/repos/leanprover/lean4/releases/assets/430245352
