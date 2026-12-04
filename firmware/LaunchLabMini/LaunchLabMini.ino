@@ -92,11 +92,11 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "firmware_version.h"
 #if LAUNCHLAB_HIL
 // Test-only hardware-in-the-loop build; never a release. See tools/hil.
-static constexpr char VERSION[] = "0.21.0-sticks3-songs-hil-pm";
+static constexpr char VERSION[] = "0.21.1-sticks3-songs-hil-pm";
 #elif LAUNCHLAB_CPU_PM
-static constexpr char VERSION[] = "0.21.0-sticks3-songs-pm";
+static constexpr char VERSION[] = "0.21.1-sticks3-songs-pm";
 #else
-static constexpr char VERSION[] = "0.21.0-sticks3-songs";
+static constexpr char VERSION[] = "0.21.1-sticks3-songs";
 #endif
 static_assert(sizeof(VERSION)<=DeviceBackup::RUNTIME_BYTES,"Runtime must fit the USB backup header");
 #ifndef LAUNCHLAB_CPU_MHZ
@@ -1013,7 +1013,7 @@ LOOP_HELPER static void draw(const Snapshot &s) {
   const Battle::Rival *battleRival=BattleFeed::cardShown()?battle.rival(rivals):nullptr;
   const auto battleCard=battleRival?battle.view():Battle::Session::View::None;
   if(!tournamentMode && diagnostics)
-    ScreensUI::diagnosticsHeader(view,colors,newSessionAt && millis()-newSessionAt<1500,s.stateName(),s.ready && !s.signalFault);
+    ScreensUI::diagnosticsHeader(view,colors,newSessionAt && millis()-newSessionAt<1500,s.statusName(),s.ready && !s.signalFault && !s.tooSlow());
   view.setTextColor(colors.text,colors.background);
   if(tournamentMode) {
     ScreensUI::tournament(view,colors,s.ready && !s.signalFault,tournamentView==TournamentView::RecordingOnly,s.valid,s.resultRpm);
@@ -1045,7 +1045,7 @@ LOOP_HELPER static void draw(const Snapshot &s) {
         const auto plot=analysisResults.plot(analysis);
         if(analysis.results())AnalysisResultUI::draw(view,analysis,analysisResults.details(),analysisResults.busy(),analysisResults.failed(),colors);
         else AnalysisUI::draw(view,analysis,esp_timer_get_time(),micListener.trace(),micPageState(),latestMotion,
-          motionPending,visibleDisplayFlipped(),colors,latestCurve,s.stateName(),s.ready && !s.signalFault,cacheAnalysis?&analysisCache:nullptr,
+          motionPending,visibleDisplayFlipped(),colors,latestCurve,s.statusName(),s.ready && !s.signalFault && !s.tooSlow(),cacheAnalysis?&analysisCache:nullptr,
           plot.fit,plot.input,plot.curve,analysisResults.busy(),analysisResults.forecast(analysis.number()).seconds,analysisCapturePending());
         break;
       }
@@ -1116,8 +1116,8 @@ LOOP_HELPER static void draw(const Snapshot &s) {
   } else {
     const bool sessionNotice=newSessionAt && millis()-newSessionAt<1500 &&
       s.ready && !s.signalFault && !s.suspended && s.phase==AnalogTachometer::Phase::Ready;
-    const char *status=sessionNotice?"New session ready":s.stateName();
-    const auto tone=sessionNotice?ScreensUI::Tone::Text:s.ready && !s.signalFault?ScreensUI::Tone::Ready:ScreensUI::Tone::Warning;
+    const char *status=sessionNotice?"New session ready":s.statusName();
+    const auto tone=sessionNotice?ScreensUI::Tone::Text:s.ready && !s.signalFault && !s.tooSlow()?ScreensUI::Tone::Ready:ScreensUI::Tone::Warning;
     // An open battle shows both launches where the RPM readout is; the status
     // and the level stay, for the next launch.
     if(battleCard==Battle::Session::View::Versus)BattleUI::versus(view,colors,status,tone,*battleRival);
@@ -2467,11 +2467,20 @@ LOOP_HELPER static void saveRivals(uint32_t now,const Snapshot &s) {
 // celebrates as in the loop. True: a new pull was taken.
 LOOP_HELPER static bool routeEvent(const Snapshot &event,uint32_t now,bool celebrate) {
   bool taken=false;
-  // A result Min RPM kept back: no new revision, only its USB line.
+  // A result Min RPM kept back: no new revision, only its USB line. It is
+  // still the next pull, so it ends the last pull's recap as a counted one
+  // would: Main's status line then says TOO SLOW while the detector rearms
+  // (0.21.1). Through 0.21.0 a pull kept back during the recap's 5 s showed
+  // nothing at all.
   if(event.belowMin!=lastBelowMin) {
+    const bool another=event.belowMin>lastBelowMin;
     lastBelowMin=event.belowMin;
     Serial.printf("LAUNCH_BELOW_MIN rpm=%.1f min_rpm=%.0f count=%lu t_us=%llu\n",event.belowMinRpm,event.minRpm,
       (unsigned long)event.belowMin,(unsigned long long)event.detectorUs);
+    if(another && launchFeedback.shown() && !tournamentMode && !historyPage && !diagnostics) {
+      launchFeedback.clear();dirty=true;
+      Serial.printf("MAIN_FEEDBACK shown=0 reason=below_min t_ms=%lu\n",(unsigned long)now);
+    }
   }
   if(event.revision!=lastRevision) {
     lastRevision=event.revision;

@@ -68,9 +68,11 @@ struct UserSettings {
   // Controls::BATTERY_ICON_DEFAULT).
   bool batteryIcon=true;
   // 0.21.0: Min RPM's step count (min_rpm.h) in a ninth byte, present only
-  // when it is not the 4,000 rpm default: a backup with the default is byte
-  // for byte as before, and firmware before 0.21.0 refuses one without it
-  // (the section's length) before writing anything.
+  // when it is not the default (3,000 rpm from 0.21.1, 4,000 in 0.21.0): a
+  // backup with the default is byte for byte as before, so a unit that never
+  // chose takes the default of the firmware it is restored on, and firmware
+  // before 0.21.0 refuses one with the byte (the section's length) before
+  // writing anything.
   uint8_t minRpmSteps=MinRpm::DEFAULT_STEPS;
 };
 

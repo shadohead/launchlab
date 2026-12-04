@@ -31,7 +31,7 @@ struct Look {
 };
 struct Screen {const char *id;const char *title;};
 inline constexpr Screen SCREENS[]={
-  {"main","Main"},{"main-tilted","Main, tilted"},{"main-idle","Main, new session"},{"main-charging","Main, charging"},{"main-idle-charging","Main, new session, charging"},
+  {"main","Main"},{"main-tilted","Main, tilted"},{"main-idle","Main, new session"},{"main-too-slow","Main, a pull below Min RPM"},{"main-charging","Main, charging"},{"main-idle-charging","Main, new session, charging"},
   {"recap","Recap"},{"recap-best","Recap, new best (Orbit)"},{"recap-flames","Best: Flames"},{"recap-sparkles","Best: Sparkles"},
   {"recap-shockwave","Best: Shockwave"},{"recap-lightning","Best: Lightning"},{"recap-slash","Best: Slash"},
   {"recap-milestone","Recap, 12K milestone (Flames)"},{"recap-demo","Recap demo"},{"recap-capturing","Recap, capturing"},
@@ -347,9 +347,10 @@ inline void draw(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip)
         BestEffectUI::Renderer::Anchor(),c.background);
     }
   } else if(main) {
-    const bool tilted=is("main-tilted"),idle=is("main-idle") || is("main-idle-charging");
-    ScreensUI::live(g,c,idle?"New session ready":tilted?"Settling":"Ready",
-      idle?ScreensUI::Tone::Text:tilted?ScreensUI::Tone::Warning:ScreensUI::Tone::Ready,!tilted,idle?12345:6512);
+    const bool tilted=is("main-tilted"),idle=is("main-idle") || is("main-idle-charging"),slow=is("main-too-slow");
+    // A pull Min RPM kept back: the earlier result stays while it rearms.
+    ScreensUI::live(g,c,idle?"New session ready":tilted?"Settling":slow?"TOO SLOW":"Ready",
+      idle?ScreensUI::Tone::Text:tilted || slow?ScreensUI::Tone::Warning:ScreensUI::Tone::Ready,!tilted,idle?12345:6512);
     StickS3Level::Reading level;
     if(tilted)level={StickS3Level::State::Valid,7.5f,.8f,.4f};
     else if(!idle)level={StickS3Level::State::Valid,1.4f,.2f,-.35f};

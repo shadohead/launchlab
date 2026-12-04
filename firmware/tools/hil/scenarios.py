@@ -339,8 +339,10 @@ def pull_during_power_log_save(rig, delays_ms=(-100, 0, 150, 280, 450)):
 
 SHAKE_ROW, SLEEP_ROW = 10, 0  # Controls::Setting::ShakeWake and Sleep (0.20.2)
 # Controls::Setting::MinRpm (0.21.0): its value is rpm / 500. The scenarios
-# assume 1,000 rpm, the detector's own floor (preflight); min_rpm checks 4,000.
-MIN_RPM_ROW, MIN_RPM_OFF, MIN_RPM_DEFAULT = 15, 2, 8
+# assume 1,000 rpm, the detector's own floor (preflight); min_rpm checks the
+# default, 3,000 from 0.21.1 (4,000 in 0.21.0).
+MIN_RPM_ROW, MIN_RPM_OFF, MIN_RPM_DEFAULT = 15, 2, 6
+MIN_RPM_DEFAULT_TEXT = str(MIN_RPM_DEFAULT * 500)
 
 
 def preflight(rig):
@@ -352,8 +354,8 @@ def preflight(rig):
     gate's first HIL all failed 54 wear_check checks on it). Bluetooth On, which
     the owner's unit may have from 0.20.9, is turned Off first, with the restart
     that applies it: the scenarios assume it Off and turn it on themselves.
-    Min RPM goes to 1,000 rpm, the detector's own floor (0.21.0): its 4,000 rpm
-    default would keep back the slower pulls many scenarios measure (min_rpm
+    Min RPM goes to 1,000 rpm, the detector's own floor (0.21.0): its 3,000 rpm
+    default (4,000 in 0.21.0) would keep back the slower pulls many scenarios measure (min_rpm
     checks the default). Returns what it found, for run.json."""
     d = rig.dev
     bluetooth = d.status().get('BLE_STATUS', {}).get('started')
@@ -1721,6 +1723,8 @@ def restarted(rig, start, before):
     the new boot, then track it as the current one; THEME_NOTICE lines since `start`."""
     d = rig.dev
     boot = d.wait('HIL_BOOT', 5, since=start)
+    # Whether this boot's own lines (HIL_BOOT and the notices before it) were lost.
+    rig.boot_lines_lost = boot is None
     if boot is None:
         # A reset can leave the USB link silent (2026-10-22): reopen the port and
         # ask for the new boot's id instead of waiting for its lost HIL_BOOT.
@@ -1738,6 +1742,30 @@ def restarted(rig, start, before):
     rig.scenario['start_line'] = d.mark()
     settle(rig)
     return [l.text for l in d.since(start) if l.text.startswith('THEME_NOTICE')]
+
+
+def snapped_before(d, start, prefix):
+    """Whether the last screen snapshot since line `start` shows the screen from
+    before the first line starting with `prefix`. The device sends the frame it
+    had when it printed the SNAP header, and its loop draws nothing more until
+    the 64,800 bytes are out; at USB speed they can outlast a second, so a line
+    printed meanwhile arrives after the frame (0.21.1 gate, 2026-12-03: SNAP
+    110 ms after the kept-back pull, READY 970 ms after it, a TOO SLOW frame)."""
+    lines = d.since(start)
+    header = next((line for line in reversed(lines) if line.text.startswith('SNAP ')), None)
+    return header is not None and not any(line.text.startswith(prefix) for line in lines if line.index < header.index)
+
+
+def check_boot_notice(rig, name, notices, want):
+    """A notice the boot prints once, from the restart `restarted` just tracked.
+    Boot lines before the port reopened can be lost: when the boot's HIL_BOOT was
+    lost too, a missing notice is noted, not failed (the 0.21.1 gate's effect_set,
+    2026-12-03). A wrong notice, or none from a boot whose lines arrived, fails;
+    the scenario's state checks decide whether the boot took the record as damaged."""
+    if not notices and getattr(rig, 'boot_lines_lost', False):
+        rig.note(f'{name}: not seen, the boot\'s lines were lost with the USB link')
+        return
+    rig.check(name, any(want in n for n in notices), str(notices))
 
 
 def effect_preview(rig, digit):
@@ -1825,7 +1853,7 @@ def custom_themes(rig):
     time.sleep(1.5)
     rig.check('corrupt record written', rig.dev.hil('themecorrupt', expect='HIL_OK').f.get('ok') == '1')
     notices = reboot(rig)
-    rig.check('corrupt record: boot notice', any('invalid_record_retained' in n for n in notices), str(notices))
+    check_boot_notice(rig, 'corrupt record: boot notice', notices, 'invalid_record_retained')
     header, slots = theme_list(rig)
     rig.check('corrupt record: unreadable, default shown', header.get('store') == 'unreadable' and header.get('showing') == '0'
               and header.get('selected') == str(theme_id), str(header))
@@ -2092,7 +2120,7 @@ def rpm_milestones(rig):
     start = d.mark()
     reboot(rig)
     notices = [l.text for l in d.since(start) if l.text.startswith('MILESTONE_NOTICE')]
-    rig.check('damaged record: boot notice', any('invalid_record_using_defaults' in n for n in notices), str(notices))
+    check_boot_notice(rig, 'damaged record: boot notice', notices, 'invalid_record_using_defaults')
     header, rows = milestone_list(rig)
     rig.check('damaged record: defaults shown', header.get('store') == 'damaged' and header.get('mode') == milestones.DEFAULT_MODE
               and rows == milestones.DEFAULTS, str((header, rows)))
@@ -2242,7 +2270,7 @@ def effect_set(rig):
     start = d.mark()
     reboot(rig)
     notices = [l.text for l in d.since(start) if l.text.startswith('EFFECT_SET_NOTICE')]
-    rig.check('damaged record: boot notice', any('invalid_record_using_defaults' in n for n in notices), str(notices))
+    check_boot_notice(rig, 'damaged record: boot notice', notices, 'invalid_record_using_defaults')
     offered, store, default, header = effect_set_state(rig)
     rig.check('damaged record: the default set offered', offered == milestones.DEFAULT_EFFECT_SET and store == 'damaged' and default == '1', str(header))
     check_cycle(rig, 'damaged record', milestones.DEFAULT_EFFECT_SET)
@@ -2376,7 +2404,10 @@ def nvs_tight(rig, delays_ms=(-150, 0, 100, 250, 380)):
     for value in (0, 1):
         start = d.mark()
         line = d.hil(f'set {SHAKE_ROW} {value}', expect='HIL_SET', timeout=6)
-        save = d.wait('SETTINGS_SAVE', 3, since=start)
+        # The tag exactly: a prefix also matches SETTINGS_SAVE_STATUS, and the
+        # 0.21.1 gate's first run read a status block printed just before the
+        # save (saved=0x400 was in the log) as no save.
+        save = d.wait(lambda l: l.tag == 'SETTINGS_SAVE', 3, since=start)
         rig.check(f'Shake to wake {"Off" if value == 0 else "On"} saved at the edge',
                   line is not None and line.f.get('error') == '0' and save is not None and int(save.f.get('saved', '0'), 16) & 0x400,
                   f"{line.text if line else 'none'} | {save.text if save else 'no SETTINGS_SAVE'}")
@@ -2484,7 +2515,7 @@ def nvs_erased(rig):
     def power_boots():
         start = d.mark()
         d.write('P')
-        line = d.wait('POWER_LOG', 4, since=start)
+        line = d.wait(lambda l: l.tag == 'POWER_LOG', 4, since=start)  # not POWER_LOG_NOTICE
         return int(number(line.f.get('boots'), -1)) if line else -1
 
     def mirror(refused=False):
@@ -2777,9 +2808,20 @@ def loaded_effects(rig):
 
 
 def cut_boot(rig, start):
-    """After a simulated power cut: wait for the new boot and track it as the current one."""
+    """After a simulated power cut or a restore's own restart: wait for the new
+    boot and track it as the current one."""
     d = rig.dev
+    before = rig.boot_id
     boot = d.wait('HIL_BOOT', 30, since=start)
+    rig.boot_lines_lost = boot is None
+    if boot is None:
+        # As in restarted(): a reset can leave the USB link silent (0.21.1 gate,
+        # 2026-12-03: the ROM banner, then nothing for 40 s after a restore).
+        # Reopen the port and ask for the new boot's id.
+        reopened = d.reopen()
+        status = rig.hil_boot() if reopened else {}
+        rig.note(f'power cut: no HIL_BOOT in 30 s, port reopened={reopened} boot_id={status.get("boot_id")}')
+        boot = status if status.get('boot_id') not in (None, before) else None
     rig.check('power cut: the unit restarted', boot is not None)
     time.sleep(1.5)
     rig.boot_id = rig.hil_boot().get('boot_id')
@@ -4550,16 +4592,18 @@ def mic_page(rig):
 
 
 def min_rpm(rig):
-    """Min RPM (0.21.0) at its 4,000 rpm default. One optical channel cannot
+    """Min RPM (0.21.0) at its default, 3,000 rpm from 0.21.1. One optical channel cannot
     tell a pull from the string fed back into the launcher (owner captures,
     2026-10-27: 3,515-3,991 rpm), so a result slower than the floor is
     measured but never published.
 
-    1. A slow pull out, the string held, then let go: a 3,600 rpm retraction
-       (signals.retraction). LAUNCH_BELOW_MIN, no LAUNCH_RESULT or
+    1. A slow pull out, the string held, then let go: a retraction
+       (signals.retraction; 2,600 rpm under the 3,000 default). LAUNCH_BELOW_MIN, no LAUNCH_RESULT or
        HISTORY_ADDED; the launch count and the result shown stay.
     2. A 6,000 rpm pull: measured and recorded as the next launch.
-    3. A 3,800 rpm pull is kept back the same way; RPM_STATUS counts both.
+    3. A 2,800 rpm pull is kept back the same way, and while the detector
+       rearms after it the status line says TOO SLOW (0.21.1), not REARM;
+       RPM_STATUS counts both.
     4. String wear check measures retractions: its page takes every result.
     5. At 1,000 rpm (preflight's) the same retraction is measured again.
     Leaves Min RPM at 1,000 rpm."""
@@ -4567,29 +4611,64 @@ def min_rpm(rig):
     d = rig.dev
     try:
         line = d.hil(f'set {MIN_RPM_ROW} {MIN_RPM_DEFAULT}', expect='HIL_SET', timeout=8)
-        rig.check('Min RPM 4000 applies', line is not None and line.f.get('error') == '0', line.text if line else 'none')
+        rig.check(f'Min RPM {MIN_RPM_DEFAULT_TEXT} applies', line is not None and line.f.get('error') == '0', line.text if line else 'none')
         d.hil('home')
         settle(rig, 1.5)
         before = d.status().get('RPM_STATUS', {})
-        rig.check('RPM_STATUS reports Min RPM 4000', before.get('min_rpm') == '4000', str(before))
+        rig.check(f'RPM_STATUS reports Min RPM {MIN_RPM_DEFAULT_TEXT}', before.get('min_rpm') == MIN_RPM_DEFAULT_TEXT, str(before))
         hidden = int(before.get('below_min', '0'))
 
-        def kept_back(optical, motion, count):
+        # Main's status line: the top rows left of the battery icon, drawn
+        # without antialiasing in the default theme's colours (palette.h).
+        WARNING, READY_GREEN = 0xfda0, 0x07e0
+
+        def status_pixels(snap, color):
+            return sum(1 for y in range(25) for x in range(105)
+                       if (snap.data[(y * snap.width + x) * 2] << 8 | snap.data[(y * snap.width + x) * 2 + 1]) == color)
+
+        def kept_back(optical, motion, count, screen=False):
             start = d.mark()
-            r = rig.pull(optical, motion, expect_launch=False)
-            line = d.wait('LAUNCH_BELOW_MIN', 2.0, since=start)
-            rig.check(f'{optical.label}: kept back (LAUNCH_BELOW_MIN)', line is not None and line.f.get('min_rpm') == '4000' and
-                      line.f.get('count') == str(count), line.text if line else 'none')
+            r = rig.pull(optical, motion, expect_launch=False, until='LAUNCH_BELOW_MIN')
+            # The screen at once: the detector rearms for a quiet second after it.
+            snap = d.snapshot() if screen and r.until is not None else None
+            line = r.until
+            rig.check(f'{optical.label}: kept back (LAUNCH_BELOW_MIN)', line is not None and line.get('min_rpm') == MIN_RPM_DEFAULT_TEXT and
+                      line.get('count') == str(count), str(line))
             if line is not None:
-                rpm = number(line.f.get('rpm'), 0)
+                rpm = number(line.get('rpm'), 0)
                 rig.check(f'{optical.label}: measured at its own speed', abs(rpm - optical.expected_rpm) / optical.expected_rpm <= 0.05,
                           f'{rpm:.0f} vs {optical.expected_rpm:.0f}')
-            rig.check(f'{optical.label}: no result and no record', r.launch is None and not d.since(start, 'HISTORY_ADDED'),
-                      str(r.launch))
+            # The rest of the pull's window, as for any pull that is not counted.
+            late = d.wait('LAUNCH_RESULT', optical.duration_ms / 1000 + 4.0, since=start)
+            rig.check(f'{optical.label}: no result and no record', late is None and not d.since(start, 'HISTORY_ADDED'),
+                      late.text if late else '')
+            if screen:
+                # 0.21.1: the status line says TOO SLOW in the warning colour
+                # while it rearms, where 0.21.0 showed REARM in the ready
+                # colour, then READY as if the pull had not been seen.
+                rearming = snap is not None and snapped_before(d, start, 'RPM_STATE state=READY')
+                rig.check(f'{optical.label}: screen caught while it rearms', rearming, 'snapshot missing or after READY')
+                if snap is not None:
+                    path = Path(rig.out) / 'min_rpm_too_slow.png'
+                    snap.write_png(path)
+                    rig.scenario.setdefault('screens', []).append(str(path))
+                time.sleep(1.0)
+                ready = d.snapshot()
+                rig.screenshot('min_rpm_ready_after')
+                # The smoke of 2026-12-02 photographed the last pull's recap
+                # here (a frame merely unlike READY passed): the status line
+                # itself must be in the warning colour, then READY's green.
+                if snap is not None and ready is not None:
+                    slow_warning, slow_green = status_pixels(snap, WARNING), status_pixels(snap, READY_GREEN)
+                    ready_green = status_pixels(ready, READY_GREEN)
+                    rig.check(f'{optical.label}: Main says TOO SLOW in the warning colour while it rearms',
+                              slow_warning >= 30 and slow_green == 0,
+                              f'status line: {slow_warning} warning px, {slow_green} ready px')
+                    rig.check(f'{optical.label}: then READY in green', ready_green >= 30, f'status line: {ready_green} ready px')
             return r
 
         # 1. The string fed back in after a hold.
-        kept_back(signals.retraction(3600, extend_rpm=600, label='3600 rpm retraction after a hold'), None, hidden + 1)
+        kept_back(signals.retraction(2600, extend_rpm=600, label='2600 rpm retraction after a hold'), None, hidden + 1)
         time.sleep(1.5)
         after = d.status().get('RPM_STATUS', {})
         rig.check('the launch count and the result shown stay', after.get('launches') == before.get('launches') and
@@ -4600,8 +4679,11 @@ def min_rpm(rig):
         rig.check('it is the next launch', r.launch is not None and int(r.launch.get('launches', 0)) == int(before.get('launches', 0)) + 1,
                   str(r.launch))
         time.sleep(1.5)
-        # 3. A pull slower than the floor goes the same way.
-        kept_back(signals.standard_pull(3800, label='3800 rpm pull'), signals.launch_motion(seed=84), hidden + 2)
+        # 3. A pull slower than the floor goes the same way. It comes while
+        # the 6,000 rpm pull's recap still shows (5 s): it ends the recap.
+        mark = d.mark()
+        kept_back(signals.standard_pull(2800, label='2800 rpm pull'), signals.launch_motion(seed=84), hidden + 2, screen=True)
+        rig.check('the kept-back pull ended the last recap', bool(d.since(mark, 'MAIN_FEEDBACK shown=0 reason=below_min')))
         time.sleep(1.5)
         status = d.status().get('RPM_STATUS', {})
         rig.check('RPM_STATUS counts both', status.get('below_min') == str(hidden + 2) and status.get('peak_rpm', '0')[:2] == '60', str(status))
@@ -4615,15 +4697,15 @@ def min_rpm(rig):
         rig.check('String wear check sets no floor', page == WEAR_PAGE and status.get('min_rpm') == '0', f'page={page} {status}')
         d.hil('home')
         time.sleep(0.5)
-        rig.check('leaving it restores Min RPM', d.status().get('RPM_STATUS', {}).get('min_rpm') == '4000')
+        rig.check('leaving it restores Min RPM', d.status().get('RPM_STATUS', {}).get('min_rpm') == MIN_RPM_DEFAULT_TEXT)
     finally:
         line = d.hil(f'set {MIN_RPM_ROW} {MIN_RPM_OFF}', expect='HIL_SET', timeout=8)
         d.hil('home')
     rig.check('Min RPM back at 1000', line is not None and line.f.get('error') == '0', line.text if line else 'none')
     # 5. The same retraction at 1,000 rpm: measured, as through 0.20.11.
     settle(rig, 1.5)
-    r = rig.pull(signals.retraction(3600, extend_rpm=600, label='3600 rpm retraction at Min RPM 1000'), None)
-    rig.check('at 1000 the retraction is measured', r.valid and abs(r.rpm - 3600) / 3600 <= 0.05, r.summary() if r.launch else 'no result')
+    r = rig.pull(signals.retraction(2600, extend_rpm=600, label='2600 rpm retraction at Min RPM 1000'), None)
+    rig.check('at 1000 the retraction is measured', r.valid and abs(r.rpm - 2600) / 2600 <= 0.05, r.summary() if r.launch else 'no result')
     drain_history(rig)
 
 

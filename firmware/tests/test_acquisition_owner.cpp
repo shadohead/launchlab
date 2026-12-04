@@ -11,6 +11,7 @@
 #undef private
 #include <cassert>
 #include <cstdio>
+#include <string>
 #include <vector>
 using Action=StickS3Acquisition::Action;using Snapshot=StickS3Acquisition::Snapshot;using D=AnalogTachometer;
 static StickS3Acquisition owner;static std::array<uint16_t,4096> storage{};
@@ -38,6 +39,17 @@ static void optical(unsigned us,int value=1000) {
 }
 static void turns(unsigned period,unsigned count){for(unsigned i=0;i<count;++i){optical(period/2,1100);optical(period-period/2);}}
 static unsigned drain(Snapshot *last=nullptr){unsigned n=0;Snapshot e;while(owner.takeEvent(e)){++n;if(last)*last=e;}return n;}
+// The quiet second after a burst, 10 ms at a time: the status shown while
+// the detector rearms (empty when it never rearmed), then Ready.
+static std::string rearmStatus() {
+  std::string shown;
+  for(unsigned us=0;us<1200000;us+=10000) {
+    optical(10000);const Snapshot s=owner.snapshot();
+    if(s.phase==D::Phase::Hold){if(shown.empty())shown=s.statusName();else assert(shown==s.statusName());}
+  }
+  const Snapshot s=owner.snapshot();assert(s.phase==D::Phase::Ready && !s.tooSlow() && std::string(s.statusName())=="READY");
+  return shown;
+}
 int main() {
   boot();optical(1200000);drain();
   assert(owner.snapshot().phase==D::Phase::Ready);
@@ -231,7 +243,12 @@ int main() {
     turns(20000,12);
     // While it is measured the snapshot is live, as for any burst.
     assert(owner.detector_.phase==D::Phase::Launch && !owner.snapshot().valid);
-    optical(1200000);
+    assert(std::string(owner.snapshot().statusName())=="MEASURING");
+    // While it rearms the screen says why it was not counted (0.21.1): through
+    // 0.21.0 it showed REARM, then READY with the earlier result.
+    const std::string slow=rearmStatus();
+    if(slow!="TOO SLOW")std::printf("a result below Min RPM rearmed as '%s'\n",slow.c_str());
+    assert(slow=="TOO SLOW");
     Snapshot s=owner.snapshot();
     assert(owner.detector_.launches==shown.launches+1);  // the detector measured it
     if(s.launches!=shown.launches)std::puts("a result below Min RPM was published");
@@ -249,7 +266,7 @@ int main() {
     command(Action::IdleResume);assert(owner.ready_);optical(1200000);
     command(Action::ShutdownBegin,shown.launches+1);assert(owner.ready_ && !owner.suspended_);  // the detector's own count: refused
     // A pull at the floor is published as the next launch, its own curve with it.
-    drain();turns(15000,12);optical(1200000);s=owner.snapshot();
+    drain();turns(15000,12);assert(rearmStatus()=="REARM");s=owner.snapshot();
     assert(s.launches==shown.launches+1 && s.revision==shown.revision+1 && std::fabs(s.resultRpm-4000)<3 && s.belowMin==1);
     assert(owner.curve(s.revision,curve) && curve.peak()==4000);
     {Snapshot e,result{};while(owner.takeEvent(e))if(e.revision==s.revision)result=e;assert(result.valid && result.launches==s.launches);}
@@ -258,7 +275,7 @@ int main() {
     owner.discontinuity(true);optical(1200000);s=owner.snapshot();
     assert(!s.valid && s.revision==shown.revision+2 && s.launches==shown.launches+1);
     // Floor 0 (String wear check measures retractions): every result again.
-    owner.setLaunchFloor(0);drain();turns(20000,12);optical(1200000);s=owner.snapshot();
+    owner.setLaunchFloor(0);drain();turns(20000,12);assert(rearmStatus()=="REARM");s=owner.snapshot();
     assert(s.launches==shown.launches+2 && std::fabs(s.resultRpm-3000)<3 && s.belowMin==1 && s.minRpm==0);
     // Hidden again, then the floor drops: the hidden result is not revived.
     owner.setLaunchFloor(4000);turns(20000,12);optical(1200000);

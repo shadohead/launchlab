@@ -103,10 +103,10 @@ analysis_pipeline analysis_lifecycle analysis_worker analysis_result_persistence
 # private data), the mic capture tool, the release gate, its orchestration plan and its evidence keys, the since-boot check, the host suite's
 # compile cache, the build gate, the build's static RAM check and its wrapped-function check, the HIL settings walk, the public
 # repo's include layout, the CI checkout's frozen releases, the rig's status read, the HIL preflight, the mic stop wait,
-# the mic page's IMU gaps, nvs_tight's history fill, restore_partial's checks, nvs_erased against a firmware model, the host's USB wedge recovery, the contributor proof and the public sync.
+# the mic page's IMU gaps, nvs_tight's history fill, restore_partial's checks, nvs_erased against a firmware model, boot notices after a restart that lost its USB output, min_rpm's snapshot order, the host's USB wedge recovery, the unit flashing tool and its ledger, the contributor proof and the public sync.
 PYTHON_TESTS = ('captured_replay_runner mic_capture release_gate release_gate_plan gate_evidence hil_since_boot firmware_channels host_cc_cache build_gate '
                 'static_ram link_wraps hil_overhead hil_settings_walk public_layout ci_checkout hil_status_read hil_preflight hil_mic_stop_wait hil_mic_gaps hil_history_fill hil_restore_partial hil_nvs_erased '
-                'hil_usb_recovery '
+                'hil_boot_notice hil_snapshot_order hil_usb_recovery flash_unit '
                 'firmware_proof sync_public_firmware').split()
 
 # Replay checks on firmware/evidence: (check script, replay source or None).
@@ -138,6 +138,7 @@ PRIVATE_ONLY = {
     'test_release_gate_plan': "tests the release gate's plan, which stays private",
     'test_gate_evidence': "tests the release gate's evidence keys, which stay private",
     'test_firmware_channels': 'tests the release channel tooling, which stays private',
+    'test_flash_unit': "tests the owner's unit flashing tool, which stays private",
     'test_build_gate': 'tests the private build scripts (the public repo builds with scripts/build-firmware.sh)',
     'test_ci_checkout': "tests this repository's CI checkout",
     'test_sync_public_firmware': 'tests the sync to the public repository, which runs here',

@@ -33,6 +33,7 @@ static FrameRows frameRows;
 #include "appearance_store.h"
 #include "power_diagnostics.h"
 #include "controls.h"
+#include "launch_feedback.h"
 #include "level_indicator.h"
 #include <cassert>
 #include <cstdio>
@@ -60,6 +61,8 @@ namespace UsbTx {inline unsigned drains=0;inline bool drain(uint32_t){++drains;r
 
 static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static ShutdownSaveGuard shutdownSaves;static PracticeHistory practice;static PracticeStore practiceStore;
 static bool motionPending=false,saveError=false,dirty=false,mutexAvailable=true,irqLine=true;
+// The last pull's recap and the pages that hide it (routeEvent).
+static LaunchFeedback launchFeedback;static bool tournamentMode=false,historyPage=false,diagnostics=false;
 static uint32_t lastSaveTry=0,saveErrors=0,historyPendingSince=0;
 static unsigned locks=0,unlocks=0,keyReads=0,wipeCancels=0,editCancels=0,powerSaves=0;
 static PowerDiagnostics::Image powerLog;static bool powerLogDirty=false;
@@ -140,7 +143,7 @@ static void reset(){
   powerKeyRequested=false;powerKeyRequestedAt=lastPowerKeyRead=0;key=Key{};
   acquisition=Acquisition{};M5=M5Fake{};shakeWake=ShakeWake{};Serial.last.clear();Serial.lines.clear();
   lastRevision=lastBelowMin=0;lastPhase=AnalogTachometer::Phase::Ready;lastFault=false;level={};micListener.heard=0;
-  motionPreps=celebrations=metricLogs=startMarkNotes=0;
+  motionPreps=celebrations=metricLogs=startMarkNotes=0;launchFeedback={};tournamentMode=historyPage=diagnostics=false;
   Preferences::data.clear();Preferences::zeroLengthKeys.clear();Preferences::failWrite=Preferences::shortRead=false;Preferences::beforeWrite=nullptr;
   assert(practiceStore.begin(practice) && bestStore.begin(personalBests,"ll-bests","best0","best1"));
 }
@@ -297,6 +300,27 @@ int main(){
   assert(flushForShutdown(millis(),acquisition.snapshot(),ShutdownWhy::Restart)==ShutdownFlush::NewPull);
   assert(practice.size()==1 && motionPreps==1 && !celebrations && Serial.has("HISTORY_ADDED number=1"));
   std::cout<<"PASS: a pull drained by the Bluetooth restart's flush is saved without a celebration\n";
+  // A pull Min RPM keeps back is still the next pull: it ends the last pull's
+  // recap, as a counted pull does, so Main shows TOO SLOW while the detector
+  // rearms (0.21.1). Through 0.21.0 the recap stayed for its 5 s and a slow
+  // pull made during it showed nothing at all.
+  for(const bool loop:{false,true}) {
+    reset();launchFeedback.show(millis(),loop?LaunchFeedback::Replay::Loop:LaunchFeedback::Replay::Twice);dirty=false;
+    Snapshot slow;slow.revision=0;slow.belowMin=1;slow.belowMinRpm=3800;
+    assert(!routeEvent(slow,millis(),true) && lastBelowMin==1 && Serial.has("LAUNCH_BELOW_MIN rpm=3800.0 min_rpm=4000 count=1"));
+    if(launchFeedback.shown())std::cout<<"a pull kept back under Min RPM left the last pull's recap over TOO SLOW\n";
+    assert(!launchFeedback.shown() && dirty && Serial.has("MAIN_FEEDBACK shown=0 reason=below_min"));
+    assert(!practice.size() && !motionPreps && !Serial.has("LAUNCH_RESULT"));
+  }
+  // Only a newly kept-back pull: the count going back (a reset) leaves the recap.
+  reset();lastBelowMin=3;launchFeedback.show(millis());
+  {Snapshot reset0;reset0.revision=0;reset0.belowMin=0;assert(!routeEvent(reset0,millis(),true) && launchFeedback.shown() && lastBelowMin==0);}
+  // Off Main the pull's recap is not on screen and is left alone.
+  for(int page=0;page<3;++page) {
+    reset();launchFeedback.show(millis());historyPage=page==0;diagnostics=page==1;tournamentMode=page==2;
+    Snapshot slow;slow.revision=0;slow.belowMin=1;assert(!routeEvent(slow,millis(),true) && launchFeedback.shown());
+  }
+  std::cout<<"PASS: a pull kept back under Min RPM ends the last pull's recap on Main, so TOO SLOW shows\n";
 
   std::cout<<"PASS: exact production pollPowerKey, flushForShutdown and powerKeyOff\n";
 }

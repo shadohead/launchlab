@@ -33,6 +33,7 @@ class PullResult:
     motion: dict = None      # MOTION_RESULT
     issue: dict = None       # MOTION_ISSUE
     recap: dict = None       # RECAP_PRESENT
+    until: dict = None       # the `until` line, when pull() was given one
     states: list = field(default_factory=list)
     expected_gyro: float = 0  # largest single-axis gyro of the scripted motion
     expected_saturated: bool = False
@@ -189,8 +190,10 @@ class Rig:
 
     # ---- pulls
     def pull(self, optical, motion=None, offset_ms=0, lead_ms=60, timeout=None, expect_launch=True,
-             wait_motion=True, program=True):
-        """Program and play one synchronised pull; collect its result lines."""
+             wait_motion=True, program=True, until=None):
+        """Program and play one synchronised pull; collect its result lines.
+        With `until` (a tag), return as soon as that line is printed, so the
+        caller can look at the screen right after it."""
         d = self.dev
         if program:
             signals.program_optical(d, optical)
@@ -204,6 +207,14 @@ class Rig:
         if motion:
             result.expected_gyro, result.expected_saturated = motion.peak_gyro_dps, motion.expect_saturated
         limit = timeout or (optical.duration_ms / 1000 + 4.0)
+        if until:
+            line = d.wait(until, limit, since=start)
+            result.until = line.f if line else None
+            if line is None:
+                self.note(f'no {until} for {optical.label} within {limit:.1f}s')
+            result.states = [l.text for l in d.since(start, 'RPM_STATE')]
+            self.scenario['pulls'].append(result.__dict__)
+            return result
         launch = d.wait('LAUNCH_RESULT', limit, since=start)
         if launch is None:
             if expect_launch:

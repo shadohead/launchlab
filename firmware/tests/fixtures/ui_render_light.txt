@@ -1,6 +1,7 @@
 custom-main 8b3db51b4a9d9564
 custom-main-tilted beef0f9bcd28f388
 custom-main-idle 90ad7ff9215e56aa
+custom-main-too-slow f9a22987ef46e1ac
 custom-main-charging a752cb2042e3439e
 custom-main-idle-charging 57c1ebc63208cada
 custom-recap 4b0d5722d658e07d
@@ -19,7 +20,7 @@ custom-menu-charging 440537df299defe2
 custom-menu-settings 3b076f3542215ef1
 custom-menu-wear-check 571073300aa32529
 custom-history-menu 83441f71328e6248
-custom-settings fc252e2df5006f33
+custom-settings 872144eddcf9c88d
 custom-settings-appearance 25936dafcb6ed839
 custom-settings-more 2d66bcd746fadbab
 custom-about 7f08c5b542a32ffa
@@ -32,7 +33,7 @@ custom-bluetooth-pair de5b6fc5c505c41a
 custom-bluetooth-beyblade-x 2d88cf3cf501ba8d
 custom-bluetooth-beyblade-x-held d4a2cd6e66c626e1
 custom-theme-editor 137ef4a1d7d8f1ed
-custom-effect-editor ed8e10277eff5efc
+custom-effect-editor 3c12f6130b6dc85c
 custom-celebrate-editor 76e95c4c54cf875e
 custom-battery-icon-editor 3e34b40eb43843f7
 custom-min-rpm-editor 341f271429b607b0
@@ -64,6 +65,7 @@ custom-diagnostics 3d5a168b1cd86f57
 custom-flip-main d0c3392bc4e554a4
 custom-flip-main-tilted 4b58de5ea4e59dac
 custom-flip-main-idle 90ad7ff9215e56aa
+custom-flip-main-too-slow 2113e30e62debfec
 custom-flip-main-charging 61bd2cdae235d9be
 custom-flip-main-idle-charging 57c1ebc63208cada
 custom-flip-recap 78eee642688a0e15
@@ -82,7 +84,7 @@ custom-flip-menu-charging 440537df299defe2
 custom-flip-menu-settings 3b076f3542215ef1
 custom-flip-menu-wear-check 571073300aa32529
 custom-flip-history-menu 83441f71328e6248
-custom-flip-settings fc252e2df5006f33
+custom-flip-settings 872144eddcf9c88d
 custom-flip-settings-appearance 25936dafcb6ed839
 custom-flip-settings-more 7ad3f7179ed906ab
 custom-flip-about 7f08c5b542a32ffa
@@ -95,7 +97,7 @@ custom-flip-bluetooth-pair de5b6fc5c505c41a
 custom-flip-bluetooth-beyblade-x 2d88cf3cf501ba8d
 custom-flip-bluetooth-beyblade-x-held d4a2cd6e66c626e1
 custom-flip-theme-editor 137ef4a1d7d8f1ed
-custom-flip-effect-editor ed8e10277eff5efc
+custom-flip-effect-editor 3c12f6130b6dc85c
 custom-flip-celebrate-editor 76e95c4c54cf875e
 custom-flip-battery-icon-editor 3e34b40eb43843f7
 custom-flip-min-rpm-editor 341f271429b607b0

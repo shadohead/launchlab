@@ -81,22 +81,25 @@ static Appearance::Theme visibleTheme(){return theme;}
 static uint16_t themeAccent(){return Appearance::accent(theme);}
 static Palette::Colors ui(){return Themes::builtIn(theme);}
 struct Snapshot {
-  bool ready=true,suspended=false,resting=false,valid=false,signalFault=false;
+  bool ready=true,suspended=false,resting=false,valid=false,signalFault=false,belowMinLatest=false;
   float resultRpm=0;
   AnalogTachometer::Phase phase=AnalogTachometer::Phase::Ready;
 '''
-prefix += function(acquisition, "const char *stateName() const") + "\n};\n"
+prefix += function(acquisition, "const char *stateName() const")
+prefix += function(acquisition, "bool tooSlow() const")
+prefix += function(acquisition, "const char *statusName() const") + "\n};\n"
 prefix += function(source, "static void drawLiveLevel(")
 prefix += "\nstatic void drawMain(lgfx::LGFXBase &view,const Snapshot &s){const int cx=67;const Palette::Colors colors=ui();" + main + "\n}\n"
 tests = r'''
 int main(){
   unsigned cases=0;
-  for(unsigned state=0;state<9;++state)for(unsigned rpm=0;rpm<3;++rpm)
+  for(unsigned state=0;state<10;++state)for(unsigned rpm=0;rpm<3;++rpm)
   for(bool reversed:{false,true})for(unsigned palette=0;palette<Appearance::THEMES;++palette)
   for(unsigned feed=0;feed<5;++feed)for(unsigned notice:{0u,1000u,1500u}){
     Snapshot s;s.suspended=state==0 || state==8;s.resting=state==8;s.ready=state!=1;s.signalFault=state==2;
     s.phase=state==3?AnalogTachometer::Phase::Paused:state==4?AnalogTachometer::Phase::Settling:
-      state==6?AnalogTachometer::Phase::Launch:state==7?AnalogTachometer::Phase::Hold:AnalogTachometer::Phase::Ready;
+      state==6?AnalogTachometer::Phase::Launch:state==7 || state==9?AnalogTachometer::Phase::Hold:AnalogTachometer::Phase::Ready;
+    s.belowMinLatest=state==9;  // a pull Min RPM kept back, rearming
     s.valid=rpm!=0;s.resultRpm=rpm==1?8123:99999;
     flip=reversed;theme=Appearance::Theme(palette);newSessionAt=notice?hostNow-notice:0;level={};
     if(feed==0)level.feed(0,0,1,hostNow);
@@ -107,7 +110,9 @@ int main(){
     lgfx::LGFXBase g;drawMain(g,s);
     assert(g.texts.size()==4);
     const bool shown=notice && notice<1500 && state==5;
-    assert(g.texts[0].value==(shown?"New session ready":s.stateName()));
+    assert(g.texts[0].value==(shown?"New session ready":state==9?"TOO SLOW":s.stateName()));
+    if(state==7)assert(g.texts[0].value=="REARM" && g.texts[0].color==ui().ready);
+    if(state==9)assert(g.texts[0].color==ui().warning);
     assert(g.texts[0].y==8 && g.texts[0].font==2);
     assert(g.texts[1].value==(rpm==0?"--":rpm==1?"8123":"99999") && g.texts[1].y==47);
     assert(g.texts[1].font==(rpm==2?4:6));
@@ -118,7 +123,7 @@ int main(){
     if(drawnLevel.valid())assert(std::hypot(drawnLevel.right*32,drawnLevel.down*32)+5<=38.001f);
     ++cases;
   }
-  std::cout<<"PASS: "<<cases<<" extracted production main-screen layout states, small status, notice gating, RPM fallback/accent, enlarged level bounds, both flips and all ten themes\n";
+  std::cout<<"PASS: "<<cases<<" extracted production main-screen layout states, small status, TOO SLOW after a pull below Min RPM, notice gating, RPM fallback/accent, enlarged level bounds, both flips and all ten themes\n";
 }
 '''
 # The canvas prefers PSRAM, leaving internal RAM for BLE, and falls back to internal.

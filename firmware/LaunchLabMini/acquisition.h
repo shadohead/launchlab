@@ -63,6 +63,9 @@ public:
     // Min RPM (Settings): the floor in force (0: none), the results it kept
     // from being published since boot, and the last of them.
     float minRpm=0,belowMinRpm=0;uint32_t belowMin=0;
+    // The latest burst was such a result (0.21.1): the screen says so while
+    // the detector rearms after it, instead of REARM.
+    bool belowMinLatest=false;
     const char *stateName() const {
       if(suspended)return resting?"RESTING":"EXPORT";
       if(!ready)return "ADC ERROR";
@@ -72,6 +75,13 @@ public:
         case AnalogTachometer::Phase::Ready:return "READY";
         case AnalogTachometer::Phase::Launch:return "MEASURING";default:return "REARM";}
     }
+    // The status line on screen. Through 0.21.0 a pull Min RPM kept back
+    // showed REARM and then READY with the earlier result, as if the unit had
+    // not seen it. USB lines keep stateName().
+    bool tooSlow() const {
+      return belowMinLatest && ready && !suspended && !signalFault && phase==AnalogTachometer::Phase::Hold;
+    }
+    const char *statusName() const {return tooSlow()?"TOO SLOW":stateName();}
     const char *endName() const {
       switch(ended){case AnalogTachometer::End::Slowdown:return "slowdown";
         case AnalogTachometer::End::Gap:return "gap";
@@ -504,7 +514,7 @@ private:
     // after its burst the result before it shows again.
     s.revision=detector_.resultRevision-hidden_;s.launches=detector_.launches-hidden_;
     if(detector_.phase!=AnalogTachometer::Phase::Launch){if(hidingLatest_)shown_.give(s);else shown_.take(s);}
-    s.minRpm=launchFloor();s.belowMin=hidden_;s.belowMinRpm=hiddenRpm_;
+    s.minRpm=launchFloor();s.belowMin=hidden_;s.belowMinRpm=hiddenRpm_;s.belowMinLatest=hidingLatest_;
     portENTER_CRITICAL(&snapshotMux_);snapshot_=s;portEXIT_CRITICAL(&snapshotMux_);
     // A change the queue cannot take is held and sent in order on the next
     // publish (every batch); dropping it lost a counted launch's record.

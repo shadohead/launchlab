@@ -130,6 +130,14 @@ inline void editor(lgfx::LGFXBase &g,const Controls::State &state,bool failed,bo
     g.drawString("Slower pulls and",g.width()/2,154,1);
     g.drawString("rewinds not saved",g.width()/2,169,1);
   }
+  if(state.setting==unsigned(Controls::Setting::BestEffect)) {
+    // 0.21.1: where more effects come from, below the previewed effect's card.
+    g.setTextColor(colors.text,colors.background);
+    g.drawString("More effects in",g.width()/2,154,1);
+    g.drawString("Customize at",g.width()/2,169,1);
+    g.setTextColor(colors.muted,colors.background);
+    g.drawString("launchlab.beywatch.gg",g.width()/2,184,1);
+  }
   if(state.setting==unsigned(Controls::Setting::Mount)) {
     g.setTextColor(colors.text,colors.background);
     g.drawString("Align level + replay",g.width()/2,154,1);
