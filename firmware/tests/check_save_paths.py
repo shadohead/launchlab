@@ -148,6 +148,7 @@ static constexpr uint32_t ORPHAN_CHECKPOINT_MS=1000,HISTORY_COALESCE_MS=10000,HI
 static uint32_t lastSaveTry=0,saveCount=0,saveErrors=0,maxSaveUs=0,lastAcceptedAt=0,historyPendingSince=0;
 static HistoryCheckpoint::Stillness imuStill{true,0}; // launcher set down
 static InactivityTimer inactivity;static LaunchFeedback launchFeedback;
+static bool tournamentMode=false,historyPage=false,diagnostics=false; // routeEvent: the pages that hide the recap
 static PracticeHistory practice;static PracticeStore practiceStore;
 static Appearance::Config appearance;static Appearance::Bests personalBests;static Themes::Library themeLibrary;
 static AppearanceStore<Appearance::Config> appearanceStore;static AppearanceStore<Appearance::Bests> bestStore;

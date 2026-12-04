@@ -47,6 +47,7 @@ static FrameRows frameRows;
 #include "power_diagnostics.h"
 #include "wake_ui_state.h"
 #include "controls.h"
+#include "launch_feedback.h"
 #include "level_indicator.h"
 #include "analysis_mode.h"
 static AnalysisMode::Session analysis;
@@ -81,6 +82,7 @@ namespace UsbTx {inline unsigned drains=0;inline bool drain(uint32_t){++drains;r
 static UsbHostAwake usbAwake;static bool usbAutoOffInhibited=false;
 static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static ShutdownSaveGuard shutdownSaves;static PracticeHistory practice;static PracticeStore practiceStore;
 static bool motionPending=false,saveError=false,dirty=false,extPower=false,tournamentMode=false,historyPage=false,demo=false,diagnostics=false;
+static LaunchFeedback launchFeedback; // the last pull's recap (routeEvent)
 static uint32_t lastShutdownTry=0,lastSaveTry=0,saveErrors=0,historyPendingSince=0;
 static PowerDiagnostics::Image powerLog;static bool powerLogDirty=false;
 enum class TournamentView:uint8_t {RecordingOnly,Rpm};static TournamentView tournamentView=TournamentView::RecordingOnly;
@@ -158,7 +160,7 @@ static void reset(){
   hostReads=powerReads=locks=unlocks=flashWrites=powerSaves=0;
   BleLink::linkUp=false;usbAwake=UsbHostAwake{};usbAutoOffInhibited=false;inactivity=InactivityTimer{};inactivity.setMinutes(1);inactivity.touch(millis());
   practice=PracticeHistory{};practiceStore=PracticeStore{};acquisition=Acquisition{};M5=M5Fake{};prefs=Settings{};shakeWake=ShakeWake{};
-  motionPending=saveError=dirty=extPower=tournamentMode=historyPage=demo=diagnostics=false;soundPlayer.shutdowns=0;
+  motionPending=saveError=dirty=extPower=tournamentMode=historyPage=demo=diagnostics=false;launchFeedback={};soundPlayer.shutdowns=0;
   lastRevision=lastBelowMin=0;lastPhase=AnalogTachometer::Phase::Ready;lastFault=false;level={};motionPreps=celebrations=0;
   lastShutdownTry=lastSaveTry=saveErrors=historyPendingSince=0;PowerDiagnostics::fresh(powerLog);powerLogDirty=false;sleepReceipt={};
   prefs.values["sleep_min"]=1;prefs.values["ext5v"]=0;prefs.values["bright_pct"]=40;

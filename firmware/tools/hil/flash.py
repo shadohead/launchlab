@@ -44,11 +44,12 @@ class FlashError(RuntimeError):
 NO_DATA = 'No serial data received'
 
 
-def esptool(tool, port, *args, run=subprocess.run, reenumerate=usb_reenumerate.reenumerate):
+def esptool(tool, port, *args, run=subprocess.run, reenumerate=usb_reenumerate.reenumerate, after='watchdog_reset'):
     """One esptool call. A unit that gives esptool no serial data at all has the
     USB restart wedge (usb_reenumerate.py): its port is re-enumerated from the
-    host, as a cable replug would, and the call is made once more."""
-    command = [tool, '--chip', 'esp32s3', '--port', port, '--after', 'watchdog_reset', *args]
+    host, as a cable replug would, and the call is made once more. `after` is
+    esptool's --after: 'no_reset' leaves the unit in its ROM loader for the next call."""
+    command = [tool, '--chip', 'esp32s3', '--port', port, '--after', after, *args]
     require_free(port)
     out = run(command, capture_output=True, text=True)
     text = (out.stdout + out.stderr).replace('\r', '\n')

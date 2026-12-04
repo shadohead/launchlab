@@ -145,8 +145,10 @@ class Dev:
     def since(self, index, tag=None):
         return [l for l in self.lines[index:] if tag is None or l.tag == tag]
 
-    def wait(self, tag, timeout, since=None, fail=None):
-        return next((l for l in self.lines[since or 0:] if l.tag == tag), None)
+    def wait(self, predicate, timeout, since=None, fail=None):
+        # As hil_device.Device.wait: a tag string matches a line's start, or a callable.
+        match = predicate if callable(predicate) else (lambda l: l.text.startswith(predicate))
+        return next((l for l in self.lines[since or 0:] if match(l)), None)
 
     def write(self, data):
         if data == 'P':

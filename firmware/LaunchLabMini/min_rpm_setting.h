@@ -4,7 +4,7 @@
 #include "min_rpm.h"
 
 // Min RPM's record (min_rpm.h): one byte, its step count. Missing means the
-// 4,000 rpm default; an out-of-range byte is kept and the default used.
+// 3,000 rpm default (4,000 in 0.21.0); an out-of-range byte is kept and the default used.
 class MinRpmSetting {
 public:
   static constexpr const char *KEY="min_rpm";

@@ -43,7 +43,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hil_device import Device  # noqa: E402
+from hil_device import Device, DeviceError  # noqa: E402
 import port_guard  # noqa: E402
 from port_guard import require_free  # noqa: E402
 import milestones  # noqa: E402
@@ -90,6 +90,40 @@ class Rig:
 
 
 IMAGES = []  # (image, sha256) in the order flashed
+
+
+def boot_id(dev):
+    """The running boot's id from a HIL build's `!hil` (rig.Rig.hil_boot), or None."""
+    for attempt in range(3):
+        start = dev.mark()
+        try:
+            dev.hil('hil', expect='HIL_FAULTS')
+        except DeviceError:
+            continue
+        line = dev.latest('HIL_STATUS', since=start)
+        if line:
+            return line.f.get('boot_id')
+    return None
+
+
+def reboot(dev, wait_s=30):
+    """A HIL-build restart; returns the boot's lines ([] if it never came back).
+    A reset can leave the USB link silent (0.21.1 gate, 2026-12-03): the port
+    reopens, and a new boot id there is the restart, but its own lines (HIL_BOOT
+    and the notices before it) are lost, and None says so: a check on them is
+    noted, the checks on the state that follow decide."""
+    before = boot_id(dev)
+    start = dev.mark()
+    dev.hil('reboot', expect='HIL_REBOOT')
+    boot = dev.wait('HIL_BOOT', wait_s, since=start)
+    if boot is None:
+        reopened = dev.reopen()
+        after = boot_id(dev) if reopened else None
+        print(f'NOTE reboot: no HIL_BOOT in {wait_s} s, port reopened={reopened} boot_id={after}')
+        time.sleep(1.5)
+        return None if after not in (None, before) else []
+    time.sleep(1.5)
+    return [l.text for l in dev.since(start)]
 
 
 def flash(esptool, port, image):
@@ -181,14 +215,6 @@ def main():
 
     from scenarios import milestone_list, milestone_request  # noqa: E402
 
-    def reboot(dev):
-        """A HIL-build restart; returns the boot's lines."""
-        start = dev.mark()
-        dev.hil('reboot', expect='HIL_REBOOT')
-        boot = dev.wait('HIL_BOOT', 30, since=start)
-        time.sleep(1.5)
-        return [l.text for l in dev.since(start)] if boot else []
-
     # 1. On the HIL build: forget 0.16+ records.
     dev = connect()
     line = dev.hil('newerforget', expect='HIL_OK newerforget')
@@ -216,8 +242,12 @@ def main():
     dev = connect()
     rig = Rig(dev)
     # Until a table is saved, every boot carries 0.15's table over; a reboot shows the notice.
-    notices = [t for t in reboot(dev) if 'MILESTONE_NOTICE' in t]
-    check('0.18 carries 0.15\'s table over', any('imported_v1_table' in n for n in notices), notices)
+    boot = reboot(dev)
+    if boot is None:
+        print('NOTE 0.18 carries 0.15\'s table over: the notice was lost with the boot\'s lines; the table below decides')
+    else:
+        notices = [t for t in boot if 'MILESTONE_NOTICE' in t]
+        check('0.18 carries 0.15\'s table over', any('imported_v1_table' in n for n in notices), notices)
     header, rows = milestone_list(rig)
     check('0.18 lists 0.15\'s table', rows == V015_TABLE and header.get('version') == '3', (header.get('version'), rows))
     nvs = [('0.18 first boot', header.get('nvs_available'), header.get('nvs_needed'), None)]
@@ -253,7 +283,10 @@ def main():
         reply = dev.wait(lambda l: l.text.startswith(('MILESTONE_OK', 'MILESTONE_ERROR')), 8, since=mark)
     check('an effect set reaching past value 63 saves', reply is not None and reply.text.startswith('MILESTONE_OK'), reply.text if reply else chunk)
     boot = reboot(dev)
-    check('a clean reboot', any(t.startswith('HIL_BOOT') for t in boot) and not any('MILESTONE_NOTICE' in t for t in boot), boot[-5:])
+    if boot is None:
+        print('NOTE a clean reboot: its lines were lost with the USB link; the table below decides')
+    else:
+        check('a clean reboot', any(t.startswith('HIL_BOOT') for t in boot) and not any('MILESTONE_NOTICE' in t for t in boot), boot[-5:])
     header, rows = milestone_list(rig)
     check('after a reboot the last table stays', rows == [(rpm, e if isinstance(e, str) else tuple(e)) for rpm, e in WIDE_A], rows)
     text = dev.backup()

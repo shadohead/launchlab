@@ -1,6 +1,7 @@
 theme0-main 11183e8f5feda17d
 theme0-main-tilted 68219311768a2078
 theme0-main-idle f4447227b15398db
+theme0-main-too-slow 9ada81c0cbbbbe08
 theme0-main-charging 58d579ea1522c9e2
 theme0-main-idle-charging a95b68027af66b53
 theme0-recap c673962845f7447e
@@ -19,7 +20,7 @@ theme0-menu-charging 5dfc3b2087a7d95e
 theme0-menu-settings cfddfbb27ab0ead5
 theme0-menu-wear-check 51ba1ea701f629c5
 theme0-history-menu 82c8ae8fb83daf25
-theme0-settings 20f9441a5b3dc8fb
+theme0-settings 22b86c7ae8d62719
 theme0-settings-appearance cfca6dac0413d2d1
 theme0-settings-more 90aaa8a529a2a983
 theme0-about 280bf9048440df37
@@ -32,7 +33,7 @@ theme0-bluetooth-pair 0a83d06a9832e98b
 theme0-bluetooth-beyblade-x 3aa83c9b9e257a5d
 theme0-bluetooth-beyblade-x-held a949b2b211fbec15
 theme0-theme-editor ac4e6d0fb7f758d5
-theme0-effect-editor 15c0c0244cb75275
+theme0-effect-editor 75e6e187956c1551
 theme0-celebrate-editor 6a0b880e3feafa5f
 theme0-battery-icon-editor 3e5e87c2783838db
 theme0-min-rpm-editor 1b363b82e1ac277d
@@ -64,6 +65,7 @@ theme0-diagnostics de7b561136472df7
 theme0-flip-main 2687d7c0773fbbad
 theme0-flip-main-tilted 9a65075a7588c7a8
 theme0-flip-main-idle f4447227b15398db
+theme0-flip-main-too-slow 6ac35452487a2f58
 theme0-flip-main-charging bdfae5c27eeea10a
 theme0-flip-main-idle-charging a95b68027af66b53
 theme0-flip-recap 6c8ca85417a60a39
@@ -82,7 +84,7 @@ theme0-flip-menu-charging 5dfc3b2087a7d95e
 theme0-flip-menu-settings cfddfbb27ab0ead5
 theme0-flip-menu-wear-check 51ba1ea701f629c5
 theme0-flip-history-menu 82c8ae8fb83daf25
-theme0-flip-settings 20f9441a5b3dc8fb
+theme0-flip-settings 22b86c7ae8d62719
 theme0-flip-settings-appearance cfca6dac0413d2d1
 theme0-flip-settings-more 29ef797685e85683
 theme0-flip-about 280bf9048440df37
@@ -95,7 +97,7 @@ theme0-flip-bluetooth-pair 0a83d06a9832e98b
 theme0-flip-bluetooth-beyblade-x 3aa83c9b9e257a5d
 theme0-flip-bluetooth-beyblade-x-held a949b2b211fbec15
 theme0-flip-theme-editor ac4e6d0fb7f758d5
-theme0-flip-effect-editor 15c0c0244cb75275
+theme0-flip-effect-editor 75e6e187956c1551
 theme0-flip-celebrate-editor 6a0b880e3feafa5f
 theme0-flip-battery-icon-editor 3e5e87c2783838db
 theme0-flip-min-rpm-editor 1b363b82e1ac277d
@@ -127,6 +129,7 @@ theme0-flip-diagnostics de7b561136472df7
 theme1-main 488b47c17648d987
 theme1-main-tilted 8443d6871a0ee326
 theme1-main-idle bf4c7492b462c993
+theme1-main-too-slow c760ce86f5eb1396
 theme1-main-charging 77c95819b169813c
 theme1-main-idle-charging cd712fa694b89d8b
 theme1-recap 92de923cb492524a
@@ -145,7 +148,7 @@ theme1-menu-charging c17015ed98df1494
 theme1-menu-settings ab2514ae4341958d
 theme1-menu-wear-check d79df95a81a4a10d
 theme1-history-menu fc530165bea72157
-theme1-settings bda9c394dcdae169
+theme1-settings 155ce582d5a7c42f
 theme1-settings-appearance 3ff9a1b42ba7e3c1
 theme1-settings-more b916317bfdd1e2c3
 theme1-about 50baa705b7858d6b
@@ -158,7 +161,7 @@ theme1-bluetooth-pair f9c6586d18e9b761
 theme1-bluetooth-beyblade-x 185ded7053d57309
 theme1-bluetooth-beyblade-x-held 56dede69a05ce461
 theme1-theme-editor 11d9461f1e5c3319
-theme1-effect-editor 3e16773221edbf30
+theme1-effect-editor 136ff73660241ebc
 theme1-celebrate-editor c167a1a42b09c0a9
 theme1-battery-icon-editor d70f03bc4ad9d45f
 theme1-min-rpm-editor 19ac00aa924e057f
@@ -190,6 +193,7 @@ theme1-diagnostics de7b561136472df7
 theme1-flip-main 646f7da6c24ae2db
 theme1-flip-main-tilted eed435701439d55e
 theme1-flip-main-idle bf4c7492b462c993
+theme1-flip-main-too-slow c31a82d282c2ff42
 theme1-flip-main-charging e1acc830cc7ebc80
 theme1-flip-main-idle-charging cd712fa694b89d8b
 theme1-flip-recap aa998c2304fd4ec9
@@ -208,7 +212,7 @@ theme1-flip-menu-charging c17015ed98df1494
 theme1-flip-menu-settings ab2514ae4341958d
 theme1-flip-menu-wear-check d79df95a81a4a10d
 theme1-flip-history-menu fc530165bea72157
-theme1-flip-settings bda9c394dcdae169
+theme1-flip-settings 155ce582d5a7c42f
 theme1-flip-settings-appearance 3ff9a1b42ba7e3c1
 theme1-flip-settings-more 525b024d5a178fc3
 theme1-flip-about 50baa705b7858d6b
@@ -221,7 +225,7 @@ theme1-flip-bluetooth-pair f9c6586d18e9b761
 theme1-flip-bluetooth-beyblade-x 185ded7053d57309
 theme1-flip-bluetooth-beyblade-x-held 56dede69a05ce461
 theme1-flip-theme-editor 11d9461f1e5c3319
-theme1-flip-effect-editor 3e16773221edbf30
+theme1-flip-effect-editor 136ff73660241ebc
 theme1-flip-celebrate-editor c167a1a42b09c0a9
 theme1-flip-battery-icon-editor d70f03bc4ad9d45f
 theme1-flip-min-rpm-editor 19ac00aa924e057f
@@ -253,6 +257,7 @@ theme1-flip-diagnostics de7b561136472df7
 theme2-main 77f7e9e1a8784a94
 theme2-main-tilted 0cdbfeed2412d0fd
 theme2-main-idle 6d8d003838f1937b
+theme2-main-too-slow 4997e56c1a7e1c79
 theme2-main-charging 640f7d832e73633f
 theme2-main-idle-charging c679fdb539f393f3
 theme2-recap dec52bd16a719552
@@ -271,7 +276,7 @@ theme2-menu-charging ee66faa160a355c7
 theme2-menu-settings 50fd74b7130b05c5
 theme2-menu-wear-check 58af1019ca2085f5
 theme2-history-menu 45838faf8c3fc5d4
-theme2-settings b384ef23f578877e
+theme2-settings bec6be412c96e12c
 theme2-settings-appearance 73a335ff61617352
 theme2-settings-more 0bbe0d6ad3e8107b
 theme2-about b808221525a58cdb
@@ -284,7 +289,7 @@ theme2-bluetooth-pair 28af185acfdc5c56
 theme2-bluetooth-beyblade-x e595224c3c8774b9
 theme2-bluetooth-beyblade-x-held c7f154bf97e05879
 theme2-theme-editor a36d2372eb801b7e
-theme2-effect-editor 10290dee7f0d1778
+theme2-effect-editor d92d9535c60b6824
 theme2-celebrate-editor ed03202ea9c75cce
 theme2-battery-icon-editor d8d59b063b0cd33f
 theme2-min-rpm-editor 488e4d4e022377ac
@@ -316,6 +321,7 @@ theme2-diagnostics de7b561136472df7
 theme2-flip-main 48114fdbe05d3d00
 theme2-flip-main-tilted 42b44b721a6c2fed
 theme2-flip-main-idle 6d8d003838f1937b
+theme2-flip-main-too-slow d028dd30e9b46965
 theme2-flip-main-charging c4aff1c42994ed7b
 theme2-flip-main-idle-charging c679fdb539f393f3
 theme2-flip-recap 79643d1c4133192d
@@ -334,7 +340,7 @@ theme2-flip-menu-charging ee66faa160a355c7
 theme2-flip-menu-settings 50fd74b7130b05c5
 theme2-flip-menu-wear-check 58af1019ca2085f5
 theme2-flip-history-menu 45838faf8c3fc5d4
-theme2-flip-settings b384ef23f578877e
+theme2-flip-settings bec6be412c96e12c
 theme2-flip-settings-appearance 73a335ff61617352
 theme2-flip-settings-more a502de3c302dbd7b
 theme2-flip-about b808221525a58cdb
@@ -347,7 +353,7 @@ theme2-flip-bluetooth-pair 28af185acfdc5c56
 theme2-flip-bluetooth-beyblade-x e595224c3c8774b9
 theme2-flip-bluetooth-beyblade-x-held c7f154bf97e05879
 theme2-flip-theme-editor a36d2372eb801b7e
-theme2-flip-effect-editor 10290dee7f0d1778
+theme2-flip-effect-editor d92d9535c60b6824
 theme2-flip-celebrate-editor ed03202ea9c75cce
 theme2-flip-battery-icon-editor d8d59b063b0cd33f
 theme2-flip-min-rpm-editor 488e4d4e022377ac
@@ -379,6 +385,7 @@ theme2-flip-diagnostics de7b561136472df7
 theme3-main fbc9c4ff8caee58f
 theme3-main-tilted 1b75382cbc5e1e8e
 theme3-main-idle 3fb502879889eee3
+theme3-main-too-slow 9a7acb1c51ac6fea
 theme3-main-charging e6eb837377f60ba0
 theme3-main-idle-charging fc0b3c6d8546587b
 theme3-recap eb72a6f2650f7c1e
@@ -397,7 +404,7 @@ theme3-menu-charging e7b7d11293f77f88
 theme3-menu-settings 27fcb8ce70c229bd
 theme3-menu-wear-check baaf03228e493dcd
 theme3-history-menu 31edd1a453744b97
-theme3-settings 2355dfe6313acf81
+theme3-settings f397b649c88b5d27
 theme3-settings-appearance 9b80c8f7bb6217e7
 theme3-settings-more bed69dd0b3173433
 theme3-about 18b1e06cbf626b73
@@ -410,7 +417,7 @@ theme3-bluetooth-pair a453f17cd5732121
 theme3-bluetooth-beyblade-x e6e39711f235c0f9
 theme3-bluetooth-beyblade-x-held 873524331d14b9b1
 theme3-theme-editor 284c0713d4a00529
-theme3-effect-editor 9d9ad5a5ea4991c5
+theme3-effect-editor 330428fe9a3b4de1
 theme3-celebrate-editor ded47252aa4e8e31
 theme3-battery-icon-editor 9fc5f48362bd3667
 theme3-min-rpm-editor 70f479b1c9b69def
@@ -442,6 +449,7 @@ theme3-diagnostics de7b561136472df7
 theme3-flip-main ea74048380532bab
 theme3-flip-main-tilted 1716d91b9ec30886
 theme3-flip-main-idle 3fb502879889eee3
+theme3-flip-main-too-slow 3d3fd6f523f58486
 theme3-flip-main-charging 5dbfe8673db7b1dc
 theme3-flip-main-idle-charging fc0b3c6d8546587b
 theme3-flip-recap 33a47a927b49b2a1
@@ -460,7 +468,7 @@ theme3-flip-menu-charging e7b7d11293f77f88
 theme3-flip-menu-settings 27fcb8ce70c229bd
 theme3-flip-menu-wear-check baaf03228e493dcd
 theme3-flip-history-menu 31edd1a453744b97
-theme3-flip-settings 2355dfe6313acf81
+theme3-flip-settings f397b649c88b5d27
 theme3-flip-settings-appearance 9b80c8f7bb6217e7
 theme3-flip-settings-more 581b6ea20f5ce133
 theme3-flip-about 18b1e06cbf626b73
@@ -473,7 +481,7 @@ theme3-flip-bluetooth-pair a453f17cd5732121
 theme3-flip-bluetooth-beyblade-x e6e39711f235c0f9
 theme3-flip-bluetooth-beyblade-x-held 873524331d14b9b1
 theme3-flip-theme-editor 284c0713d4a00529
-theme3-flip-effect-editor 9d9ad5a5ea4991c5
+theme3-flip-effect-editor 330428fe9a3b4de1
 theme3-flip-celebrate-editor ded47252aa4e8e31
 theme3-flip-battery-icon-editor 9fc5f48362bd3667
 theme3-flip-min-rpm-editor 70f479b1c9b69def
@@ -505,6 +513,7 @@ theme3-flip-diagnostics de7b561136472df7
 theme4-main 45f04043728bad62
 theme4-main-tilted 2e23061edeb02027
 theme4-main-idle 09de931530a5e613
+theme4-main-too-slow f57ff21d5e60a8c3
 theme4-main-charging 5bf0b31f14062b1d
 theme4-main-idle-charging 97a4dd611dfac14b
 theme4-recap f63a29a5db698396
@@ -523,7 +532,7 @@ theme4-menu-charging 15c3fd7acfbcfa11
 theme4-menu-settings 10a3634af7f569bd
 theme4-menu-wear-check 94cbb4c5b739555d
 theme4-history-menu 75b9e3042fed6922
-theme4-settings ae49d80565723fd8
+theme4-settings 15efa2cb88f1f71e
 theme4-settings-appearance cdd737719cd9042e
 theme4-settings-more 50cb10c44be4c18b
 theme4-about 8d49ff8aab860f47
@@ -536,7 +545,7 @@ theme4-bluetooth-pair bb9dc4cac48f7480
 theme4-bluetooth-beyblade-x 5585d13744003ebd
 theme4-bluetooth-beyblade-x-held 9f44f0d9b85389ed
 theme4-theme-editor 8945dbbf61a556a4
-theme4-effect-editor 5d08e84b0396189c
+theme4-effect-editor 6f16f2d4be7d6b38
 theme4-celebrate-editor 77e384d1030d2a34
 theme4-battery-icon-editor f75621fc75c4671b
 theme4-min-rpm-editor 8327ea0b24b35f0a
@@ -568,6 +577,7 @@ theme4-diagnostics de7b561136472df7
 theme4-flip-main ef5ec66d64588682
 theme4-flip-main-tilted 80f4a1eb0f7c36ff
 theme4-flip-main-idle 09de931530a5e613
+theme4-flip-main-too-slow 8ed194c79a4b72ab
 theme4-flip-main-charging 3533dec3a90c91c5
 theme4-flip-main-idle-charging 97a4dd611dfac14b
 theme4-flip-recap e91c8f854606d535
@@ -586,7 +596,7 @@ theme4-flip-menu-charging 15c3fd7acfbcfa11
 theme4-flip-menu-settings 10a3634af7f569bd
 theme4-flip-menu-wear-check 94cbb4c5b739555d
 theme4-flip-history-menu 75b9e3042fed6922
-theme4-flip-settings ae49d80565723fd8
+theme4-flip-settings 15efa2cb88f1f71e
 theme4-flip-settings-appearance cdd737719cd9042e
 theme4-flip-settings-more ea0fe195a82a6e8b
 theme4-flip-about 8d49ff8aab860f47
@@ -599,7 +609,7 @@ theme4-flip-bluetooth-pair bb9dc4cac48f7480
 theme4-flip-bluetooth-beyblade-x 5585d13744003ebd
 theme4-flip-bluetooth-beyblade-x-held 9f44f0d9b85389ed
 theme4-flip-theme-editor 8945dbbf61a556a4
-theme4-flip-effect-editor 5d08e84b0396189c
+theme4-flip-effect-editor 6f16f2d4be7d6b38
 theme4-flip-celebrate-editor 77e384d1030d2a34
 theme4-flip-battery-icon-editor f75621fc75c4671b
 theme4-flip-min-rpm-editor 8327ea0b24b35f0a
@@ -631,6 +641,7 @@ theme4-flip-diagnostics de7b561136472df7
 theme5-main f09a8e2802b3a613
 theme5-main-tilted 09cd82b8c19e4686
 theme5-main-idle 22be31e870e40433
+theme5-main-too-slow 80fee2cba7f05282
 theme5-main-charging dc073332536424d4
 theme5-main-idle-charging b4afd604498db46b
 theme5-recap e8d37af14f6a2f02
@@ -649,7 +660,7 @@ theme5-menu-charging b9556729cacfc510
 theme5-menu-settings 750f83d0bae814ed
 theme5-menu-wear-check f5712febdfc2428d
 theme5-history-menu e54007a510c943cb
-theme5-settings d2b535e8c36819c9
+theme5-settings 15be706affab448f
 theme5-settings-appearance 8ad4cb42d129b401
 theme5-settings-more 2bbed015fadd5cc3
 theme5-about 6a9c90a4f69d96db
@@ -662,7 +673,7 @@ theme5-bluetooth-pair d9b6f45ae6e422f9
 theme5-bluetooth-beyblade-x c9ed628eed106f79
 theme5-bluetooth-beyblade-x-held e58531b7f5e97331
 theme5-theme-editor 235356ec95b4ff21
-theme5-effect-editor 065cf43f1bba43cf
+theme5-effect-editor 681f47653134d913
 theme5-celebrate-editor 27bef6436bed9885
 theme5-battery-icon-editor 3086a670e86d253f
 theme5-min-rpm-editor b583ea7251752ff3
@@ -694,6 +705,7 @@ theme5-diagnostics de7b561136472df7
 theme5-flip-main 6308de430dd2f2b3
 theme5-flip-main-tilted 1a046116c5a1c5be
 theme5-flip-main-idle 22be31e870e40433
+theme5-flip-main-too-slow 0bd9457a6f8eb712
 theme5-flip-main-charging cc20228aabb38654
 theme5-flip-main-idle-charging b4afd604498db46b
 theme5-flip-recap bc2d0c1e7f494f25
@@ -712,7 +724,7 @@ theme5-flip-menu-charging b9556729cacfc510
 theme5-flip-menu-settings 750f83d0bae814ed
 theme5-flip-menu-wear-check f5712febdfc2428d
 theme5-flip-history-menu e54007a510c943cb
-theme5-flip-settings d2b535e8c36819c9
+theme5-flip-settings 15be706affab448f
 theme5-flip-settings-appearance 8ad4cb42d129b401
 theme5-flip-settings-more c503a0e7572309c3
 theme5-flip-about 6a9c90a4f69d96db
@@ -725,7 +737,7 @@ theme5-flip-bluetooth-pair d9b6f45ae6e422f9
 theme5-flip-bluetooth-beyblade-x c9ed628eed106f79
 theme5-flip-bluetooth-beyblade-x-held e58531b7f5e97331
 theme5-flip-theme-editor 235356ec95b4ff21
-theme5-flip-effect-editor 065cf43f1bba43cf
+theme5-flip-effect-editor 681f47653134d913
 theme5-flip-celebrate-editor 27bef6436bed9885
 theme5-flip-battery-icon-editor 3086a670e86d253f
 theme5-flip-min-rpm-editor b583ea7251752ff3
@@ -757,6 +769,7 @@ theme5-flip-diagnostics de7b561136472df7
 theme6-main 63f004017397dd5e
 theme6-main-tilted a4293dd3c6826a57
 theme6-main-idle 42e4ddfdaa5af58b
+theme6-main-too-slow e2c6529cc0bef05b
 theme6-main-charging 086ec9a3c7a771b1
 theme6-main-idle-charging 652a2708fca376c3
 theme6-recap cdf2e7f2df854fc6
@@ -775,7 +788,7 @@ theme6-menu-charging c3793ee87a82ec21
 theme6-menu-settings 8df219df17743415
 theme6-menu-wear-check 99de2c2157020d95
 theme6-history-menu 02350ffa3048902e
-theme6-settings 4eb858645bb4a8c0
+theme6-settings 281cfa257d538f26
 theme6-settings-appearance 7bb60fb87d400694
 theme6-settings-more 379e0fd977c8b22b
 theme6-about 6f4637e302035293
@@ -788,7 +801,7 @@ theme6-bluetooth-pair ca59f48cbc644750
 theme6-bluetooth-beyblade-x 90d5480300e01ec9
 theme6-bluetooth-beyblade-x-held d6c9439981dfbff9
 theme6-theme-editor a19192e45cdacbd9
-theme6-effect-editor b42b13c95357c41d
+theme6-effect-editor 3b9f2ad12219d039
 theme6-celebrate-editor ba523fb65e2aed40
 theme6-battery-icon-editor 0933852e5eb0d347
 theme6-min-rpm-editor a6c335781fb0b98e
@@ -820,6 +833,7 @@ theme6-diagnostics de7b561136472df7
 theme6-flip-main 92a0bb2145d042ba
 theme6-flip-main-tilted 042331674825f5ef
 theme6-flip-main-idle 42e4ddfdaa5af58b
+theme6-flip-main-too-slow 4394d7467d339b37
 theme6-flip-main-charging f5e7e3a5ba66b8bd
 theme6-flip-main-idle-charging 652a2708fca376c3
 theme6-flip-recap 24dead5188142f0d
@@ -838,7 +852,7 @@ theme6-flip-menu-charging c3793ee87a82ec21
 theme6-flip-menu-settings 8df219df17743415
 theme6-flip-menu-wear-check 99de2c2157020d95
 theme6-flip-history-menu 02350ffa3048902e
-theme6-flip-settings 4eb858645bb4a8c0
+theme6-flip-settings 281cfa257d538f26
 theme6-flip-settings-appearance 7bb60fb87d400694
 theme6-flip-settings-more d0e2e0aad40e5f2b
 theme6-flip-about 6f4637e302035293
@@ -851,7 +865,7 @@ theme6-flip-bluetooth-pair ca59f48cbc644750
 theme6-flip-bluetooth-beyblade-x 90d5480300e01ec9
 theme6-flip-bluetooth-beyblade-x-held d6c9439981dfbff9
 theme6-flip-theme-editor a19192e45cdacbd9
-theme6-flip-effect-editor b42b13c95357c41d
+theme6-flip-effect-editor 3b9f2ad12219d039
 theme6-flip-celebrate-editor ba523fb65e2aed40
 theme6-flip-battery-icon-editor 0933852e5eb0d347
 theme6-flip-min-rpm-editor a6c335781fb0b98e
@@ -883,6 +897,7 @@ theme6-flip-diagnostics de7b561136472df7
 theme7-main dae5778741343979
 theme7-main-tilted d957f612539c8184
 theme7-main-idle 638a1fb5d35fcf7b
+theme7-main-too-slow f947860447a1684c
 theme7-main-charging 081f927d3d7a63f6
 theme7-main-idle-charging 0763a99a56025fb3
 theme7-recap f2cf3c9628066956
@@ -901,7 +916,7 @@ theme7-menu-charging 3bfd785b2fe0f10a
 theme7-menu-settings 9fd05ff8be54a595
 theme7-menu-wear-check 9a275257f6b1a995
 theme7-history-menu 856c2740c92add91
-theme7-settings 857fc1642f838127
+theme7-settings 9ffdff4e4f473b35
 theme7-settings-appearance 20dacb2def9230c5
 theme7-settings-more 7f86aab3b9cc2a13
 theme7-about 008658b679fc94a7
@@ -914,7 +929,7 @@ theme7-bluetooth-pair e0d83d16eac2a6e7
 theme7-bluetooth-beyblade-x 4ddfc32bf1c279b5
 theme7-bluetooth-beyblade-x-held e1392b47414d14dd
 theme7-theme-editor 2e98120b245fb857
-theme7-effect-editor 736cd30886d31074
+theme7-effect-editor 32b528feb3f3f750
 theme7-celebrate-editor 6aebd8bbe377b203
 theme7-battery-icon-editor bb3e50d254fa8f3b
 theme7-min-rpm-editor 638c6a96a4cf0009
@@ -946,6 +961,7 @@ theme7-diagnostics de7b561136472df7
 theme7-flip-main 2e2dd1eec9121259
 theme7-flip-main-tilted ba3108287f3ea5f4
 theme7-flip-main-idle 638a1fb5d35fcf7b
+theme7-flip-main-too-slow 56ac5bd583b5078c
 theme7-flip-main-charging 2785903716f31736
 theme7-flip-main-idle-charging 0763a99a56025fb3
 theme7-flip-recap 678d2d0cd2f2e669
@@ -964,7 +980,7 @@ theme7-flip-menu-charging 3bfd785b2fe0f10a
 theme7-flip-menu-settings 9fd05ff8be54a595
 theme7-flip-menu-wear-check 9a275257f6b1a995
 theme7-flip-history-menu 856c2740c92add91
-theme7-flip-settings 857fc1642f838127
+theme7-flip-settings 9ffdff4e4f473b35
 theme7-flip-settings-appearance 20dacb2def9230c5
 theme7-flip-settings-more 18cb7b851611d713
 theme7-flip-about 008658b679fc94a7
@@ -977,7 +993,7 @@ theme7-flip-bluetooth-pair e0d83d16eac2a6e7
 theme7-flip-bluetooth-beyblade-x 4ddfc32bf1c279b5
 theme7-flip-bluetooth-beyblade-x-held e1392b47414d14dd
 theme7-flip-theme-editor 2e98120b245fb857
-theme7-flip-effect-editor 736cd30886d31074
+theme7-flip-effect-editor 32b528feb3f3f750
 theme7-flip-celebrate-editor 6aebd8bbe377b203
 theme7-flip-battery-icon-editor bb3e50d254fa8f3b
 theme7-flip-min-rpm-editor 638c6a96a4cf0009
@@ -1009,6 +1025,7 @@ theme7-flip-diagnostics de7b561136472df7
 theme8-main bd7b869e7f79c97d
 theme8-main-tilted 68219311768a2078
 theme8-main-idle f4447227b15398db
+theme8-main-too-slow f96b8be1410497e8
 theme8-main-charging 5516eb5f3eb8e2a2
 theme8-main-idle-charging a95b68027af66b53
 theme8-recap e337b9a158906b8e
@@ -1027,7 +1044,7 @@ theme8-menu-charging b14d5296e0f576a6
 theme8-menu-settings 32e6403ff9775375
 theme8-menu-wear-check 30fb4fc32bf203f5
 theme8-history-menu 4bcb8d6043b30e0d
-theme8-settings 34dd27155a132d13
+theme8-settings 3f7d7a18a0bdac31
 theme8-settings-appearance c9c1db1a318ca487
 theme8-settings-more f1a63c295d1c3973
 theme8-about 200eecd096815a67
@@ -1040,7 +1057,7 @@ theme8-bluetooth-pair 5e65e9acc81374e3
 theme8-bluetooth-beyblade-x 18e66fbab297466d
 theme8-bluetooth-beyblade-x-held 0dfddf5a0800a6f5
 theme8-theme-editor 052cbaa5937a353b
-theme8-effect-editor 605f618e13a02aad
+theme8-effect-editor 797d423d715b2d89
 theme8-celebrate-editor db9964d4a9bcae47
 theme8-battery-icon-editor 497184035503854b
 theme8-min-rpm-editor 10acc86a4c5b3f65
@@ -1072,6 +1089,7 @@ theme8-diagnostics de7b561136472df7
 theme8-flip-main 71caa2308461c6fd
 theme8-flip-main-tilted 9a65075a7588c7a8
 theme8-flip-main-idle f4447227b15398db
+theme8-flip-main-too-slow 4c4be53137da19e8
 theme8-flip-main-charging 61e944aff5c5344a
 theme8-flip-main-idle-charging a95b68027af66b53
 theme8-flip-recap bbade5aa75c80cd9
@@ -1090,7 +1108,7 @@ theme8-flip-menu-charging b14d5296e0f576a6
 theme8-flip-menu-settings 32e6403ff9775375
 theme8-flip-menu-wear-check 30fb4fc32bf203f5
 theme8-flip-history-menu 4bcb8d6043b30e0d
-theme8-flip-settings 34dd27155a132d13
+theme8-flip-settings 3f7d7a18a0bdac31
 theme8-flip-settings-appearance c9c1db1a318ca487
 theme8-flip-settings-more 8aeb0cfab961e673
 theme8-flip-about 200eecd096815a67
@@ -1103,7 +1121,7 @@ theme8-flip-bluetooth-pair 5e65e9acc81374e3
 theme8-flip-bluetooth-beyblade-x 18e66fbab297466d
 theme8-flip-bluetooth-beyblade-x-held 0dfddf5a0800a6f5
 theme8-flip-theme-editor 052cbaa5937a353b
-theme8-flip-effect-editor 605f618e13a02aad
+theme8-flip-effect-editor 797d423d715b2d89
 theme8-flip-celebrate-editor db9964d4a9bcae47
 theme8-flip-battery-icon-editor 497184035503854b
 theme8-flip-min-rpm-editor 10acc86a4c5b3f65
@@ -1135,6 +1153,7 @@ theme8-flip-diagnostics de7b561136472df7
 theme9-main 52e0a8566dc033c6
 theme9-main-tilted aadf5b41e7f4e053
 theme9-main-idle c522bd67883f1acb
+theme9-main-too-slow ddac65a12716c19b
 theme9-main-charging d9d1849653f90b9d
 theme9-main-idle-charging a4b1145535952e03
 theme9-recap 25d8029b85a786b6
@@ -1153,7 +1172,7 @@ theme9-menu-charging 1ebf9cb072aba379
 theme9-menu-settings 718ebaac8845fb55
 theme9-menu-wear-check 82ee274bd64ddf65
 theme9-history-menu 2b26a505d9c2e026
-theme9-settings aa1682737181ad04
+theme9-settings b6fa3082aeae308a
 theme9-settings-appearance d33498917267a338
 theme9-settings-more 4a280c0f28a2e20b
 theme9-about a24b26ab38dc561b
@@ -1166,7 +1185,7 @@ theme9-bluetooth-pair 7037f36ff0fa50f4
 theme9-bluetooth-beyblade-x 94c26c00a66852f9
 theme9-bluetooth-beyblade-x-held 671ce9274fbbdb29
 theme9-theme-editor 486ba44715e829d4
-theme9-effect-editor fb488cb881e15cc0
+theme9-effect-editor f4a4e04aa8266acc
 theme9-celebrate-editor 7bd4b15484ac4a50
 theme9-battery-icon-editor af652cab1467854f
 theme9-min-rpm-editor 0d0db3b36169e896
@@ -1198,6 +1217,7 @@ theme9-diagnostics de7b561136472df7
 theme9-flip-main 6f147665ccb0a21e
 theme9-flip-main-tilted afa34631b0ab5b2b
 theme9-flip-main-idle c522bd67883f1acb
+theme9-flip-main-too-slow f413e537349945d3
 theme9-flip-main-charging cb0aaa87aa2c955d
 theme9-flip-main-idle-charging a4b1145535952e03
 theme9-flip-recap eb794ff409e8c0b9
@@ -1216,7 +1236,7 @@ theme9-flip-menu-charging 1ebf9cb072aba379
 theme9-flip-menu-settings 718ebaac8845fb55
 theme9-flip-menu-wear-check 82ee274bd64ddf65
 theme9-flip-history-menu 2b26a505d9c2e026
-theme9-flip-settings aa1682737181ad04
+theme9-flip-settings b6fa3082aeae308a
 theme9-flip-settings-appearance d33498917267a338
 theme9-flip-settings-more e36cdce084e88f0b
 theme9-flip-about a24b26ab38dc561b
@@ -1229,7 +1249,7 @@ theme9-flip-bluetooth-pair 7037f36ff0fa50f4
 theme9-flip-bluetooth-beyblade-x 94c26c00a66852f9
 theme9-flip-bluetooth-beyblade-x-held 671ce9274fbbdb29
 theme9-flip-theme-editor 486ba44715e829d4
-theme9-flip-effect-editor fb488cb881e15cc0
+theme9-flip-effect-editor f4a4e04aa8266acc
 theme9-flip-celebrate-editor 7bd4b15484ac4a50
 theme9-flip-battery-icon-editor af652cab1467854f
 theme9-flip-min-rpm-editor 0d0db3b36169e896
@@ -1261,6 +1281,7 @@ theme9-flip-diagnostics de7b561136472df7
 custom-main b8550e5d0f69df72
 custom-main-tilted 0a609e34d125324d
 custom-main-idle ec85d7e317b230e8
+custom-main-too-slow 290b9deb524d50e5
 custom-main-charging bbc05fd698d7b57b
 custom-main-idle-charging 16de095439c73ec8
 custom-recap 22690bca7700c14b
@@ -1279,7 +1300,7 @@ custom-menu-charging 6c6f5b5cc64d230a
 custom-menu-settings 1a979f04779b5989
 custom-menu-wear-check 6393af2970237021
 custom-history-menu 8c8c0628e6b92917
-custom-settings 70e6870af09265aa
+custom-settings ec4276df8bb8292e
 custom-settings-appearance 4cd75279f4a04e26
 custom-settings-more ee7be7262d816e91
 custom-about 112bb42a73fe8298
@@ -1292,7 +1313,7 @@ custom-bluetooth-pair ff2bec0020038867
 custom-bluetooth-beyblade-x 747d5c96599340ed
 custom-bluetooth-beyblade-x-held e0e6a90c8823da31
 custom-theme-editor d4c7afce698799c7
-custom-effect-editor 2ceb562112c799a5
+custom-effect-editor 29531e0afc2bc035
 custom-celebrate-editor 51e3050b43e9856b
 custom-battery-icon-editor 02bd9fc5791f8ef5
 custom-min-rpm-editor c4174d72f4cc97d7
@@ -1324,6 +1345,7 @@ custom-diagnostics 08f11697ef5e7a65
 custom-flip-main dd2ac5525f3b3802
 custom-flip-main-tilted 8dd7997d1c58f4e1
 custom-flip-main-idle ec85d7e317b230e8
+custom-flip-main-too-slow 696a6a502233cb4d
 custom-flip-main-charging 342b90872dee47fb
 custom-flip-main-idle-charging 16de095439c73ec8
 custom-flip-recap bbe19a830d1a7e55
@@ -1342,7 +1364,7 @@ custom-flip-menu-charging 6c6f5b5cc64d230a
 custom-flip-menu-settings 1a979f04779b5989
 custom-flip-menu-wear-check 6393af2970237021
 custom-flip-history-menu 8c8c0628e6b92917
-custom-flip-settings 70e6870af09265aa
+custom-flip-settings ec4276df8bb8292e
 custom-flip-settings-appearance 4cd75279f4a04e26
 custom-flip-settings-more 502accd9fa402415
 custom-flip-about 112bb42a73fe8298
@@ -1355,7 +1377,7 @@ custom-flip-bluetooth-pair ff2bec0020038867
 custom-flip-bluetooth-beyblade-x 747d5c96599340ed
 custom-flip-bluetooth-beyblade-x-held e0e6a90c8823da31
 custom-flip-theme-editor d4c7afce698799c7
-custom-flip-effect-editor 2ceb562112c799a5
+custom-flip-effect-editor 29531e0afc2bc035
 custom-flip-celebrate-editor 51e3050b43e9856b
 custom-flip-battery-icon-editor 02bd9fc5791f8ef5
 custom-flip-min-rpm-editor c4174d72f4cc97d7

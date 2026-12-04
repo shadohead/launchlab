@@ -264,10 +264,11 @@ static void bootDefaults() {
    assert(!batteryIcon && Preferences::data==before && !prefs.writes && Serial.last.empty());}
   freshStore();assert(prefs.putUChar(BatteryIconSetting::KEY,7)==1);{const auto before=Preferences::data;batteryIcon=false;boot();
    assert(batteryIcon && Preferences::data==before && !prefs.writes && Serial.last=="BATTERY_ICON_SETTING_NOTICE invalid_saved_value_retained_using_on");}
-  // Min RPM (0.21.0): 4,000 rpm with no saved choice; a saved step count is
+  // Min RPM: 3,000 rpm with no saved choice (0.21.1; 4,000 in 0.21.0); a
+  // saved step count, 4,000 among them, is
   // kept; one out of range reads as the default, is kept, and says so.
-  freshStore();minRpmSteps=2;boot();assert(minRpmSteps==MinRpm::DEFAULT_STEPS && Preferences::data.empty() && !prefs.writes);
-  for(uint8_t steps:{MinRpm::MIN_STEPS,uint8_t(11),MinRpm::MAX_STEPS}) {
+  freshStore();minRpmSteps=2;boot();assert(minRpmSteps==MinRpm::DEFAULT_STEPS && MinRpm::rpm(minRpmSteps)==3000 && Preferences::data.empty() && !prefs.writes);
+  for(uint8_t steps:{MinRpm::MIN_STEPS,uint8_t(8),uint8_t(11),MinRpm::MAX_STEPS}) {
     freshStore();assert(prefs.putUChar(MinRpmSetting::KEY,steps)==1);const auto before=Preferences::data;minRpmSteps=MinRpm::DEFAULT_STEPS;boot();
     assert(minRpmSteps==steps && Preferences::data==before && !prefs.writes && Serial.last.empty());
   }
@@ -641,7 +642,7 @@ int main(){
   // nothing, hold B cancels, Apply takes it at once and saves it inside a
   // checkpoint, and Apply of the same value writes nothing.
   reset();edit(unsigned(Controls::Setting::MinRpm));assert(controls.draft==MinRpm::DEFAULT_STEPS);
-  buttonB();assert(controls.draft==9 && minRpmSteps==MinRpm::DEFAULT_STEPS && !prefs.writes);
+  buttonB();assert(controls.draft==MinRpm::DEFAULT_STEPS+1 && minRpmSteps==MinRpm::DEFAULT_STEPS && !prefs.writes);
   holdB();assert(controls.page==Page::Settings && minRpmSteps==MinRpm::DEFAULT_STEPS && !prefs.writes);
   edit(unsigned(Controls::Setting::MinRpm));
   for(unsigned i=MinRpm::DEFAULT_STEPS;i<MinRpm::MAX_STEPS;++i)buttonB();
