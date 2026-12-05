@@ -99,7 +99,15 @@ def parse_list(lines):
             header = dict(part.split('=', 1) for part in text.split()[1:] if '=' in part)
         elif text.startswith('MILESTONE_ROW '):
             fields = dict(part.split('=', 1) for part in text.split()[1:] if '=' in part)
-            effects = tuple(fields['effects'].split('+')) if 'effects' in fields else (fields['effect'],)
+            effects = tuple(fields['effects'].split('+')) if fields.get('effects') else (fields.get('effect', ''),)
+            # A name with a space (an added effect's, or "Missing effect" for a
+            # slot deleted since) splits apart, and a deleted slot plays nothing
+            # (`effects=` empty): the pool's bits are the row then, an added
+            # slot by its id (96 up). The 0.22.0 smoke met one left by the
+            # 0.21.1 gate's loaded rollback.
+            if 'pool' in fields and not all(e in EFFECTS for e in effects):
+                mask = int(fields['pool'], 16)
+                effects = tuple(EFFECTS[i] if i < len(EFFECTS) else i for i in range(128) if mask >> i & 1)
             rows.append((int(fields['rpm']), effects[0] if len(effects) == 1 else effects))
             picks.append(fields.get('next'))
     header['next'] = picks

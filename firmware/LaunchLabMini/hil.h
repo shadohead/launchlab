@@ -813,6 +813,21 @@ LOOP_HELPER static void hilCommand(char *line) {
     Hil::reply("HIL_OK bests standard_three=%.1f standard_single=%.1f tcrt_three=%.1f tcrt_single=%.1f revision=%lu\n",
       personalBests.rpm[0],personalBests.rpm[1],personalBests.rpm[2],personalBests.rpm[3],(unsigned long)personalBests.revision);return;
   }
+  if(!strcmp(cmd,"training")) {
+    // !training: Training's record (each played drill's best stars and sets,
+    // the power base) and the open set, if any; !training clear forgets the
+    // record as a new unit has it (saved with the settings), so a scenario's
+    // stars and base do not depend on what earlier runs left.
+    const char *what=arg();
+    if(what && !strcmp(what,"clear")){trainingProgress=Training::Progress{};settingsSave.mark(SettingsSave::Training);}
+    char best[10*Training::Progress::SLOTS+1]="";size_t at=0;
+    for(unsigned i=0;i<Training::Progress::SLOTS;++i)if(trainingProgress.sets[i])
+      at+=snprintf(best+at,sizeof(best)-at,"%s%u:%u/%u",at?",":"",i,trainingProgress.best[i],trainingProgress.sets[i]);
+    const auto &run=controls.run;const bool opened=run.reps()>0;  // reps() is 0 until a drill was opened
+    Hil::reply("HIL_OK training base=%u played=%s open=%d drill=%u phase=%u count=%u reps=%u hits=%u notice=%u run_base=%.0f floor=%.0f\n",
+      unsigned(trainingProgress.base),at?best:"none",controls.page==Controls::Page::Drill,opened?unsigned(run.drill().id):255u,unsigned(run.phase()),
+      run.count(),run.reps(),run.hits(),unsigned(run.notice()),run.base(),run.floor());return;
+  }
   if(!strcmp(cmd,"legacytable")) {
     // !legacytable write: 0.15's table record in both of its slots (mile0,
     // mile1), as 0.15 leaves it after two saves, so nvs_tight can build the

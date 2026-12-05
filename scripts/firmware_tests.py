@@ -79,7 +79,7 @@ aura_effects alchemy_effects phantom_effects armory_effects grimoire_effects rip
 fx_effects fx_sound fx_music music_stream fx_fuzz fx_share effect_store loaded_compat loaded_effects fx_transfer
 shake_wake wear_check rpm_curve power_lab frame_rows adc_clock mic_rpm mic_view mic_session
 dark_display ble_security ble_battle_pass ble_motion bluetooth_setting radio_calibration
-battle_beacon rival_book battle_session battle_ui
+battle_beacon rival_book battle_session battle_ui training training_ui
 '''.split()
 
 # Libraries a VQF suite links besides the filter: share codes are zlib streams.
@@ -96,17 +96,17 @@ pm1_idle power_key_pipeline idle_power_pipeline sensor_idle_pipeline save_paths
 cpu_power_pipeline hil_isolation mic_isolation usb_flush hil_rig_upload usb_command_pipeline
 ui_render hil_themes hil_milestones hil_commands usb_config wear_pipeline usb_standby_pipeline keep_awake status_feeds
 codec_handover sleep_scale hil_since_boot main_layout listing_pipeline restore_pipeline hil_power_bounds hil_stalled_transfers
-analysis_pipeline analysis_lifecycle analysis_worker analysis_result_persistence calibration_export analysis_release
+analysis_pipeline analysis_lifecycle analysis_worker analysis_result_persistence calibration_export analysis_release training_pipeline
 '''.split()
 
 # Python unit tests: the private-corpus runner's synthetic contracts (no
 # private data), the mic capture tool, the release gate, its orchestration plan and its evidence keys, the since-boot check, the host suite's
 # compile cache, the build gate, the build's static RAM check and its wrapped-function check, the HIL settings walk, the public
 # repo's include layout, the CI checkout's frozen releases, the rig's status read, the HIL preflight, the mic stop wait,
-# the mic page's IMU gaps, nvs_tight's history fill, restore_partial's checks, nvs_erased against a firmware model, boot notices after a restart that lost its USB output, min_rpm's snapshot order, the host's USB wedge recovery, the unit flashing tool and its ledger, the contributor proof and the public sync.
+# the mic page's IMU gaps, nvs_tight's history fill, restore_partial's checks, nvs_erased against a firmware model, boot notices after a restart that lost its USB output, min_rpm's snapshot order, milestone rows naming added effects, Training's held pull, the host's USB wedge recovery, the unit flashing tool and its ledger, the contributor proof and the public sync.
 PYTHON_TESTS = ('captured_replay_runner mic_capture release_gate release_gate_plan gate_evidence hil_since_boot firmware_channels host_cc_cache build_gate '
                 'static_ram link_wraps hil_overhead hil_settings_walk public_layout ci_checkout hil_status_read hil_preflight hil_mic_stop_wait hil_mic_gaps hil_history_fill hil_restore_partial hil_nvs_erased '
-                'hil_boot_notice hil_snapshot_order hil_usb_recovery flash_unit '
+                'hil_boot_notice hil_snapshot_order hil_milestone_list hil_held_pull hil_usb_recovery flash_unit '
                 'firmware_proof sync_public_firmware').split()
 
 # Replay checks on firmware/evidence: (check script, replay source or None).

@@ -13,7 +13,7 @@ public:
   // 32 bits since Min RPM (0.21.0) needed a seventeenth.
   enum Item:uint32_t {Sleep=1,Rpm=2,Brightness=4,Flip=8,Sensor=16,Appearance=32,Mount=64,Pin=128,ExtPower=256,Milestones=512,ShakeWake=1024,BatteryIcon=2048,
     Bluetooth=4096,Bonds=8192,Name=16384,PassConfirmed=32768,MinRpm=65536,
-    AnalysisResult=131072,Battles=262144};
+    AnalysisResult=131072,Battles=262144,Training=524288};
   // Bit for a Controls::Setting row: Sleep, Rpm, Brightness, Flip, Sensor,
   // Theme, BestEffect, Celebrate, Sound, Mount, ShakeWake, then BatteryIcon,
   // Bluetooth and MinRpm after Wipe all and About, which save nothing. The

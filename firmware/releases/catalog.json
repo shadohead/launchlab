@@ -1114,5 +1114,20 @@
       "tcrt5000"
     ],
     "published_channel": "beta"
+  },
+  {
+    "release": "0.22.0-sticks3-songs-pm",
+    "runtime_version": "0.22.0-sticks3-songs-pm",
+    "board": "M5StickS3 K150",
+    "date": "2026-12-05",
+    "binary": "LaunchLabMini.ino.bin",
+    "binary_bytes": 2377632,
+    "sha256": "9715555c00e7247e6e01d4dc2726c33570366cb04789d945ba2b43de33c4a1b2",
+    "application_offset": "0x10000",
+    "profiles": [
+      "qre1113",
+      "tcrt5000"
+    ],
+    "published_channel": "beta"
   }
 ]

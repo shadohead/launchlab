@@ -41,6 +41,7 @@ static uint32_t clockMs=10000;static int64_t esp_timer_get_time(){return int64_t
 #include "bluetooth_setting.h"
 #include "ble_link_fake.h"
 #include "battles_setting.h"
+#include "training_setting.h"
 #include "battle_radio_fake.h"
 #include "shake_wake_setting.h"
 #include "battery_icon_setting.h"
@@ -74,6 +75,7 @@ using Controls::Page;
 static Controls::State controls;
 // Battles: the real session and record, the sketch's own BattleFeed below.
 #define LOOP_HELPER
+static Training::Progress trainingProgress;
 static bool battlesOn=BattlesSetting::DEFAULT_ON;static uint8_t battleMatchTo=Battle::MATCH_SHORT;static unsigned matchCheers=0;static void matchWonSound(){++matchCheers;}
 static Battle::Book rivals;static Battle::Session battle;static uint32_t loggedRivals=0;
 static uint32_t esp_random(){return 0x5a5a;}

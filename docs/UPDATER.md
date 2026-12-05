@@ -8,7 +8,7 @@ Ordinary Update blocks downgrades and unknown or incomplete applications. Repair
 
 <!-- current-release:start summary -->
 The current stable release is **0.21.0** (`0.21.0-sticks3-songs-pm`): [0.21.0 release notes](../firmware/releases/0.21.0-sticks3-songs-pm/README.md) and [build context](FIRMWARE_0.21.0.md).
-The current beta is **0.21.1** (`0.21.1-sticks3-songs-pm`): [0.21.1 release notes](../firmware/releases/0.21.1-sticks3-songs-pm/README.md) and [build context](FIRMWARE_0.21.1.md).
+The current beta is **0.22.0** (`0.22.0-sticks3-songs-pm`): [0.22.0 release notes](../firmware/releases/0.22.0-sticks3-songs-pm/README.md) and [build context](FIRMWARE_0.22.0.md).
 <!-- current-release:end -->
 These lines are generated from [`site/public/firmware/versions.json`](../site/public/firmware/versions.json), the file the updater reads, by `scripts/render-current-release.py`.
 Every other document that shows the current release is generated the same way, and each release's own build context points here instead of naming a newer release.

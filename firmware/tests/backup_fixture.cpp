@@ -11,7 +11,9 @@
 // holding effects past value 63: a format 6 backup (backup-export-wide.txt).
 // With `loaded`, the wide backup plus two added effects (a comet with its
 // packed source, a spark without), Best effect and a milestone pool naming
-// them: a format 7 backup (backup-export-loaded.txt).
+// them: a format 7 backup (backup-export-loaded.txt). With `training`, the
+// loaded backup plus Training's record (Full power three stars, Flat launch
+// one, a 10,000 rpm power base): a format 8 backup (backup-export-training.txt).
 #include "../LaunchLabMini/device_backup.h"
 #include "../tools/fx/fx_share.h"
 #include <cstdio>
@@ -20,7 +22,8 @@
 #include <cstring>
 
 int main(int argc,char **argv) {
-  const bool loaded=argc>1 && !std::strcmp(argv[1],"loaded");
+  const bool training=argc>1 && !std::strcmp(argv[1],"training");
+  const bool loaded=training || (argc>1 && !std::strcmp(argv[1],"loaded"));
   const bool wide=loaded || (argc>1 && !std::strcmp(argv[1],"wide")),effectSet=wide || (argc>1 && !std::strcmp(argv[1],"effect-set"));
   const bool themes=argc>1 && !std::strcmp(argv[1],"themes"),pools=effectSet || (argc>1 && !std::strcmp(argv[1],"pools")),milestones=pools || (argc>1 && !std::strcmp(argv[1],"milestones"));
   DeviceBackup::Contents c;
@@ -71,12 +74,15 @@ int main(int argc,char **argv) {
     const Milestones::Row rows[]={{9000,Appearance::Effect::Sparkles},{12000,Milestones::Pool(EffectSet::flag(Appearance::Effect(96))|EffectSet::flag(Appearance::Effect(97)))}};
     c.hasMilestones=c.milestones.set(Milestones::Mode::Both,rows,2)==Milestones::Problem::None;
   }
-  const char *runtime=loaded?"0.19.0-sticks3-pm":wide?"0.18.0-sticks3-anime-pm":effectSet?"0.17.0-sticks3-anime-pm":pools?"0.16.0-sticks3-effects-pm":milestones?"0.15.0-sticks3-milestone-pm":"0.11.0-sticks3-themes-backup";
+  if(training){c.hasTraining=true;c.training.setBase(10000);c.training.finish(0,3);c.training.finish(1,1);c.training.finish(1,0);}
+  const char *runtime=training?"0.22.0-sticks3-songs-pm":loaded?"0.19.0-sticks3-pm":wide?"0.18.0-sticks3-anime-pm":effectSet?"0.17.0-sticks3-anime-pm":pools?"0.16.0-sticks3-effects-pm":milestones?"0.15.0-sticks3-milestone-pm":"0.11.0-sticks3-themes-backup";
   std::vector<uint8_t> buffer(DeviceBackup::encodedBound(c));const size_t n=DeviceBackup::encode(c,runtime,buffer.data(),buffer.size());
   if(!n){std::fprintf(stderr,"backup does not encode\n");return 1;}
   // Unrelated log lines interleave with a real export; the parser must skip them.
   std::printf("RPM_STATE state=ready t_us=1 contrast=900.0 noise=4.0\n");
-  if(loaded)std::printf("BACKUP_BEGIN format=%lu bytes=%u records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u runtime=%s\n",(unsigned long)c.format(),
+  if(training)std::printf("BACKUP_BEGIN format=%lu bytes=%u records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u training=%d runtime=%s\n",
+    (unsigned long)c.format(),unsigned(n),c.practice.size(),c.practice.sessions(),c.hasMotion,c.hasThemes,c.hasMilestones,c.hasEffectSet,c.loadedCount,c.hasTraining,runtime);
+  else if(loaded)std::printf("BACKUP_BEGIN format=%lu bytes=%u records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u runtime=%s\n",(unsigned long)c.format(),
     unsigned(n),c.practice.size(),c.practice.sessions(),c.hasMotion,c.hasThemes,c.hasMilestones,c.hasEffectSet,c.loadedCount,runtime);
   else if(effectSet)std::printf("BACKUP_BEGIN format=%lu bytes=%u records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d runtime=%s\n",(unsigned long)c.format(),
     unsigned(n),c.practice.size(),c.practice.sessions(),c.hasMotion,c.hasThemes,c.hasMilestones,c.hasEffectSet,runtime);

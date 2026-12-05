@@ -52,6 +52,8 @@ LIGHT = ['--custom', 'ffff0000738e001f00009a000400c000', 'Paper']
 # The battle cards and the Battles pages, in both flips (the open battle's card keeps the level).
 BATTLE_FIXTURE = ROOT / 'firmware/tests/fixtures/ui_render_battle.txt'
 ANALYSIS_FIXTURE = ROOT / 'firmware/tests/fixtures/ui_render_analysis.txt'
+# Training's pages, every drill's explanation among them, in both flips (the launch page shows the level).
+TRAINING_FIXTURE = ROOT / 'firmware/tests/fixtures/ui_render_training.txt'
 MIN_READABLE_HEADER = 0.90
 DEVICE_FRAMES = ROOT / 'firmware/tests/fixtures/effect_device_frames.txt'
 # How far the model may sit from the device. Below it, where it would hide a
@@ -245,6 +247,8 @@ def main():
                                         text=True).stdout for theme in ([], LIGHT))
         analysis = ''.join(subprocess.run([str(build / 'ui_render'), '--analysis', *theme], check=True, capture_output=True,
                                           text=True).stdout for theme in ([], CUSTOM, LIGHT))
+        training = ''.join(subprocess.run([str(build / 'ui_render'), '--training', *theme], check=True, capture_output=True,
+                                          text=True).stdout for theme in ([], LIGHT))
         costs = cost_rows(build, DEVICE_FRAMES)
         loaded = subprocess.run([str(build / 'ui_render'), '--fx', *map(str, sorted(IDIOM.glob('*.fx')))], check=True,
                                 capture_output=True, text=True).stdout
@@ -282,7 +286,7 @@ def main():
         failed += 1
     for fixture, rendered in ((FIXTURE, frames), (CELEBRATIONS, effects), (LIGHT_FIXTURE, light),
                               (BATTLE_FIXTURE, battle),
-                              (ANALYSIS_FIXTURE, analysis)):
+                              (ANALYSIS_FIXTURE, analysis), (TRAINING_FIXTURE, training)):
         if update:
             fixture.write_text(rendered)
             print(f'Wrote {len(rendered.splitlines())} frame hashes to {fixture.relative_to(ROOT)}')
@@ -299,7 +303,7 @@ def main():
         return int(bool(failed))
     print(f'PASS: {len(frames.splitlines())} screen frames (every screen x 10 built-in themes x both flips, and a custom theme), '
           f'{len(effects.splitlines())} celebration frames, {len(light.splitlines())} light-theme frames and '
-          f'{len(battle.splitlines())} battle frames and {len(analysis.splitlines())} Analysis frames match the pinned renders; '
+          f'{len(battle.splitlines())} battle frames, {len(analysis.splitlines())} Analysis frames and {len(training.splitlines())} Training frames match the pinned renders; '
           f'{len(legibility.splitlines())} celebration frames (default, dark and light theme) keep the UI legible, and '
           f'{len(settled.splitlines())} frames from each effect\'s end through the next second equal the recap without it; '
           f'the cost model is at most {MEDIAN_SLACK_US / 1000:g} ms (median frame) and {PEAK_UNDER_US / 1000:g} ms (slowest frame) '

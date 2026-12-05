@@ -4,6 +4,7 @@
 #include "effect_set.h"
 #include "min_rpm.h"
 #include "mount_orientation.h"
+#include "training_drills.h"
 #include "wear_check.h"
 
 // Navigation never starts/stops measurement. Effects are handled by the sketch
@@ -12,8 +13,10 @@ namespace Controls {
 // Battery retains its persisted page ID; the menu and screen call it Device.
 // Analysis (0.21.0, experimental) took the value of the Mic RPM page it
 // replaced (0.20.7-0.20.11): neither is ever saved for wake.
+// Training's three pages (its playlists, a playlist's drills, a drill being
+// played) are never saved for wake either: they wake on the Menu's row.
 enum class Page:uint8_t {Main,Menu,HistoryMenu,History,Battery,Settings,Edit,NewSession,Tournament,Wipe,WearCheck,Analysis,About,
-  Bluetooth,ForgetPhones,EnableBluetooth,BeybladeX,Battles,Rival};
+  Bluetooth,ForgetPhones,EnableBluetooth,BeybladeX,Battles,Rival,Training,Drills,Drill};
 enum class Effect:uint8_t {None,Recap,BeginEdit,Preview,Apply,CancelEdit,Older,NewSession,Tournament,BeginWipe,ConfirmWipe,CancelWipe,ForgetPhones,ToggleBluetooth,
   ToggleBattles,ToggleMatchLength,AnalysisStop,AnalysisReplay};
 // The Menu, top to bottom, in three groups (0.20.9): what a session uses
@@ -22,15 +25,18 @@ enum class Effect:uint8_t {None,Recap,BeginEdit,Preview,Apply,CancelEdit,Older,N
 // Back. Through 0.20.8 the rows were in the order they were added
 // (MENU_ROWS_0208); 0.20.9 to 0.20.11 and the Min RPM builds had these
 // without Battles (MENU_ROWS_0209). Analysis (0.21.0) has Mic RPM's row: it
-// listens with the same mic and shows the same live RPM, and more.
-enum MenuRow:uint8_t {HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,BATTLES_ROW,WEAR_ROW,ANALYSIS_ROW,BATTERY_ROW,BLUETOOTH_ROW,SETTINGS_ROW,BACK_ROW};
-static constexpr unsigned MENU_COUNT=10;
+// listens with the same mic and shows the same live RPM, and more. Training
+// (0.22.0) leads the tools: 0.21.0 had these rows without it (MENU_ROWS_0210).
+enum MenuRow:uint8_t {HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,BATTLES_ROW,TRAINING_ROW,WEAR_ROW,ANALYSIS_ROW,BATTERY_ROW,BLUETOOTH_ROW,SETTINGS_ROW,BACK_ROW};
+static constexpr unsigned MENU_COUNT=11;
 // Bit i: row i starts a group, drawn with a little space above it.
-static constexpr unsigned MENU_GROUPS=(1u<<WEAR_ROW)|(1u<<BATTERY_ROW)|(1u<<BACK_ROW);
+static constexpr unsigned MENU_GROUPS=(1u<<TRAINING_ROW)|(1u<<BATTERY_ROW)|(1u<<BACK_ROW);
 // 0.20.7-0.20.8's rows before their Back (0.20.3 had the first six, earlier the first five).
 static constexpr MenuRow MENU_ROWS_0208[]={HISTORY_ROW,NEW_SESSION_ROW,BATTERY_ROW,SETTINGS_ROW,TOURNAMENT_ROW,WEAR_ROW,ANALYSIS_ROW};
 // The nine rows of 0.20.9-0.20.11 and the Min RPM builds, Back included.
 static constexpr MenuRow MENU_ROWS_0209[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,WEAR_ROW,ANALYSIS_ROW,BATTERY_ROW,BLUETOOTH_ROW,SETTINGS_ROW,BACK_ROW};
+// The ten rows of 0.21.0, with Battles and before Training.
+static constexpr MenuRow MENU_ROWS_0210[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,BATTLES_ROW,WEAR_ROW,ANALYSIS_ROW,BATTERY_ROW,BLUETOOTH_ROW,SETTINGS_ROW,BACK_ROW};
 // Values are stable (HIL `!set N`, saved wake navigation, the Bluetooth
 // protocol's setting ids); the screen shows them in ORDER. Shake to wake
 // (0.20.2) is listed right after Sleep after.
@@ -46,10 +52,11 @@ enum class Setting:uint8_t {Sleep,Rpm,Brightness,Flip,Sensor,Theme,BestEffect,Ce
 static constexpr unsigned SETTING_COUNT=16,ROWS=15;
 static constexpr bool BATTERY_ICON_DEFAULT=true;
 // The pages with the corner battery: the Menu, History and Battles lists,
-// Settings, its editors and About. Not Main (owner, 2026-11-05), the history graphs, the
+// the Training lists, Settings, its editors and About. Not Main (owner, 2026-11-05), the history graphs, the
 // Battery page or the pages that use the top band (Wear check, Mic RPM).
 constexpr bool showsCornerBattery(Page page) {
-  return page==Page::Menu || page==Page::HistoryMenu || page==Page::Settings || page==Page::Edit || page==Page::About || page==Page::Battles;
+  return page==Page::Menu || page==Page::HistoryMenu || page==Page::Settings || page==Page::Edit || page==Page::About || page==Page::Battles ||
+    page==Page::Training || page==Page::Drills;
 }
 // Main shows it only while the unit charges (0.20.9), so a plugged-in unit says so.
 constexpr bool showsChargingBattery(Page page){return page==Page::Main;}
@@ -98,6 +105,16 @@ struct State {
   // cycles through Random, these and Off.
   EffectSet::Mask offeredEffects=EffectSet::DEFAULT_MASK;
   WearCheck::Session wear;
+  // Training: the playlist row on its page (then Back), the drill row in the
+  // open playlist (then Back), and the drill being played. The sketch keeps
+  // the player's power base current: a drill opened here is marked against it.
+  // Min RPM as well: a launch slower than it never reaches a drill.
+  uint8_t playlist=0,drillRow=0;
+  float trainingBase=0,trainingFloor=0;
+  Training::Run run;
+  unsigned drillRows()const{return unsigned(Training::playlist(playlist).count)+1;}
+  // Opens the drill at drillRow of the open playlist, on its explanation.
+  void openDrill(){run.open(Training::drill(Training::playlist(playlist).drills[drillRow]),trainingBase,trainingFloor);page=Page::Drill;}
   bool autoRecap()const{return page==Page::Main;}
   Effect tapA() {
     switch(page) {
@@ -109,6 +126,7 @@ struct State {
           case NEW_SESSION_ROW:page=Page::NewSession;startSession=false;break;
           case TOURNAMENT_ROW:page=Page::Tournament;return Effect::Tournament;
           case BATTLES_ROW:page=Page::Battles;battleRow=0;break;
+          case TRAINING_ROW:page=Page::Training;playlist=0;break;
           case WEAR_ROW:page=Page::WearCheck;wear.reset();break;
           case ANALYSIS_ROW:page=Page::Analysis;break;
           case BATTERY_ROW:page=Page::Battery;break;
@@ -152,6 +170,28 @@ struct State {
         else page=Page::Menu;
         break;
       case Page::Rival:page=Page::Battles;break;
+      case Page::Training:
+        if(playlist<Training::PLAYLISTS){page=Page::Drills;drillRow=0;}
+        else page=Page::Menu;
+        break;
+      case Page::Drills:
+        if(drillRow<Training::playlist(playlist).count)openDrill();
+        else page=Page::Training;
+        break;
+      case Page::Drill:
+        switch(run.phase()) {
+          // A starts the set, or goes back to one the explanation was opened over.
+          case Training::Run::Phase::Brief:if(run.paused())run.resume();else run.begin();break;
+          // A while launching shows how again; the launches made are kept.
+          case Training::Run::Phase::Ready:run.review();break;
+          case Training::Run::Phase::Result:run.advance();break;
+          // On to the playlist's next drill; after the last, back to its list.
+          case Training::Run::Phase::Summary:
+            if(drillRow+1u<Training::playlist(playlist).count){++drillRow;openDrill();}
+            else {run.close();drillRow=Training::playlist(playlist).count;page=Page::Drills;}
+            break;
+        }
+        break;
     }
     return Effect::None;
   }
@@ -191,6 +231,13 @@ struct State {
       case Page::EnableBluetooth:enableChosen=!enableChosen;break;
       case Page::Battles:battleRow=uint8_t((battleRow+1)%battleRows());break;
       case Page::Rival:break;
+      case Page::Training:playlist=uint8_t((playlist+1)%(Training::PLAYLISTS+1));break;
+      case Page::Drills:drillRow=uint8_t((drillRow+1)%drillRows());break;
+      case Page::Drill:
+        if(run.phase()==Training::Run::Phase::Brief)run.nextPage();
+        // The set again, against the power base and Min RPM as they are now.
+        else if(run.phase()==Training::Run::Phase::Summary){openDrill();run.begin();}
+        break;
     }
     return Effect::None;
   }
@@ -202,6 +249,9 @@ struct State {
       case Page::HistoryMenu:case Page::Battery:case Page::Settings:case Page::NewSession:case Page::WearCheck:case Page::Bluetooth:
       case Page::Battles:page=Page::Menu;break;
       case Page::Rival:page=Page::Battles;break;
+      case Page::Training:page=Page::Menu;break;
+      case Page::Drills:page=Page::Training;break;
+      case Page::Drill:run.close();page=Page::Drills;break;
       case Page::ForgetPhones:case Page::EnableBluetooth:case Page::BeybladeX:page=Page::Bluetooth;break;
       case Page::Menu:page=Page::Main;break;
       case Page::Main:page=Page::Analysis;break;
@@ -251,10 +301,13 @@ struct Gesture {
 // state's row is found by what it was (MENU_ROWS_0209). The Battles pages
 // wake on their menu row. Settings rows are found by their value, so the
 // 0.21.0 page order needs nothing else; older firmware rejects 0x4e64.
+// 0.22.0 inserts Training at menu row 4 under a new magic (0x4e65): a 0.21.0
+// state's row (WAKE20) is found by what it was (MENU_ROWS_0210). The Training
+// pages wake on their menu row; older firmware rejects 0x4e65.
 static constexpr uint32_t LEGACY_WAKE_MAGIC=0x4e560000,WAKE7_MAGIC=0x4e570000,
   WAKE8_MAGIC=0x4e580000,WAKE9_MAGIC=0x4e590000,WAKE10_MAGIC=0x4e5a0000,WAKE11_MAGIC=0x4e5b0000,
   WAKE12_MAGIC=0x4e5c0000,WAKE13_MAGIC=0x4e5d0000,WAKE14_MAGIC=0x4e5e0000,WAKE15_MAGIC=0x4e5f0000,WAKE18_MAGIC=0x4e620000,
-  WAKE19_MAGIC=0x4e630000,WAKE_MAGIC=0x4e640000;
+  WAKE19_MAGIC=0x4e630000,WAKE20_MAGIC=0x4e640000,WAKE_MAGIC=0x4e650000;
 inline uint32_t encodeWake(State state,uint8_t tournamentView) {
   if(state.page==Page::Analysis)state.page=Page::Main;
   if(state.page==Page::Edit || state.page==Page::Wipe)state.page=Page::Settings;
@@ -262,22 +315,23 @@ inline uint32_t encodeWake(State state,uint8_t tournamentView) {
   if(state.page==Page::About){state.page=Page::Settings;state.setting=uint8_t(Setting::About);}
   if(state.page==Page::Bluetooth || state.page==Page::ForgetPhones || state.page==Page::EnableBluetooth || state.page==Page::BeybladeX){state.page=Page::Menu;state.menu=BLUETOOTH_ROW;}
   if(state.page==Page::Battles || state.page==Page::Rival){state.page=Page::Menu;state.menu=BATTLES_ROW;}
+  if(state.page==Page::Training || state.page==Page::Drills || state.page==Page::Drill){state.page=Page::Menu;state.menu=TRAINING_ROW;}
   return WAKE_MAGIC|uint32_t(state.page)|(uint32_t(state.menu&7)<<4)|(uint32_t(state.menu>>3)<<14)|
     (uint32_t(state.history)<<7)|(uint32_t(state.setting&15)<<9)|(uint32_t(state.setting>>4)<<15)|(uint32_t(tournamentView)<<13);
 }
 inline bool decodeWake(uint32_t value,State &out,uint8_t &tournamentView) {
   State state;state.page=Page(value&15);state.history=(value>>7)&3;
-  // Three layouts have a fourth menu bit: 0.20.9's (WAKE18) and the Min RPM
-  // builds' (WAKE19) with nine rows, and this one with ten. The last two
-  // also have a fifth setting bit.
+  // Four layouts have a fourth menu bit: 0.20.9's (WAKE18) and the Min RPM
+  // builds' (WAKE19) with nine rows, 0.21.0's (WAKE20) with ten and this one
+  // with eleven. The last three also have a fifth setting bit.
   const uint32_t magic16=value&0xffff0000;
-  const bool current=magic16==WAKE_MAGIC,minRpmRows=magic16==WAKE19_MAGIC,
-    nineRows=minRpmRows || (value&0xffff8000)==WAKE18_MAGIC,fiveSettingBits=current || minRpmRows;
-  state.menu=((value>>4)&7)|(current || nineRows?((value>>14)&1)<<3:0);
+  const bool current=magic16==WAKE_MAGIC,tenRows=magic16==WAKE20_MAGIC,minRpmRows=magic16==WAKE19_MAGIC,
+    nineRows=minRpmRows || (value&0xffff8000)==WAKE18_MAGIC,fiveSettingBits=current || tenRows || minRpmRows;
+  state.menu=((value>>4)&7)|(current || tenRows || nineRows?((value>>14)&1)<<3:0);
   // Each layout's Back row is the one after its last setting.
   unsigned setting=0,back=0;
-  const auto wideMagic=current?WAKE_MAGIC:minRpmRows?WAKE19_MAGIC:nineRows?WAKE18_MAGIC:value&0xffffc000;
-  if(wideMagic==WAKE_MAGIC || wideMagic==WAKE19_MAGIC || wideMagic==WAKE18_MAGIC || wideMagic==WAKE15_MAGIC || wideMagic==WAKE14_MAGIC || wideMagic==WAKE13_MAGIC || wideMagic==WAKE12_MAGIC || wideMagic==WAKE11_MAGIC || wideMagic==WAKE10_MAGIC || wideMagic==WAKE9_MAGIC || wideMagic==WAKE8_MAGIC) {
+  const auto wideMagic=current?WAKE_MAGIC:tenRows?WAKE20_MAGIC:minRpmRows?WAKE19_MAGIC:nineRows?WAKE18_MAGIC:value&0xffffc000;
+  if(wideMagic==WAKE_MAGIC || wideMagic==WAKE20_MAGIC || wideMagic==WAKE19_MAGIC || wideMagic==WAKE18_MAGIC || wideMagic==WAKE15_MAGIC || wideMagic==WAKE14_MAGIC || wideMagic==WAKE13_MAGIC || wideMagic==WAKE12_MAGIC || wideMagic==WAKE11_MAGIC || wideMagic==WAKE10_MAGIC || wideMagic==WAKE9_MAGIC || wideMagic==WAKE8_MAGIC) {
     setting=((value>>9)&15)|(fiveSettingBits?((value>>15)&1)<<4:0);tournamentView=(value>>13)&1;
     back=wideMagic==WAKE8_MAGIC?8:wideMagic==WAKE9_MAGIC?9:wideMagic==WAKE10_MAGIC?10:wideMagic==WAKE11_MAGIC?11:
       fiveSettingBits?SETTING_COUNT:wideMagic==WAKE18_MAGIC?15:wideMagic==WAKE15_MAGIC?14:12;  // 12: Back in 0.20.2-0.20.7 (WAKE12-WAKE14)
@@ -290,7 +344,7 @@ inline bool decodeWake(uint32_t value,State &out,uint8_t &tournamentView) {
   }
   if(setting>back)return false;
   if(setting==back)setting=SETTING_COUNT;
-  else if(wideMagic!=WAKE_MAGIC && wideMagic!=WAKE19_MAGIC && wideMagic!=WAKE18_MAGIC && wideMagic!=WAKE15_MAGIC && wideMagic!=WAKE14_MAGIC && wideMagic!=WAKE13_MAGIC && wideMagic!=WAKE12_MAGIC) {
+  else if(wideMagic!=WAKE_MAGIC && wideMagic!=WAKE20_MAGIC && wideMagic!=WAKE19_MAGIC && wideMagic!=WAKE18_MAGIC && wideMagic!=WAKE15_MAGIC && wideMagic!=WAKE14_MAGIC && wideMagic!=WAKE13_MAGIC && wideMagic!=WAKE12_MAGIC) {
     // In the 0.15-0.20.1 numbering (WAKE11): Celebrate is 7, Wipe all 10.
     if(wideMagic!=WAKE11_MAGIC && setting>=7)++setting;
     if(setting==10)setting=unsigned(Setting::WipeAll);
@@ -298,11 +352,12 @@ inline bool decodeWake(uint32_t value,State &out,uint8_t &tournamentView) {
   // Bluetooth has no Settings row (its editor is reached by HIL alone): Back.
   if(setting==unsigned(Setting::Bluetooth))setting=SETTING_COUNT;
   state.setting=uint8_t(setting);
-  const unsigned rows=current?MENU_COUNT:nineRows?9:wideMagic==WAKE15_MAGIC || wideMagic==WAKE14_MAGIC?8:wideMagic==WAKE13_MAGIC?7:6;
+  const unsigned rows=current?MENU_COUNT:tenRows?10:nineRows?9:wideMagic==WAKE15_MAGIC || wideMagic==WAKE14_MAGIC?8:wideMagic==WAKE13_MAGIC?7:6;
   if(uint8_t(state.page)>uint8_t(Page::Wipe) || state.page==Page::Edit || state.page==Page::Wipe ||
      state.menu>=rows || state.setting>SETTING_COUNT)return false;
   // Each older layout's last row was Back; its other rows are where they are now.
-  if(nineRows)state.menu=uint8_t(MENU_ROWS_0209[state.menu]);
+  if(tenRows)state.menu=uint8_t(MENU_ROWS_0210[state.menu]);
+  else if(nineRows)state.menu=uint8_t(MENU_ROWS_0209[state.menu]);
   else if(!current)state.menu=state.menu==rows-1?uint8_t(BACK_ROW):uint8_t(MENU_ROWS_0208[state.menu]);
   out=state;return true;
 }

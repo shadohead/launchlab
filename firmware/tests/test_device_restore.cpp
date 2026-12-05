@@ -40,6 +40,7 @@ struct Unit {
   MotionStore motionStore;ThemeStore themeStore;MilestoneStore milestoneStore;AppearanceStore<EffectSet::Config> effectSetStore;Fx fx;
   PracticeHistory practice;Appearance::Config look;Appearance::Bests bests;LaunchMotion::Trace motion;Themes::Library themes;
   Milestones::Config milestones;EffectSet::Config effectSet;DeviceBackup::UserSettings settings;uint32_t loggedHistory=0,loggedBests=0;
+  Training::Progress training;
   // setup()'s loads.
   void boot() {
     Preferences::failWritePrefixes.clear();
@@ -50,6 +51,7 @@ struct Unit {
     DisplayFlipSetting::load(prefs,settings.flipped);MountOrientationSetting::load(prefs,settings.mount);
     ShakeWakeSetting::load(prefs,settings.shakeWake);BatteryIconSetting::load(prefs,settings.batteryIcon);
     MinRpmSetting::load(prefs,settings.minRpmSteps);
+    assert(TrainingSetting::load(prefs,training));
     look={};fresh(lookStore);lookStore.begin(look,"ll-appearance","cfg0","cfg1");
     bests={};fresh(bestStore);const bool bestsInNvs=bestStore.begin(bests,"ll-bests","best0","best1") && bestStore.present();
     {Appearance::Bests logged;uint32_t mirrored=0;const bool inLog=log.isOpen() && log.loadBests(logged,mirrored);
@@ -70,7 +72,7 @@ struct Unit {
   }
   Device<NorFlash,Fx> device() {
     return {practiceStore,lookStore,bestStore,motionStore,themeStore,milestoneStore,effectSetStore,prefs,log,fx,
-            practice,look,bests,motion,themes,milestones,effectSet,settings,loggedHistory,loggedBests};
+            practice,look,bests,motion,themes,milestones,effectSet,settings,loggedHistory,loggedBests,training};
   }
 };
 
@@ -80,6 +82,7 @@ static std::unique_ptr<Unit> device(bool withLog) {
   Preferences::data.clear();Preferences::failWritePrefixes.clear();
   auto u=std::unique_ptr<Unit>(new Unit);u->logOpen=withLog;u->boot();
   u->settings.sleepMinutes=3;u->settings.brightness=50;u->settings.flipped=true;u->settings.minRpmSteps=12;assert(saveSettings(u->prefs,u->settings));
+  u->training.setBase(9000);u->training.finish(0,2);u->training.finish(0,1);assert(TrainingSetting::save(u->prefs,u->training));
   assert(u->look.select(Theme::Mint,Effect(2)) && u->lookStore.saveViewed(u->look));
   assert(u->themes.put(0,custom("Own",0x5c7f)) && u->themeStore.save(u->themes));
   const Milestones::Row rows[]={{9000,Effect::Orbit}};assert(u->milestones.set(Milestones::Mode::Both,rows,1)==Milestones::Problem::None && u->milestoneStore.save(u->milestones));
@@ -102,6 +105,7 @@ static DeviceBackup::Contents backup(bool everything=true) {
     const Milestones::Row rows[]={{11000,Effect::Slash},{13000,Effect::Orbit}};
     b.hasMilestones=true;assert(b.milestones.set(Milestones::Mode::Milestones,rows,2)==Milestones::Problem::None);
     b.hasEffectSet=true;b.effectSet.set(EffectSet::DEFAULT_MASK);
+    b.hasTraining=true;b.training.setBase(12000);b.training.finish(1,3);
   }
   return b;
 }
@@ -109,12 +113,14 @@ static DeviceBackup::Contents backup(bool everything=true) {
 static bool own(const Unit &u) {
   return u.practice.size()==11 && u.practice.recent()->rpm==8100 && u.bests.rpm[0]==8100 && u.look.theme==Theme::Mint && u.look.effect==Effect(2) &&
     u.settings.sleepMinutes==3 && u.settings.brightness==50 && u.settings.flipped && u.settings.minRpmSteps==12 && u.themes.validMask()==1u && u.milestones.count()==1 &&
-    !u.effectSet.mask().has(unsigned(Effect::Orbit)) && u.motion.valid() && u.motion.number==7;
+    !u.effectSet.mask().has(unsigned(Effect::Orbit)) && u.motion.valid() && u.motion.number==7 &&
+    u.training.base==9000 && u.training.stars(0)==2 && u.training.sets[0]==2 && !u.training.sets[1];
 }
 static bool restored(const Unit &u) {
   return u.practice.size()==4 && u.practice.recent()->rpm==12030 && u.bests.rpm[0]==12030 && u.look.theme==Theme::Classic && u.look.effect==Effect(101) &&
     u.settings.sleepMinutes==7 && u.settings.brightness==80 && !u.settings.flipped && u.settings.minRpmSteps==6 && u.themes.validMask()==4u && u.milestones.count()==2 &&
-    u.effectSet.mask().has(unsigned(Effect::Orbit)) && u.motion.valid() && u.motion.number==3;
+    u.effectSet.mask().has(unsigned(Effect::Orbit)) && u.motion.valid() && u.motion.number==3 &&
+    u.training.base==12000 && u.training.stars(1)==3 && !u.training.sets[0];
 }
 
 int main() {
@@ -127,7 +133,7 @@ int main() {
   // A failure at each record puts the device's own records back: RAM shows
   // them, and so does the next boot, with nothing else written in between.
   const struct {Step step;const char *key;bool withLog;} failures[]={
-    {Step::Settings,"launchlab-minidisp_flip",true},{Step::Settings,"launchlab-minimin_rpm",true},{Step::Themes,"ll-appearancethemes",true},{Step::Milestones,"ll-appearancempool",true},
+    {Step::Settings,"launchlab-minidisp_flip",true},{Step::Settings,"launchlab-minimin_rpm",true},{Step::Training,"launchlab-minitraining",true},{Step::Themes,"ll-appearancethemes",true},{Step::Milestones,"ll-appearancempool",true},
     {Step::EffectSet,"ll-appearanceeset",true},{Step::Look,"ll-appearancecfg",true},{Step::Motion,"ll-motionref",true},
     {Step::History,"ll-practicehistory",false},{Step::Bests,"ll-bestsbest",false}};
   for(const auto &f:failures) {
@@ -162,7 +168,7 @@ int main() {
   // logWrites: NVS refuses the copy (a full unit) and the log's record, whose
   // commit is the restore's nth flash write (three an append), does not read back.
   const struct {Step step;const char *key;bool withLog;unsigned logWrites;} unread[]={
-    {Step::Themes,"ll-appearancethemes",true,0},{Step::Milestones,"ll-appearancempool",true,0},
+    {Step::Training,"launchlab-minitraining",true,0},{Step::Themes,"ll-appearancethemes",true,0},{Step::Milestones,"ll-appearancempool",true,0},
     {Step::EffectSet,"ll-appearanceeset",true,0},{Step::Look,"ll-appearancecfg",true,0},{Step::Motion,"ll-motionref",true,0},
     {Step::History,"ll-practicehistory",false,0},{Step::Bests,"ll-bestsbest",false,0},
     {Step::History,"ll-practicehistory",true,3},{Step::Bests,"ll-bestsbest",true,6}};
@@ -180,7 +186,7 @@ int main() {
     auto again=std::unique_ptr<Unit>(new Unit);again->logOpen=f.withLog;again->flash.bytes=u->flash.bytes;again->boot();
     const bool history=(again->practice.size()==10 && again->practice.recent()->rpm==8090) || (again->practice.size()==11 && again->practice.recent()->rpm==8100);
     if(!history || (again->bests.rpm[0]!=8090 && again->bests.rpm[0]!=8100) || again->look.theme!=Theme::Mint || again->look.effect!=Effect(2) ||
-       again->settings.sleepMinutes!=3 || again->themes.validMask()!=1u || again->milestones.count()!=1 ||
+       again->settings.sleepMinutes!=3 || again->training.base!=9000 || again->themes.validMask()!=1u || again->milestones.count()!=1 ||
        again->effectSet.mask().has(unsigned(Effect::Orbit)) || again->motion.number!=7){
       std::cerr<<"boot right after an unread write at "<<name(f.step)<<where<<" loads the backup's record\n";return 1;}
     Preferences::data=nvs;
@@ -252,13 +258,13 @@ int main() {
     const auto r=run(d,c);assert(r.outcome==Outcome::Partial && r.failed==Step::Effects);
     Preferences::failWrite=false;u->flash.restore();u->boot();assert(restored(*u));
   }
-  // An older backup (format 1: no themes, table, set or reference) leaves
+  // An older backup (format 1: no themes, table, set, reference or Training) leaves
   // the device's own.
   {
     auto u=device(true);auto d=u->device();auto c=backup(false);
     assert(run(d,c).outcome==Outcome::Restored);u->boot();
     assert(u->practice.size()==4 && u->look.theme==Theme::Classic && u->themes.validMask()==1u && u->milestones.count()==1 &&
-           !u->effectSet.mask().has(unsigned(Effect::Orbit)) && u->motion.number==7);
+           !u->effectSet.mask().has(unsigned(Effect::Orbit)) && u->motion.number==7 && u->training.base==9000 && u->training.stars(0)==2);
   }
   // Restored records supersede what NVS holds even where RAM is behind it.
   {
@@ -267,6 +273,6 @@ int main() {
     auto d=u->device();auto c=backup();assert(run(d,c).outcome==Outcome::Restored);
     u->boot();assert(restored(*u));
   }
-  std::cout<<"PASS: restore writes every record or puts the device's own back (at each of 8 records, and over a write that landed unread), effects last and refused before any write, "
+  std::cout<<"PASS: restore writes every record or puts the device's own back (at each of 9 records, and over a write that landed unread), effects last and refused before any write, "
              "full NVS restores through the log, older backups keep what they lack, restored records outrank NVS\n";
 }

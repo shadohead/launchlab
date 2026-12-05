@@ -486,5 +486,41 @@ int main() {
     put32(p.data()+4,LOADED_FORMAT);put32(p.data()+k-4,checksum(p.data(),k-4));Contents z;assert(!decode(p.data(),k,z));
   }
 
-  std::cout<<"PASS: device backup round trip, base64 line transfer at any split, fresh device without motion, all-or-nothing validation, format 7 with loaded effects, whole base64 text for data= fields, receiver bounds, and restored records outrank newer saved generations\n";
+  // Format 8 (0.22): Training's record, written only for a unit that has
+  // played a drill; with it, format 7's sections stay optional. Refused whole
+  // for a record its own decode refuses, and a format 8 without the record.
+  {
+    using namespace DeviceBackup;
+    Contents c=sample();assert(c.format()==LEGACY_FORMAT);
+    c.hasTraining=true;c.training.setBase(9800);c.training.finish(0,3);c.training.finish(4,1);c.training.finish(4,2);
+    assert(c.format()==TRAINING_FORMAT);
+    Buffer out;const size_t n=encode(c,"0.22.0",out);assert(n && get32(out.data()+4)==TRAINING_FORMAT);
+    Contents back;assert(decode(out.data(),n,back) && same(c,back) && back.hasTraining && back.training==c.training);
+    assert(back.training.base==9800 && back.training.stars(0)==3 && back.training.stars(4)==2 && back.training.sets[4]==2);
+    auto reseal=[&](Buffer &x){put32(x.data()+n-4,checksum(x.data(),n-4));};
+    const size_t record=n-4-Training::Progress::IMAGE_BYTES;
+    assert(out[record-8]==TrainingRecord && get32(out.data()+record-4)==Training::Progress::IMAGE_BYTES);
+    // Four stars, a base under 1,000 rpm, a later record version: refused.
+    {auto bad=out;bad[record+3]=4;reseal(bad);Contents x;assert(!decode(bad.data(),n,x));}
+    {auto bad=out;bad[record+1]=100;bad[record+2]=0;reseal(bad);Contents x;assert(!decode(bad.data(),n,x));}
+    {auto bad=out;bad[record]=2;reseal(bad);Contents x;assert(!decode(bad.data(),n,x));}
+    // A format 8 backup must carry the record; an older format must not.
+    {Contents plain=sample();Buffer p;const size_t k=encode(plain,"x",p);
+     put32(p.data()+4,TRAINING_FORMAT);put32(p.data()+k-4,checksum(p.data(),k-4));Contents x;assert(!decode(p.data(),k,x));}
+    {auto bad=out;put32(bad.data()+4,LOADED_FORMAT);reseal(bad);Contents x;assert(!decode(bad.data(),n,x));}
+    // A later format than this firmware writes is refused, as 0.21 refuses format 8.
+    {auto bad=out;put32(bad.data()+4,TRAINING_FORMAT+1);reseal(bad);Contents x;assert(!decode(bad.data(),n,x));}
+    // With every other optional section too: themes, milestones, the effect set.
+    Contents full=c;full.hasThemes=true;assert(full.themes.put(1,custom("Coach",0x07ff)));
+    const Milestones::Row rows[]={{9000,Appearance::Effect::Orbit}};
+    full.hasMilestones=true;assert(full.milestones.set(Milestones::Mode::Both,rows,1)==Milestones::Problem::None);
+    full.hasEffectSet=true;full.effectSet.set(EffectSet::DEFAULT_MASK);
+    Buffer f;const size_t m=encode(full,"0.22.0",f);assert(m && get32(f.data()+4)==TRAINING_FORMAT);
+    Contents y;assert(decode(f.data(),m,y) && y.hasThemes && y.hasMilestones && y.milestones.count()==1 && y.hasEffectSet && y.training==c.training);
+    // Without a drill played the backup stays the format it was, byte for byte.
+    Contents none=full;none.hasTraining=false;Buffer g;const size_t k=encode(none,"0.22.0",g);
+    Contents z;assert(k && none.format()<TRAINING_FORMAT && get32(g.data()+4)==none.format() && decode(g.data(),k,z) && !z.hasTraining);
+  }
+
+  std::cout<<"PASS: device backup round trip, base64 line transfer at any split, fresh device without motion, all-or-nothing validation, format 7 with loaded effects, format 8 with Training's record, whole base64 text for data= fields, receiver bounds, and restored records outrank newer saved generations\n";
 }

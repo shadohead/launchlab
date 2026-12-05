@@ -1,4 +1,4 @@
-theme0-menu-battles 5c2715a78b8ca325
+theme0-menu-battles cfa6a3cdebd43f21
 theme0-battle-versus 27ce8c889b2a6993
 theme0-battle-versus-slower f8814766083f1a7b
 theme0-battle-versus-wide e4631a7877e67cf9
@@ -27,7 +27,7 @@ theme0-battles-more c54ae0bb7da4758f
 theme0-battles-back 4f77da55d3683f0f
 theme0-rival b821e12cb4fe2db7
 theme0-rival-new cdebea6f831fc305
-theme0-flip-menu-battles 5c2715a78b8ca325
+theme0-flip-menu-battles cfa6a3cdebd43f21
 theme0-flip-battle-versus ca3c6398815ed103
 theme0-flip-battle-versus-slower 4bc6d374e496bccb
 theme0-flip-battle-versus-wide 47746eb877a42961
@@ -56,7 +56,7 @@ theme0-flip-battles-more c54ae0bb7da4758f
 theme0-flip-battles-back 4f77da55d3683f0f
 theme0-flip-rival b821e12cb4fe2db7
 theme0-flip-rival-new cdebea6f831fc305
-custom-menu-battles b319be5183fb4da1
+custom-menu-battles c254a4846fa6fead
 custom-battle-versus 2e223c19143de33e
 custom-battle-versus-slower 3e9fae246803004a
 custom-battle-versus-wide 5ba30b18e7b9a6c9
@@ -85,7 +85,7 @@ custom-battles-more d62ad99e33fa9952
 custom-battles-back 3845ab7e4c1a9722
 custom-rival c59355aff74f05c7
 custom-rival-new 24578ddb184b57e1
-custom-flip-menu-battles b319be5183fb4da1
+custom-flip-menu-battles c254a4846fa6fead
 custom-flip-battle-versus 335be9015da9367e
 custom-flip-battle-versus-slower 8f388089ce81b18a
 custom-flip-battle-versus-wide 0d7ad3a6a145e0c9

@@ -83,6 +83,7 @@ static bool calibrationNeedsSave(){return !calibrationWritable;}
 #include "bluetooth_setting.h"
 #include "ble_link_fake.h"
 #include "battles_setting.h"
+#include "training_setting.h"
 #include "shake_wake_setting.h"
 #include "battery_icon_setting.h"
 #include "min_rpm_setting.h"
@@ -140,6 +141,7 @@ static Controls::State controls;static SettingsSave settingsSave;
 static bool motionPending=false,settingsSaveError=false,restorePreview=false,displayFlipped=false,dirty=false,extPower=false,shakeToWake=ShakeWakeSetting::DEFAULT_ON,
   batteryIcon=BatteryIconSetting::DEFAULT_ON,bluetoothOn=BluetoothSetting::DEFAULT_ON,battlesOn=BattlesSetting::DEFAULT_ON;
 static uint8_t battleMatchTo=Battle::MATCH_SHORT;
+static Training::Progress trainingProgress;
 static uint32_t passConfirmed=0;static constexpr const char *PASS_CONFIRMED_KEY="bp_confirmed";
 static bool saveError=false,wipeCheckpointHeld=false,orphanSeen=false;
 static uint8_t brightnessPercent=Brightness::DEFAULT_PERCENT;static uint32_t orphanSince=0;
@@ -845,6 +847,20 @@ static void battleRecordSaves() {
   battleMatchTo=Battle::MATCH_LONG;settingsSave.mark(SettingsSave::Battles);
   passes(1000);assert(!settingsSave.pending() && stored(BattlesSetting::KEY)==BattlesSetting::LONG_MATCH && running());
   {bool on=true;uint8_t to=0;assert(BattlesSetting::load(prefs,on,to) && !on && to==Battle::MATCH_LONG);}
+  // Training's record (the power base, each drill's best) is saved the same
+  // way: in a checkpoint, read back whole, and a newer set replaces it.
+  boot();trainingProgress={};assert(!prefs.isKey(TrainingSetting::KEY));
+  trainingProgress.setBase(8424);trainingProgress.finish(3,2);settingsSave.mark(SettingsSave::Training);
+  passes(1000);assert(!settingsSave.pending() && prefs.getBytesLength(TrainingSetting::KEY)==Training::Progress::IMAGE_BYTES && running());
+  {Training::Progress read;assert(TrainingSetting::load(prefs,read) && read==trainingProgress && read.base==8424 && read.stars(3)==2 && read.sets[3]==1);}
+  trainingProgress.finish(3,3);trainingProgress.finish(9,1);settingsSave.mark(SettingsSave::Training);
+  passes(1000);assert(!settingsSave.pending() && running());
+  {Training::Progress read;assert(TrainingSetting::load(prefs,read) && read==trainingProgress && read.stars(3)==3 && read.sets[3]==2 && read.stars(9)==1);}
+  // A record this firmware cannot read is kept, and play starts from nothing.
+  {uint8_t later[Training::Progress::IMAGE_BYTES]={};later[0]=Training::Progress::VERSION+1;later[1]=0x10;later[2]=0x27;
+   directWrites=true;assert(prefs.putBytes(TrainingSetting::KEY,later,sizeof(later))==sizeof(later));directWrites=false;
+   Training::Progress read;read.setBase(5000);assert(!TrainingSetting::load(prefs,read) && !read.base);
+   uint8_t kept[sizeof(later)];assert(prefs.getBytes(TrainingSetting::KEY,kept,sizeof(kept))==sizeof(kept) && !memcmp(kept,later,sizeof(later)));}
   std::cout<<"PASS: battle records go to the history log alone, in a pause after the pull with the ADC sampling throughout (no checkpoint, no NVS); "
              "a refused write is retried and never holds up power-off; with the log closed nothing is saved or waited for\n";
 }

@@ -121,6 +121,7 @@ static struct {bool on=false;bool running()const{return on;}}analysis;
 static bool calibrationPending=false;static bool calibrationNeedsSave(){return calibrationPending;}
 static bool displayFlipped=false,shakeToWake=true,batteryIcon=true,motionPending=false,dirty=false;
 static uint8_t minRpmSteps=MinRpm::DEFAULT_STEPS;
+static Training::Progress trainingProgress;
 static MountOrientation::Mode mountMode=MountOrientation::Mode::Top;
 
 // ---- the loop's surroundings.
@@ -365,6 +366,22 @@ int main() {
   reply=restore(backup(false));
   check("plain restore: RESTORE_OK and restart",reply.find("RESTORE_OK")==0 && restarts==1,reply);
   boot();check("plain restore: the next boot loads the backup",backupShown(),history());
+
+  // 8b. Training's record (format 8): restored with the rest; a restore NVS
+  // refuses at it leaves the device's own, in RAM and in NVS.
+  {
+    Training::Progress own,theirs,held;own.setBase(9000);own.finish(0,2);theirs.setBase(12500);theirs.finish(1,3);
+    auto c=backup(false);c.hasTraining=true;c.training=theirs;
+    makeDevice(true);trainingProgress=own;if(!TrainingSetting::save(prefs,own))std::abort();
+    Preferences::failWritePrefixes={"launchlab-minitraining"};reply=restore(c);Preferences::failWritePrefixes.clear();
+    check("Training refused: reported failed, nothing restored, no restart",reply.find("RESTORE_ERROR")==0 && reply.find("record=training")!=std::string::npos &&
+          reply.find("written=0")!=std::string::npos && !restarts && deviceShown(),reply);
+    check("Training refused: NVS holds the device's own record",TrainingSetting::load(prefs,held) && held==own);
+    makeDevice(true);trainingProgress=own;if(!TrainingSetting::save(prefs,own))std::abort();
+    reply=restore(c);
+    check("Training: RESTORE_OK and restart",reply.find("RESTORE_OK")==0 && restarts==1,reply);
+    boot();check("Training: the next boot loads the backup's record with the rest",backupShown() && TrainingSetting::load(prefs,held) && held==theirs,history());
+  }
 
   // 9. A power cut after every durable write of a restore, of one that fails
   // and rolls back, and of one whose effects fail: each record loads, and is

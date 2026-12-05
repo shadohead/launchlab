@@ -1,6 +1,6 @@
 {
   "latest": "0.21.0",
-  "beta": "0.21.1",
+  "beta": "0.22.0",
   "releases": [
     {
       "version": "0.21.0",
@@ -109,6 +109,11 @@
     }
   ],
   "betaReleases": [
+    {
+      "version": "0.22.0",
+      "catalog": "firmware/0.22.0/catalog.json",
+      "channel": "beta"
+    },
     {
       "version": "0.21.1",
       "catalog": "firmware/0.21.1/catalog.json",

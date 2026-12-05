@@ -63,6 +63,9 @@ static AnalysisMode::Session analysis;
 static bool bluetoothOn=false;static bool bluetoothAtBoot=false;
 // No battle card is up in these checks: every press is the page's (check_controls_pipeline has the cards).
 static bool battlesOn=true;static uint8_t battleMatchTo=4;
+#include "training_launch.h"
+static Training::Progress trainingProgress;static Training::Window trainingWindow;static uint32_t trainingBelowMin=0;static bool drawnDrillReady=false;
+static Appearance::Bests personalBests;static uint8_t minRpmSteps=MinRpm::DEFAULT_STEPS;static uint64_t motionEnd=0;
 namespace Battle {enum class Button:uint8_t {A,B,HoldB};static constexpr uint8_t MATCH_SHORT=4,MATCH_LONG=7;}
 namespace BattleFeed {static bool cardShown(){return false;}static bool press(Battle::Button){return false;}
 template<class S>static void tick(uint32_t,const S &){}}
@@ -97,7 +100,7 @@ struct SerialFake {
   void feed(const std::string &s){for(char c:s)input.push_back(c);}
 }Serial;
 // USB output is drained (never Serial.flush(), which discards it): usb_tx.h.
-namespace UsbTx {inline unsigned drains=0;inline bool drain(uint32_t){++drains;return true;}}
+namespace UsbTx {inline unsigned drains=0,keeps=0;inline bool drain(uint32_t){++drains;return true;}inline void keepMoving(){++keeps;}}
 struct {void restart(){++restarts;}}ESP;
 struct M5Fake {
   m5::Button_Class BtnA,BtnB;bool rawA=false,rawB=false;unsigned updates=0;
@@ -254,14 +257,16 @@ static Appearance::Effect celebrationEffect(){return Appearance::Effect::Flames;
 static void previewBestEffect(Appearance::Effect){normal();}
 static unsigned motionPreps=0,startMarkNotes=0;
 static unsigned celebrations=0;static void prepareMotion(const Snapshot &,bool celebrate=true){++motionPreps;celebrations+=celebrate;normal();}static void logLaunchMetrics(const Snapshot &){normal();}static void noteStartMark(const Snapshot&){++startMarkNotes;}static void saveStartMarks(){}
-static void finishMotion(){normal();}static void retryMotion(uint32_t,const Snapshot &){normal();}
+// A capture that finishes (motionReady, set by a test) reaches Training as finishMotion does.
+static void trainingLaunch();static bool motionReady=false;
+static void finishMotion(){normal();if(motionReady){motionReady=false;trainingLaunch();}}static void retryMotion(uint32_t,const Snapshot &){normal();}
 static void saveHistory(uint32_t,const Snapshot &){normal();}
 // The battle records are saved from RAM like history: never after an erase attempt.
 static void saveRivals(uint32_t,const Snapshot &){normal();}
 // Settings saves and the orphaned-checkpoint release must never run after an
 // erase attempt: one would write old RAM, the other resume the held checkpoint.
 static void saveSettings(uint32_t,const Snapshot &){normal();}static void restartForBluetooth(uint32_t,const Snapshot &){}static void releaseOrphanCheckpoint(uint32_t,const Snapshot &){normal();}
-struct SettingsSave {static constexpr uint32_t Bonds=4096,Bluetooth=2048,Battles=32768;enum Item:uint32_t {Pin=128,ExtPower=256,AnalysisResult=65536};void mark(uint32_t){normal();}bool pending()const{return false;}}settingsSave;
+struct SettingsSave {static constexpr uint32_t Bonds=4096,Bluetooth=2048,Battles=32768,Training=524288;enum Item:uint32_t {Pin=128,ExtPower=256,AnalysisResult=65536};uint32_t marked=0;void mark(uint32_t items){marked|=items;normal();}bool pending()const{return false;}}settingsSave;
 static void pollBattery(uint32_t,const Snapshot &){normal();}static void tickPowerLog(uint32_t,const Snapshot &){normal();}static void tickHistoryLog(uint32_t,const Snapshot &){normal();}
 static void pollUsbAwake(uint32_t,const Snapshot &){normal();}static void tickSound(const Snapshot &){normal();}
 // Side-key power-off has its own production harness; its wipe guard is tested there.
@@ -310,7 +315,7 @@ static void reset() {
   motionPending=dirty=diagnostics=historyPage=demo=motionDemo=tournamentMode=false;
   extPower=stress=restorePreview=settingsSaveError=displayFlipped=celebrationSound=soundPreview=lastFault=effectWasMoving=false;
   lastDraw=lastStatus=lastRevision=lastBelowMin=newSessionAt=tournamentHintUntil=uiStalls=historyOffset=0;
-  acquisition={};practice={};motionPreps=startMarkNotes=celebrations=0;M5={};imuAcquisition.available=true;Serial={};restoreRx={};soundPlayer={};soundRequest={};
+  acquisition={};practice={};motionPreps=startMarkNotes=celebrations=0;trainingProgress={};trainingWindow={};trainingBelowMin=0;drawnDrillReady=false;motionEnd=0;personalBests={};minRpmSteps=MinRpm::DEFAULT_STEPS;latestMotion={};motionReady=false;settingsSave.marked=0;M5={};imuAcquisition.available=true;Serial={};restoreRx={};soundPlayer={};soundRequest={};
   M5.BtnA.setHoldThresh(1000);M5.BtnB.setHoldThresh(1000);
   launchFeedback={};inactivity={};level={};usbAwake={};appearance={};bestEffect={};editorEffect={};sleepReceipt.magic=123;
   prefs={};Store::seed();
@@ -579,6 +584,11 @@ def run(tests, args=(), source=SOURCE):
     for name, result in (("wearDetectorReady", "bool"), ("observeWearMount", "void"), ("noteWearTap", "void"), ("logWearPull", "void")):
         if f"static {result} {name}(" in source:
             bodies += "\n" + function(source, name, result=result)
+    # Training's power base and its launch marking (0.22.0); a sketch without them marks nothing.
+    if "static void trainingLaunch(" in source:
+        bodies += "\n" + function(source, "trainingBase", result="float") + "\n" + function(source, "trainingLaunch") + "\n" + function(source, "tickTraining")
+    else:
+        bodies += "\nstatic void trainingLaunch(){}\n"
     power = "static void wipeBlockedPowerOff(" in source
     if power:
         bodies += "\nstatic WipeBlockedPower wipePower;\n" + function(source, "wipeBlockedPowerOff")

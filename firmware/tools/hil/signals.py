@@ -166,11 +166,17 @@ class MotionPull:
 
 
 def launch_motion(duration_ms=1000, tilt_rate_dps=400, axis=(0.3, 1.0, 0.1), pull_g=4.0, stop_g=None,
-                  stop_ms=None, vibration_g=0.05, vibration_dps=3, gravity=(0, 0, 1), seed=1, label=''):
+                  stop_ms=None, vibration_g=0.05, vibration_dps=3, gravity=(0, 0, 1), seed=1, label='', held=False):
     """A pull: the launcher rotates out and back (net zero turn) while the
     ripcord accelerates it along board X; an optional sharp stop jerk at the
     end (stop_g, the hard-pull ripcord stop). Returns to rest at the end.
     gravity is the resting accelerometer vector in board axes.
+
+    held: the launcher is held in place, so the hand's push and the pull back
+    cancel (one full sine of world acceleration, no speed left at the end).
+    The default half-sine push leaves the launcher at about 20 m/s, which the
+    orientation filter (VQF) partly reads as tilt: about 12 to 16 degrees as
+    the pull ends, enough to fail Training's level band (0.22.0's first smoke).
     """
     rng = random.Random(seed)
     n = int(duration_ms * IMU_HZ / 1000)
@@ -187,7 +193,7 @@ def launch_motion(duration_ms=1000, tilt_rate_dps=400, axis=(0.3, 1.0, 0.1), pul
         rate = tilt_rate_dps * math.sin(2 * math.pi * phase)  # out, then back
         omega = tuple(a * rate for a in axis)
         # Linear acceleration (world): half-sine pull, plus a short stop jerk.
-        lin = pull_g * max(0.0, math.sin(math.pi * min(1.0, phase / 0.8)))
+        lin = pull_g * (math.sin(2 * math.pi * phase) if held else max(0.0, math.sin(math.pi * min(1.0, phase / 0.8))))
         if stop_g:
             dt_ms = t * 1000 - stop_ms
             if 0 <= dt_ms < 25:

@@ -18,11 +18,11 @@ int main() {
   s.menu=NEW_SESSION_ROW;s.tapA();assert(s.page==Page::NewSession && !s.startSession);
   assert(s.tapA()==Effect::None && s.page==Page::Menu);
   s.tapA();s.tapB();assert(s.tapA()==Effect::NewSession && s.page==Page::Menu);
-  // The Menu's order (0.20.9, Battles added since): a session's rows, the tools,
-  // the device, Back, and B walks them top to bottom.
-  static_assert(HISTORY_ROW==0 && NEW_SESSION_ROW==1 && TOURNAMENT_ROW==2 && BATTLES_ROW==3 && WEAR_ROW==4 && ANALYSIS_ROW==5 && BATTERY_ROW==6 &&
-                BLUETOOTH_ROW==7 && SETTINGS_ROW==8 && BACK_ROW==9 && MENU_COUNT==10);
-  static_assert(MENU_GROUPS==((1u<<WEAR_ROW)|(1u<<BATTERY_ROW)|(1u<<BACK_ROW)));
+  // The Menu's order (0.20.9, Battles and Training added since): a session's
+  // rows, the tools (Training first), the device, Back, and B walks them top to bottom.
+  static_assert(HISTORY_ROW==0 && NEW_SESSION_ROW==1 && TOURNAMENT_ROW==2 && BATTLES_ROW==3 && TRAINING_ROW==4 && WEAR_ROW==5 && ANALYSIS_ROW==6 &&
+                BATTERY_ROW==7 && BLUETOOTH_ROW==8 && SETTINGS_ROW==9 && BACK_ROW==10 && MENU_COUNT==11);
+  static_assert(MENU_GROUPS==((1u<<TRAINING_ROW)|(1u<<BATTERY_ROW)|(1u<<BACK_ROW)));
   {State m;m.page=Page::Menu;for(unsigned row=0;row<MENU_COUNT;++row){assert(m.menu==row);m.tapB();}assert(m.menu==0);}
   s.menu=BATTERY_ROW;s.tapA();assert(s.page==Page::Battery);s.tapA();assert(s.page==Page::Menu && s.menu==BATTERY_ROW);
   s.menu=SETTINGS_ROW;s.tapA();assert(s.page==Page::Settings);
@@ -30,14 +30,15 @@ int main() {
   assert(!editable(unsigned(Setting::WipeAll)) && !editable(unsigned(Setting::About)) && editable(unsigned(Setting::BatteryIcon)));
   assert(!editable(SETTING_COUNT));
   // The corner battery shows on the Menu, Battles and Settings pages only, not Main (owner, 2026-11-05).
-  for(unsigned page=0;page<=unsigned(Page::Rival);++page) {
+  for(unsigned page=0;page<=unsigned(Page::Drill);++page) {
     const Page p=Page(page);
-    const bool menus=p==Page::Menu || p==Page::HistoryMenu || p==Page::Settings || p==Page::Edit || p==Page::About || p==Page::Battles;
+    const bool menus=p==Page::Menu || p==Page::HistoryMenu || p==Page::Settings || p==Page::Edit || p==Page::About || p==Page::Battles ||
+      p==Page::Training || p==Page::Drills;
     assert(showsCornerBattery(p)==menus);
   }
   assert(!showsCornerBattery(Page::Main) && !showsCornerBattery(Page::History) && !showsCornerBattery(Page::Battery));
   // Main shows it while the unit charges, and only Main adds that (owner, 2026-11-11).
-  for(unsigned page=0;page<=unsigned(Page::Rival);++page)assert(showsChargingBattery(Page(page))==(Page(page)==Page::Main));
+  for(unsigned page=0;page<=unsigned(Page::Drill);++page)assert(showsChargingBattery(Page(page))==(Page(page)==Page::Main));
   for(unsigned row=0;row<SETTING_COUNT;++row) {
     if(!editable(row))continue;
     s.setting=row;assert(s.tapA()==Effect::BeginEdit && s.page==Page::Edit);
@@ -104,20 +105,22 @@ int main() {
   assert(!gesture.click(true,false,false));assert(!gesture.click(false,true,false));
   assert(!gesture.click(false,false,true));assert(!gesture.click(true,false,false));
   assert(gesture.click(false,false,true));
-  for(unsigned page=0;page<=unsigned(Page::Rival);++page)
+  for(unsigned page=0;page<=unsigned(Page::Drill);++page)
     for(unsigned menu=0;menu<MENU_COUNT;++menu)for(unsigned setting=0;setting<=SETTING_COUNT;++setting)for(uint8_t view=0;view<2;++view) {
       State before;before.page=Page(page);before.menu=menu;before.setting=setting;before.history=2;
       State after;uint8_t saved=99;
       assert(decodeWake(encodeWake(before,view),after,saved));
-      // Wear check, the Bluetooth pages and the Battles pages wake on their
-      // Menu rows (a fresh check), Analysis on Main (the mic off) and About on
+      // Wear check, the Bluetooth pages, the Battles pages and Training's wake
+      // on their Menu rows (a fresh check, no drill open), Analysis on Main (the mic off) and About on
       // its Settings row: no page value beyond Wipe is ever saved. Bluetooth's
       // editor has no Settings row, so it wakes on Back.
       const bool wear=before.page==Page::WearCheck,analysis=before.page==Page::Analysis,about=before.page==Page::About;
       const bool bluetooth=before.page==Page::Bluetooth || before.page==Page::ForgetPhones || before.page==Page::EnableBluetooth || before.page==Page::BeybladeX;
       const bool battles=before.page==Page::Battles || before.page==Page::Rival;
-      assert(after.page==((before.page==Page::Edit || before.page==Page::Wipe || about)?Page::Settings:analysis?Page::Main:wear || bluetooth || battles?Page::Menu:before.page));
-      assert(after.menu==(wear?WEAR_ROW:bluetooth?BLUETOOTH_ROW:battles?BATTLES_ROW:menu) && after.history==2 && saved==view);
+      const bool training=before.page==Page::Training || before.page==Page::Drills || before.page==Page::Drill;
+      assert(after.page==((before.page==Page::Edit || before.page==Page::Wipe || about)?Page::Settings:analysis?Page::Main:wear || bluetooth || battles || training?Page::Menu:before.page));
+      assert(after.menu==(wear?WEAR_ROW:bluetooth?BLUETOOTH_ROW:battles?BATTLES_ROW:training?TRAINING_ROW:menu) && after.history==2 && saved==view);
+      assert(!after.run.active());
       assert(after.setting==(about?unsigned(Setting::About):setting==unsigned(Setting::Bluetooth)?SETTING_COUNT:setting));
     }
   State out;uint8_t view=0;
@@ -157,7 +160,20 @@ int main() {
     assert(decodeWake(WAKE19_MAGIC|uint32_t(Page::Settings)|(15u<<9),out,view) && out.setting==unsigned(Setting::MinRpm));
     assert(decodeWake(WAKE19_MAGIC|uint32_t(Page::Settings)|0x8000u,out,view) && out.setting==SETTING_COUNT);
     assert(!decodeWake(WAKE19_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view));
-    static_assert(WAKE18_MAGIC==0x4e620000 && WAKE19_MAGIC==0x4e630000 && WAKE_MAGIC==0x4e640000);
+    static_assert(WAKE18_MAGIC==0x4e620000 && WAKE19_MAGIC==0x4e630000 && WAKE20_MAGIC==0x4e640000 && WAKE_MAGIC==0x4e650000);
+  }
+  // 0.21.0 (WAKE20): ten rows, with Battles and before Training. A saved row
+  // wakes on the same thing: rows from String wear check on are one further
+  // down. Its settings are today's.
+  {
+    const uint8_t ten[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,BATTLES_ROW,WEAR_ROW,ANALYSIS_ROW,BATTERY_ROW,BLUETOOTH_ROW,SETTINGS_ROW,BACK_ROW};
+    for(unsigned row=0;row<10;++row)
+      assert(decodeWake(WAKE20_MAGIC|uint32_t(Page::Menu)|((row&7)<<4)|((row>>3)<<14),out,view) && out.page==Page::Menu && out.menu==ten[row]);
+    assert(!decodeWake(WAKE20_MAGIC|0x4000u|(2u<<4)|uint32_t(Page::Menu),out,view));  // its row 10 did not exist
+    assert(decodeWake(WAKE20_MAGIC|uint32_t(Page::Tournament)|(1u<<13),out,view) && out.page==Page::Tournament && view==1);
+    assert(decodeWake(WAKE20_MAGIC|uint32_t(Page::Settings)|(15u<<9),out,view) && out.setting==unsigned(Setting::MinRpm));
+    assert(decodeWake(WAKE20_MAGIC|uint32_t(Page::Settings)|0x8000u,out,view) && out.setting==SETTING_COUNT);
+    assert(!decodeWake(WAKE20_MAGIC|uint32_t(Page::Bluetooth),out,view) && !decodeWake(WAKE20_MAGIC|uint32_t(Page::Wipe),out,view));
   }
   // Today's own rows are saved as they are.
   for(unsigned row=0;row<8;++row)assert(decodeWake(WAKE_MAGIC|uint32_t(Page::Menu)|(row<<4),out,view) && out.menu==row);
@@ -194,7 +210,8 @@ int main() {
       assert(decodeWake(code,out,saved) && out.page==Page::Menu && out.menu==row);
     }
     menu.menu=7;assert(!(encodeWake(menu,0)&0x4000u) && decodeWake(encodeWake(menu,0),out,saved) && out.menu==7);
-    assert(!decodeWake(WAKE_MAGIC|0x4000u|(2u<<4),out,saved)); // Row 10 does not exist.
+    assert(decodeWake(WAKE_MAGIC|0x4000u|(2u<<4),out,saved) && out.menu==BACK_ROW);
+    assert(!decodeWake(WAKE_MAGIC|0x4000u|(3u<<4),out,saved)); // Row 11 does not exist.
     assert(!decodeWake(WAKE18_MAGIC|0x8000u,out,saved));
     // The Bluetooth prototype's own layouts (0.20.5-sticks3-ble) are not read.
     assert(!decodeWake(0x4e600000u|uint32_t(Page::Menu),out,saved) && !decodeWake(0x4e610000u|uint32_t(Page::Menu),out,saved));
