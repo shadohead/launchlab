@@ -74,6 +74,9 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "best_effect_ui.h"
 #include "screens_ui.h"
 #include "battle_ui.h"
+#include "training_launch.h"
+#include "training_setting.h"
+#include "training_ui.h"
 #include "theme_store.h"
 #include "best_effect_speaker.h"
 #include "device_backup.h"
@@ -92,11 +95,11 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "firmware_version.h"
 #if LAUNCHLAB_HIL
 // Test-only hardware-in-the-loop build; never a release. See tools/hil.
-static constexpr char VERSION[] = "0.21.1-sticks3-songs-hil-pm";
+static constexpr char VERSION[] = "0.22.0-sticks3-songs-hil-pm";
 #elif LAUNCHLAB_CPU_PM
-static constexpr char VERSION[] = "0.21.1-sticks3-songs-pm";
+static constexpr char VERSION[] = "0.22.0-sticks3-songs-pm";
 #else
-static constexpr char VERSION[] = "0.21.1-sticks3-songs";
+static constexpr char VERSION[] = "0.22.0-sticks3-songs";
 #endif
 static_assert(sizeof(VERSION)<=DeviceBackup::RUNTIME_BYTES,"Runtime must fit the USB backup header");
 #ifndef LAUNCHLAB_CPU_MHZ
@@ -259,6 +262,13 @@ static Battle::Session battle;
 static uint32_t loggedRivals=0;
 // Auto battles (battles_setting.h): whether a launch looks for a rival's, and
 // the match length this player chooses.
+// Training's saved record (training.h): the power base and each drill's best;
+// since when the open set has taken launches; Min RPM's count of hidden
+// results as the drill last saw it; the detector's readiness as last drawn.
+static Training::Progress trainingProgress;
+static Training::Window trainingWindow;
+static uint32_t trainingBelowMin=0;
+static bool drawnDrillReady=false;
 static bool battlesOn=BattlesSetting::DEFAULT_ON;
 static uint8_t battleMatchTo=Battle::MATCH_SHORT;
 namespace BattleFeed {static bool cardShown();static bool press(Battle::Button button);static void status();}
@@ -655,12 +665,12 @@ LOOP_HELPER static void status() {
     drawnCornerBattery.tone==ControlsUI::CornerBattery::Charging,
     s.resting?"idle_paused":LAUNCHLAB_MOTION_ADC_GATE?"motion_gated":"always");
   soundPlayer.feedSong();
-  Serial.printf("PERF acquisition_core=0 ui_core=%d processing_pct=%.2f max_batch_us=%lu frame_budget_us=%lu max_read_gap_us=%lu stack_free=%lu invalid_frames=%lu lost_events=%lu adc_stalls=%lu max_draw_us=%lu max_effect_us=%lu ui_stalls=%lu stress=%d heap_free=%lu psram_free=%lu usb_drain_timeouts=%lu usb_rejected_commands=%lu frames=%lu whole_frames=%lu unchanged_frames=%lu pushed_rows=%lu row_hashes=%d adc_retimes=%lu\n",
+  Serial.printf("PERF acquisition_core=0 ui_core=%d processing_pct=%.2f max_batch_us=%lu frame_budget_us=%lu max_read_gap_us=%lu stack_free=%lu invalid_frames=%lu lost_events=%lu adc_stalls=%lu max_draw_us=%lu max_effect_us=%lu ui_stalls=%lu stress=%d heap_free=%lu psram_free=%lu usb_drain_timeouts=%lu usb_rejected_commands=%lu usb_stuck_restarts=%lu frames=%lu whole_frames=%lu unchanged_frames=%lu pushed_rows=%lu row_hashes=%d adc_retimes=%lu\n",
     xPortGetCoreID(),s.processingPercent,(unsigned long)s.maxBatchUs,
     (unsigned long)(uint64_t(StickS3Acquisition::FRAME_BYTES/SOC_ADC_DIGI_RESULT_BYTES)*1000000/StickS3Acquisition::SAMPLE_HZ),(unsigned long)s.maxReadGapUs,
     (unsigned long)s.stackFree,(unsigned long)s.invalidFrames,(unsigned long)s.lostEvents,(unsigned long)s.stalls,
     (unsigned long)maxDrawUs,(unsigned long)maxEffectUs,(unsigned long)uiStalls,stress,
-    (unsigned long)ESP.getFreeHeap(),(unsigned long)ESP.getFreePsram(),(unsigned long)UsbTx::drainTimeouts,(unsigned long)usbCommands.rejected,
+    (unsigned long)ESP.getFreeHeap(),(unsigned long)ESP.getFreePsram(),(unsigned long)UsbTx::drainTimeouts,(unsigned long)usbCommands.rejected,(unsigned long)UsbTx::stuckRestarts,
     (unsigned long)frameRows.frames(),(unsigned long)frameRows.wholeFrames(),(unsigned long)frameRows.unchanged(),
     (unsigned long)frameRows.rows(),frameRows.ready(),(unsigned long)s.retimes);
   heapStatus();nvsStatus();
@@ -1057,6 +1067,16 @@ LOOP_HELPER static void draw(const Snapshot &s) {
           liveMount==MountOrientation::Mode::Sidecar?"Top install?":"Sidecar install?");
         break;
       }
+      case Controls::Page::Training:TrainingUI::home(view,trainingProgress,controls.playlist);break;
+      case Controls::Page::Drills:TrainingUI::drills(view,trainingProgress,controls.playlist,controls.drillRow);break;
+      case Controls::Page::Drill: {
+        const auto rawTilt=level.reading(millis());
+        drawnLevel=StickS3Level::forDisplay(rawTilt,visibleDisplayFlipped());
+        drawnDrillReady=wearDetectorReady(s);
+        TrainingUI::drill(view,controls.run,trainingProgress,controls.drillRow+1u<Training::playlist(controls.playlist).count,
+          rawTilt.valid(),rawTilt.degrees,drawnLevel.right,drawnLevel.down,drawnDrillReady);
+        break;
+      }
       case Controls::Page::Bluetooth:ControlsUI::bluetoothPage(view,controls.bluetoothRow,bluetoothOn,BleLink::connected(),BattlePass::NAME,BleLink::bondCount());break;
       case Controls::Page::ForgetPhones:ControlsUI::forgetPhones(view,controls.forgetChosen);break;
       case Controls::Page::EnableBluetooth:ControlsUI::enableBluetooth(view,controls.enableChosen);break;
@@ -1282,6 +1302,56 @@ LOOP_HELPER static void prepareMotion(const Snapshot &event,bool celebrate=true)
   }
   dirty=true;
 }
+// The power base a drill opened now is marked against: the one Training set
+// (its Full power drill), else the fastest launch the stick has kept.
+LOOP_HELPER static float trainingBase() {
+  if(trainingProgress.base)return float(trainingProgress.base);
+  float best=0;for(float rpm:personalBests.rpm)best=std::max(best,rpm);
+  return best;
+}
+// A launch whose motion is in, pulled while a drill's set was open: the drill
+// marks it (training.h). The launch itself was already recorded like any other.
+// A finished set goes to Training's record, saved with the settings.
+LOOP_HELPER static void trainingLaunch() {
+  if(controls.page!=Controls::Page::Drill || !controls.run.active() || !trainingWindow.holds(motionEnd))return;
+  auto &run=controls.run;
+  const auto launch=Training::measure(latestMotion,latestMotion.rpm);
+  const auto verdict=run.launch(launch,millis());
+  if(verdict==Training::Run::Verdict::Ignored)return;
+  dirty=true;
+  const bool counted=verdict==Training::Run::Verdict::Counted;
+  Serial.printf("TRAINING_LAUNCH drill=%u launch=%lu counted=%d rep=%u/%u hit=%d rpm=%.1f power_pct=%.1f motion=%d tilt_deg=%.1f turn_deg=%.1f base_rpm=%.0f\n",
+    unsigned(run.drill().id),(unsigned long)latestMotion.number,counted,run.count(),run.reps(),counted && run.last().hit(),launch.rpm,
+    Training::percent(launch.rpm,run.base()),launch.motion,launch.tilt,launch.turn,run.base());
+  if(!counted || !run.finished())return;
+  bool changed=trainingProgress.finish(run.drill().id,run.stars());
+  if(run.drill().flags&Training::SETS_BASE)changed|=trainingProgress.setBase(run.bestRpm());
+  if(changed)settingsSave.mark(SettingsSave::Training);
+  Serial.printf("TRAINING_SET drill=%u hits=%u/%u stars=%u best_stars=%u sets=%u base_rpm=%u\n",unsigned(run.drill().id),run.hits(),run.reps(),
+    run.stars(),trainingProgress.stars(run.drill().id),unsigned(trainingProgress.sets[run.drill().id]),unsigned(trainingProgress.base));
+}
+// Each loop pass: the power base and Min RPM a drill opened now is marked
+// against; whether a set is taking launches; a pull Min RPM hid from it; a
+// result giving way to the next launch's page; and the launch page following
+// the live tilt and the detector, as Main does.
+LOOP_HELPER static void tickTraining(const Snapshot &s) {
+  controls.trainingBase=trainingBase();controls.trainingFloor=MinRpm::rpm(minRpmSteps);
+  auto &run=controls.run;
+  const bool open=controls.page==Controls::Page::Drill;
+  trainingWindow.track(open && run.launching(),uint64_t(esp_timer_get_time()));
+  if(s.belowMin!=trainingBelowMin) {
+    trainingBelowMin=s.belowMin;
+    if(trainingWindow.open){run.underMin();dirty=true;}
+  }
+  if(!open)return;
+  if(run.tick(millis()))dirty=true;
+  if(run.phase()!=Training::Run::Phase::Ready || uint32_t(millis()-lastDraw)<100)return;
+  const auto tilt=StickS3Level::forDisplay(level.reading(millis()),visibleDisplayFlipped());
+  if(tilt.state!=drawnLevel.state || wearDetectorReady(s)!=drawnDrillReady || (tilt.valid() &&
+    (std::fabs(tilt.degrees-drawnLevel.degrees)>=0.5f ||
+     std::fabs(tilt.right-drawnLevel.right)>=0.02f ||
+     std::fabs(tilt.down-drawnLevel.down)>=0.02f)))dirty=true;
+}
 LOOP_HELPER static void finishMotion() {
   if(!motionPending)return;
   const uint64_t now=esp_timer_get_time();const auto imu=imuAcquisition.snapshot();
@@ -1311,6 +1381,7 @@ LOOP_HELPER static void finishMotion() {
   Serial.printf("RECAP_LEVEL launch=%lu start_valid=%d start_xy=%.4f,%.4f end_valid=%d end_xy=%.4f,%.4f\n",
     (unsigned long)latestMotion.number,latestMotion.startLevel.valid(),latestMotion.startLevel.right,latestMotion.startLevel.down,
     latestMotion.endLevel.valid(),latestMotion.endLevel.right,latestMotion.endLevel.down);
+  trainingLaunch();
 }
 LOOP_HELPER static void exportMotion() {
   Serial.printf("RPM_CURVE_EXPORT launch=%lu count=%u stride=%u\n",(unsigned long)latestMotion.number,unsigned(latestCurve.count),unsigned(latestCurve.stride));
@@ -1705,6 +1776,7 @@ static void writeSettings() {
   if((items&SettingsSave::PassConfirmed) && prefs.putBytes(PASS_CONFIRMED_KEY,&passConfirmed,sizeof(passConfirmed))==sizeof(passConfirmed))
     saved|=SettingsSave::PassConfirmed;
   if((items&SettingsSave::Battles) && BattlesSetting::save(prefs,battlesOn,battleMatchTo))saved|=SettingsSave::Battles;
+  if((items&SettingsSave::Training) && TrainingSetting::save(prefs,trainingProgress))saved|=SettingsSave::Training;
   if(items&SettingsSave::Mount) {
     bool current=liveMount==mountMode;
     if(!current && imuAcquisition.setMount(mountMode)) {
@@ -2869,14 +2941,16 @@ LOOP_HELPER static void exportBackup() {
   contents->hasThemes=!themeLibrary.empty();contents->themes=themeLibrary;
   contents->hasMilestones=!milestones.isDefault();contents->milestones=milestones;
   contents->hasEffectSet=!effectSet.isDefault();contents->effectSet=effectSet;
+  // Training's record only once a drill was played (format 8): every other backup stays as 0.21 wrote it.
+  contents->hasTraining=!(trainingProgress==Training::Progress{});contents->training=trainingProgress;
   uint8_t *files=readLoadedForBackup(*contents);
   const size_t capacity=DeviceBackup::encodedBound(*contents);
   auto *buffer=static_cast<uint8_t *>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
   const size_t n=buffer?DeviceBackup::encode(*contents,VERSION,buffer,capacity):0;
   if(!n){heap_caps_free(buffer);heap_caps_free(files);Serial.println("BACKUP_ERROR out_of_memory");return;}
-  Serial.printf("BACKUP_BEGIN format=%lu bytes=%u records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u runtime=%s\n",
+  Serial.printf("BACKUP_BEGIN format=%lu bytes=%u records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u training=%d runtime=%s\n",
     (unsigned long)contents->format(),unsigned(n),practice.size(),practice.sessions(),contents->hasMotion,contents->hasThemes,contents->hasMilestones,
-    contents->hasEffectSet,contents->loadedCount,VERSION);
+    contents->hasEffectSet,contents->loadedCount,contents->hasTraining,VERSION);
   DeviceBackup::base64Lines(buffer,n,96,[](const char *line){Serial.print("BACKUP_DATA ");Serial.println(line);});
   Serial.println("BACKUP_END");
   heap_caps_free(buffer);heap_caps_free(files);
@@ -2924,15 +2998,16 @@ LOOP_HELPER static void finishRestore(const Snapshot &s) {
   if(!restoreRx.take(bytes,DeviceBackup::LOADED_TEXT_BYTES,n) || !DeviceBackup::decode(bytes,n,*contents)) {
     Serial.println("RESTORE_ERROR reason=invalid_backup written=0");return;
   }
-  Serial.printf("RESTORE_VALID records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u from=%s\n",contents->practice.size(),
-    contents->practice.sessions(),contents->hasMotion,contents->hasThemes,contents->hasMilestones,contents->hasEffectSet,contents->loadedCount,contents->runtime);
+  Serial.printf("RESTORE_VALID records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u training=%d from=%s\n",contents->practice.size(),
+    contents->practice.sessions(),contents->hasMotion,contents->hasThemes,contents->hasMilestones,contents->hasEffectSet,contents->loadedCount,contents->hasTraining,
+    contents->runtime);
   if(motionPending || s.phase==AnalogTachometer::Phase::Launch || !acquisition.request(Action::IdleCheckpointBegin,s.launches)) {
     Serial.println("RESTORE_ERROR reason=busy written=0");return;
   }
   RestoreEffects effects;
   DeviceRestore::Device<SpiffsFlash,RestoreEffects> device{practiceStore,appearanceStore,bestStore,motionStore,themeStore,milestoneStore,effectSetStore,
     prefs,historyLog,effects,practice,appearance,personalBests,referenceMotion,themeLibrary,milestones,effectSet,
-    {inactivity.minutes(),brightnessPercent,rpmEstimator,sensorProfile,displayFlipped,mountMode,shakeToWake,batteryIcon,minRpmSteps},loggedHistory,loggedBests};
+    {inactivity.minutes(),brightnessPercent,rpmEstimator,sensorProfile,displayFlipped,mountMode,shakeToWake,batteryIcon,minRpmSteps},loggedHistory,loggedBests,trainingProgress};
   const auto r=DeviceRestore::run(device,*contents);
   using DeviceRestore::Outcome;
   if(r.outcome==Outcome::Restored || r.outcome==Outcome::Partial) {
@@ -3608,6 +3683,7 @@ void setup() {
   if(!BatteryIconSetting::load(prefs,batteryIcon))Serial.println("BATTERY_ICON_SETTING_NOTICE invalid_saved_value_retained_using_on");
   if(!MinRpmSetting::load(prefs,minRpmSteps))Serial.printf("MIN_RPM_SETTING_NOTICE invalid_saved_value_retained_using_%u\n",unsigned(MinRpm::rpm(minRpmSteps)));
   if(!BattlesSetting::load(prefs,battlesOn,battleMatchTo))Serial.println("BATTLES_SETTING_NOTICE invalid_saved_value_retained_using_on");
+  if(!TrainingSetting::load(prefs,trainingProgress))Serial.println("TRAINING_NOTICE unreadable_record_starting_empty");
   if(!DisplayFlipSetting::load(prefs,displayFlipped))Serial.println("DISPLAY_SETTING_NOTICE invalid_record_retained_using_flip_off_default");
   if(!MountOrientationSetting::load(prefs,mountMode))Serial.println("MOUNT_SETTING_NOTICE invalid_record_retained_using_top_default");
   liveMount=mountMode;
@@ -4188,6 +4264,7 @@ LOOP_HELPER static int32_t run(uint8_t op,const uint8_t *args,size_t length,uint
 
 void loop() {
   CpuPower::Guard clock(CpuPower::Ui);
+  UsbTx::keepMoving();  // a line written last pass never waits for the next one (usb_tx.h)
   bool buttonsFresh=false;
   if(imuAcquisition.lock()){M5.update();imuAcquisition.unlock();buttonsFresh=true;}
   Snapshot s=acquisition.snapshot();
@@ -4226,6 +4303,7 @@ void loop() {
     clock.release();delay(IdlePowerPolicy::UI_POLL_MS);return;
   }
   pollLevel(millis());
+  tickTraining(s);
   if(controls.page==Controls::Page::WearCheck) {
     const auto rawTilt=level.reading(millis());
     controls.wear.observeLevel(rawTilt,s.phase==AnalogTachometer::Phase::Launch);

@@ -11,7 +11,7 @@
 #include "wipe_confirmation.h"
 
 namespace ControlsUI {
-static constexpr const char *MENU[]={"History","New session","Tournament","Battles","String wear check","Analysis","Device","Bluetooth","Settings","Back"};
+static constexpr const char *MENU[]={"History","New session","Tournament","Battles","Training","String wear check","Analysis","Device","Bluetooth","Settings","Back"};
 static_assert(sizeof(MENU)/sizeof(MENU[0])==Controls::MENU_COUNT,"one label per menu row");
 static constexpr const char *HISTORY[]={"Launches","Pull trend","Session trend","Back"};
 // By Controls::Setting value; the list shows them in Controls::ORDER.
@@ -40,13 +40,14 @@ inline void heading(lgfx::LGFXBase &g,const char *label) {
 inline void list(lgfx::LGFXBase &g,const char *title,const char *const *labels,unsigned count,unsigned selected,unsigned groups=0) {
   heading(g,title);
   int space=0;
-  // Eight rows close up to clear the footer; nine, in groups, further, and
-  // the Menu's ten (with Battles) to a row for each line of text.
-  const bool ten=count>9;
+  // Eight rows close up to clear the footer; nine, in groups, further, the
+  // ten of 0.21.0 (with Battles) to a row for each line of text, and the
+  // Menu's eleven (with Training) to the lines themselves, two pixels apart.
+  const bool ten=count>9,eleven=count>10;
   for(unsigned i=0;i<count;++i) {
-    if((groups>>i)&1u)space+=ten?3:5;
-    const int pitch=ten?19:count>8?20:count>7?23:27,y=(ten?28:count>8?30:42)+int(i)*pitch+space;
-    if(i==selected)g.drawRoundRect(4,y-(count>8?2:4),g.width()-8,ten?19:count>8?20:25,4,colors.accent);
+    if((groups>>i)&1u)space+=eleven?2:ten?3:5;
+    const int pitch=eleven?18:ten?19:count>8?20:count>7?23:27,y=(eleven?26:ten?28:count>8?30:42)+int(i)*pitch+space;
+    if(i==selected)g.drawRoundRect(4,y-(eleven?1:count>8?2:4),g.width()-8,eleven?18:ten?19:count>8?20:25,4,colors.accent);
     g.setTextColor(i==selected?colors.accent:colors.text,colors.background);
     g.drawString(labels[i],g.width()/2,y,2);
   }

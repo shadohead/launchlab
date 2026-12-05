@@ -119,6 +119,8 @@ static void tickSound(const Snapshot&){}
 static void saveSettings(uint32_t,const Snapshot&){}static void releaseOrphanCheckpoint(uint32_t,const Snapshot&){}
 // The battle records' save has its own check (check_save_paths).
 static void saveRivals(uint32_t,const Snapshot&){}
+// Training marks a launch once its motion is in (check_training_pipeline): counted here.
+static unsigned trainingLaunches=0;static void trainingLaunch(){++trainingLaunches;}
 static int actualSourceTime(const LaunchMotion::Trace&,float);
 static float actualProgress(uint32_t);
 struct Frame {uint64_t drawnUs,presentedUs;int sourceMs;bool replay,pending,unavailable;std::string reason;std::vector<int> body;std::string label;};
@@ -147,8 +149,10 @@ static void makeSaveDue(){practiceStore.pending_=true;
 static void readyAfter(unsigned pendingMs,bool historyDirty,bool forceOverdue=true) {
   auto e=event();practiceStore.pending_=historyDirty;prepareMotion(e);if(historyDirty && forceOverdue)makeSaveDue();productionStep();
   require(motionPending && frames.back().pending,"pending trace must draw Capturing, not arm/consume replay");
+  const unsigned marked=trainingLaunches;
   hostUs=e.burstEndHostUs+pendingMs*1000;practiceStore.pending_=historyDirty;productionStep();
   require(!motionPending && latestMotion.valid(),"actual captureReady/finish flow must complete the valid trace");
+  require(trainingLaunches==marked+1,"a finished capture reaches Training once, with its trace in");
 }
 static void checkTimeline() {
   const auto shown=replayFrames();require(!shown.empty(),"a completed valid capture must produce a replay frame");if(shown.empty())return;
@@ -181,13 +185,17 @@ int main() {
   // A transient capture failure (ring copy allocation or busy ring gate) is
   // retried while the samples are buffered; past the deadline it gives up.
   reset();{auto e=event();prepareMotion(e);hostUs=e.burstEndHostUs+300000;imuAcquisition.failCaptures=2;
+    const unsigned marked=trainingLaunches;
     productionStep();require(motionPending,"first failed capture stays pending");
-    productionStep();require(motionPending,"second failed capture stays pending");
-    productionStep();require(!motionPending && latestMotion.valid() && imuAcquisition.failCaptures==0,"retried capture completes the valid trace");}
+    productionStep();require(motionPending && trainingLaunches==marked,"second failed capture stays pending, and Training waits for it");
+    productionStep();require(!motionPending && latestMotion.valid() && imuAcquisition.failCaptures==0,"retried capture completes the valid trace");
+    require(trainingLaunches==marked+1,"the retried capture reaches Training once");}
   reset();{auto e=event();prepareMotion(e);hostUs=e.burstEndHostUs+300000;imuAcquisition.failCaptures=1000;
     productionStep();require(motionPending,"failing capture retried inside the retention window");
+    const unsigned marked=trainingLaunches;
     hostUs=e.burstEndHostUs+MOTION_CAPTURE_RETRY_US+1;productionStep();
-    require(!motionPending && !latestMotion.valid(),"capture abandoned only after the retention deadline");imuAcquisition.failCaptures=0;}
+    require(!motionPending && !latestMotion.valid(),"capture abandoned only after the retention deadline");imuAcquisition.failCaptures=0;
+    require(trainingLaunches==marked+1,"an abandoned capture still reaches Training, as a launch without its tilt");}
   reset();readyAfter(300,false);makeSaveDue();advance(50000);productionStep();
   require(practiceStore.attempts==0,"next-frame history write must be deferred through active replay");completeReplay();checkTimeline();require(practiceStore.attempts==1,"next-frame deferred write eventually completes");++cases;
   // External scheduling stalls skip ahead at 1x, rather than slowing playback.

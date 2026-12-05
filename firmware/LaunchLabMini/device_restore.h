@@ -15,6 +15,7 @@
 #include "sensor_profile_setting.h"
 #include "shake_wake_setting.h"
 #include "theme_store.h"
+#include "training_setting.h"
 
 // Writing a validated USB backup (`R`), all or nothing as far as the device
 // shows: after any outcome the device shows what it loads at the next boot.
@@ -44,10 +45,10 @@
 // at any point leaves each record loadable, the device's or the backup's.
 namespace DeviceRestore {
 // The records in the order they are written.
-enum class Step:uint8_t {Settings,Themes,Milestones,EffectSet,Look,Motion,History,Bests,Effects,None};
+enum class Step:uint8_t {Settings,Training,Themes,Milestones,EffectSet,Look,Motion,History,Bests,Effects,None};
 constexpr unsigned STEPS=unsigned(Step::None);
 inline const char *name(Step s) {
-  static const char *const names[]={"settings","themes","milestones","effect_set","look","motion","history","bests","effects","none"};
+  static const char *const names[]={"settings","training","themes","milestones","effect_set","look","motion","history","bests","effects","none"};
   return names[unsigned(s)<STEPS?unsigned(s):STEPS];
 }
 enum class Outcome:uint8_t {Restored,Refused,RolledBack,Partial};
@@ -66,6 +67,8 @@ template<class Flash,class Fx> struct Device {
   PracticeHistory &practice;Appearance::Config &look;Appearance::Bests &bests;LaunchMotion::Trace &motion;
   Themes::Library &themes;Milestones::Config &milestones;EffectSet::Config &effectSet;DeviceBackup::UserSettings settings;
   uint32_t &loggedHistory,&loggedBests;
+  // Training's record as the device has it (0.22): put back after a failure.
+  Training::Progress training{};
 };
 
 // The newer of two generations (they wrap, as the stores compare them).
@@ -107,6 +110,7 @@ template<class D> bool saveBests(D &d,const Appearance::Bests &b,bool &mirrored)
 template<class D> bool apply(D &d,DeviceBackup::Contents &c,Step s,Result &r) {
   switch(s) {
     case Step::Settings:return saveSettings(d.prefs,c.settings);
+    case Step::Training:return !c.hasTraining || TrainingSetting::save(d.prefs,c.training);
     case Step::Themes:return !c.hasThemes || d.themeStore.save(c.themes,true);
     case Step::Milestones:return !c.hasMilestones || d.milestoneStore.save(c.milestones);
     case Step::EffectSet:return !c.hasEffectSet || d.effectSetStore.saveViewed(c.effectSet);
@@ -139,6 +143,12 @@ template<class D> bool undo(D &d,const DeviceBackup::Contents &c,Step s,const Be
   bool mirrored=false;
   switch(s) {
     case Step::Settings:{const auto held=heldSettings(d.prefs);return saveSettings(d.prefs,d.settings,&held);}
+    case Step::Training:{
+      // A backup without the record wrote nothing; else the device's goes back unless NVS holds it already.
+      Training::Progress held;
+      if(!c.hasTraining || (TrainingSetting::load(d.prefs,held) && held==d.training))return true;
+      return TrainingSetting::save(d.prefs,d.training);
+    }
     case Step::Themes:
       if(!d.themeStore.pending(d.themes) && !d.themeStore.unverified())return true;
       return (d.themes.empty()?d.themeStore.clear():d.themeStore.save(d.themes,true)) && !d.themeStore.unverified();

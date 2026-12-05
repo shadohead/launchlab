@@ -684,6 +684,15 @@
       "md5": "6d2ffd63f530efdbcae3f0c1ace8d14d",
       "elfSha256": "5ef242544edac4ee4d06634c4286595980513feb375ea4b2f2b8208bffc139ea",
       "sensor": "qre1113"
+    },
+    {
+      "version": "0.22.0",
+      "runtime": "0.22.0-sticks3-songs-pm",
+      "size": 2377632,
+      "sha256": "9715555c00e7247e6e01d4dc2726c33570366cb04789d945ba2b43de33c4a1b2",
+      "md5": "9afd51562a81dac70ff2b7cbeb198a3a",
+      "elfSha256": "e1f32f805bc1b435a289186ee36abfba557c1fc73668d1ace01853ab851c8e9d",
+      "sensor": "qre1113"
     }
   ],
   "profiles": [

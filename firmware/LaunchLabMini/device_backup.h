@@ -18,6 +18,7 @@
 #include "min_rpm.h"
 #include "theme_library.h"
 #include "fx_effect.h"
+#include "training.h"
 
 // A portable copy of everything a player would miss after a crash or on a new
 // M5: history, personal bests, appearance, custom themes, the Celebrate mode
@@ -47,10 +48,13 @@ namespace DeviceBackup {
 // slots (the Best effect, the effect set, milestone pools); written only for
 // a unit that has or names any, so every other backup stays format 1 to 6
 // byte for byte. Older firmware refuses a newer format before writing
-// anything. Every format restores here.
-constexpr uint32_t MAGIC=0x4b424c4c,LOADED_FORMAT=7,FORMAT=6,EFFECT_SET_FORMAT=5,POOLS_FORMAT=4,MILESTONES_FORMAT=3,THEMES_FORMAT=2,LEGACY_FORMAT=1; // "LLBK"
+// anything. Format 8 (0.22) adds Training's record (section 11), written only
+// for a unit that has played a drill; every other section is as format 7's
+// (loaded effects optional), so every other backup stays format 1 to 7 byte
+// for byte. Every format restores here.
+constexpr uint32_t MAGIC=0x4b424c4c,TRAINING_FORMAT=8,LOADED_FORMAT=7,FORMAT=6,EFFECT_SET_FORMAT=5,POOLS_FORMAT=4,MILESTONES_FORMAT=3,THEMES_FORMAT=2,LEGACY_FORMAT=1; // "LLBK"
 constexpr unsigned HEADER_BYTES=44,RUNTIME_BYTES=32;
-enum Section:uint8_t {Practice=1,Look=2,Bests=3,Motion=4,Settings=5,CustomThemes=6,MilestoneTable=7,MilestonePools=8,OfferedEffects=9,LoadedEffects=10};
+enum Section:uint8_t {Practice=1,Look=2,Bests=3,Motion=4,Settings=5,CustomThemes=6,MilestoneTable=7,MilestonePools=8,OfferedEffects=9,LoadedEffects=10,TrainingRecord=11};
 // A loaded effect's file and packed source fit a store slot's payload (effect_store.h).
 constexpr unsigned LOADED_SLOTS=32,LOADED_PAYLOAD=16384-32;
 
@@ -99,10 +103,15 @@ struct Contents {
   // point into the bytes decode() read, or the caller's buffers for encode().
   struct Loaded {uint8_t slot=0;const uint8_t *file=nullptr,*source=nullptr;uint16_t fileBytes=0,sourceBytes=0;};
   unsigned loadedCount=0;Loaded loaded[LOADED_SLOTS];
+  // Format 8: Training's record (training.h). A restore replaces the
+  // device's only when the backup carries it.
+  bool hasTraining=false;
+  Training::Progress training;
   char runtime[RUNTIME_BYTES+1]={};
   bool themesSection()const{return hasThemes || Appearance::custom(look.theme);}
   bool namesLoaded()const{return look.needsOlderView() || (hasEffectSet && effectSet.needsOlderView()) || (hasMilestones && milestones.namesLoaded());}
   uint32_t format()const{
+    if(hasTraining)return TRAINING_FORMAT;
     if(loadedCount || namesLoaded())return LOADED_FORMAT;
     if(hasMilestones && !milestones.fitsV2())return FORMAT;
     return hasEffectSet?EFFECT_SET_FORMAT:hasMilestones?(milestones.fitsV1()?MILESTONES_FORMAT:POOLS_FORMAT):themesSection()?THEMES_FORMAT:LEGACY_FORMAT;
@@ -111,7 +120,7 @@ struct Contents {
 
 constexpr unsigned SETTINGS_BYTES=8,MIN_RPM_SETTINGS_BYTES=SETTINGS_BYTES+1;
 constexpr unsigned MAX_BYTES=HEADER_BYTES+6*8+PracticeHistory::IMAGE_BYTES+16+32+LaunchMotion::IMAGE_BYTES+MIN_RPM_SETTINGS_BYTES+
-  Themes::Library::IMAGE_BYTES+8+Milestones::Config::IMAGE_BYTES+8+EffectSet::Config::IMAGE_BYTES+4;
+  Themes::Library::IMAGE_BYTES+8+Milestones::Config::IMAGE_BYTES+8+EffectSet::Config::IMAGE_BYTES+8+Training::Progress::IMAGE_BYTES+4;
 using Buffer=std::array<uint8_t,MAX_BYTES>;
 // With every slot full: the largest format 7 backup, and its base64 (a
 // restore's text buffer, in PSRAM on the device).
@@ -157,7 +166,7 @@ inline size_t encode(const Contents &c,const char *runtime,uint8_t *out,size_t c
   }
   if(format>=FORMAT && c.hasMilestones){Milestones::Config::Image table;c.milestones.encode(table);section(MilestonePools,table.data(),table.size());}
   if(format==EFFECT_SET_FORMAT || (format>=FORMAT && c.hasEffectSet)){EffectSet::Config::Image set;c.effectSet.encode(set);section(OfferedEffects,set.data(),set.size());}
-  if(format==LOADED_FORMAT && c.loadedCount) {
+  if(format>=LOADED_FORMAT && c.loadedCount) {
     // The count and three zero bytes, then each: slot, file bytes (16), source bytes (16), a zero byte, the file, the source.
     size_t n=4;for(unsigned i=0;i<c.loadedCount;++i)n+=6+c.loaded[i].fileBytes+c.loaded[i].sourceBytes;
     out[p]=LoadedEffects;put32(out+p+4,uint32_t(n));uint8_t *q=out+p+8;
@@ -171,6 +180,7 @@ inline size_t encode(const Contents &c,const char *runtime,uint8_t *out,size_t c
     }
     p+=8+n;
   }
+  if(format==TRAINING_FORMAT){uint8_t training[Training::Progress::IMAGE_BYTES];c.training.encode(training);section(TrainingRecord,training,sizeof(training));}
   put32(out,MAGIC);put32(out+4,format);put32(out+8,uint32_t(p+4));
   std::strncpy(reinterpret_cast<char *>(out+12),runtime,RUNTIME_BYTES);
   out[12+RUNTIME_BYTES-1]=0;
@@ -187,11 +197,12 @@ inline size_t encode(const Contents &c,const char *runtime,Buffer &out){return c
 // pooled record), and always there, or in format 5 (0.16's pooled record,
 // optional) or 7 (the 128-bit record, optional); the effect set in format 5
 // (always) or 6 and 7 (optional); loaded effects in format 7 (optional), each
-// file loading at this firmware's engine level, each slot once. `out`'s
+// file loading at this firmware's engine level, each slot once; Training's
+// record in format 8 (always), with format 7's sections. `out`'s
 // loaded files point into `data`, which the caller keeps until it applies them.
 inline bool decode(const uint8_t *data,size_t n,Contents &out) {
   const uint32_t format=n>=8?get32(data+4):0;
-  if(n<HEADER_BYTES+4 || n>(format==LOADED_FORMAT?MAX_LOADED_BYTES:MAX_BYTES) || get32(data)!=MAGIC || format<LEGACY_FORMAT || format>LOADED_FORMAT || get32(data+8)!=n ||
+  if(n<HEADER_BYTES+4 || n>(format>=LOADED_FORMAT?MAX_LOADED_BYTES:MAX_BYTES) || get32(data)!=MAGIC || format<LEGACY_FORMAT || format>TRAINING_FORMAT || get32(data+8)!=n ||
      get32(data+n-4)!=checksum(data,n-4) || std::memchr(data+12,0,RUNTIME_BYTES)==nullptr)return false;
   auto c=std::unique_ptr<Contents>(new(std::nothrow) Contents);
   if(!c)return false;
@@ -200,7 +211,7 @@ inline bool decode(const uint8_t *data,size_t n,Contents &out) {
   while(p<n-4) {
     if(n-4-p<8 || data[p+1] || data[p+2] || data[p+3])return false;
     const uint8_t id=data[p];const uint32_t length=get32(data+p+4);const uint8_t *body=data+p+8;
-    const uint8_t last=format==LOADED_FORMAT?LoadedEffects:format>=EFFECT_SET_FORMAT?OfferedEffects:format==POOLS_FORMAT?MilestonePools:format==MILESTONES_FORMAT?MilestoneTable:
+    const uint8_t last=format==TRAINING_FORMAT?TrainingRecord:format==LOADED_FORMAT?LoadedEffects:format>=EFFECT_SET_FORMAT?OfferedEffects:format==POOLS_FORMAT?MilestonePools:format==MILESTONES_FORMAT?MilestoneTable:
       format==THEMES_FORMAT?CustomThemes:Settings;
     if(length>n-4-p-8 || id<Practice || id>last || (seen&(1u<<id)) || (format>=POOLS_FORMAT && id==MilestoneTable))return false;
     seen|=1u<<id;
@@ -229,6 +240,7 @@ inline bool decode(const uint8_t *data,size_t n,Contents &out) {
         if(ok)c->loadedCount=count;
         break;
       }
+      case TrainingRecord:ok=Training::Progress::decode(body,length,c->training);c->hasTraining=ok;break;
       case Bests:ok=c->bests.decode(body,length);break;
       case Motion:{
         if(length!=LaunchMotion::IMAGE_BYTES)break;
@@ -258,10 +270,12 @@ inline bool decode(const uint8_t *data,size_t n,Contents &out) {
     p+=8+length;
   }
   // Format 2 exists to carry the custom themes, formats 3, 4 and 6 the
-  // milestones and format 5 the effect set; format 7 needs no one section.
+  // milestones, format 5 the effect set and format 8 Training's record;
+  // format 7 needs no one section.
   const unsigned required=(1u<<Practice)|(1u<<Look)|(1u<<Bests)|(1u<<Settings)|
     (format==THEMES_FORMAT?1u<<CustomThemes:0u)|(format==MILESTONES_FORMAT?1u<<MilestoneTable:0u)|
-    (format==POOLS_FORMAT || format==FORMAT?1u<<MilestonePools:0u)|(format==EFFECT_SET_FORMAT?1u<<OfferedEffects:0u);
+    (format==POOLS_FORMAT || format==FORMAT?1u<<MilestonePools:0u)|(format==EFFECT_SET_FORMAT?1u<<OfferedEffects:0u)|
+    (format==TRAINING_FORMAT?1u<<TrainingRecord:0u);
   // A format 7 backup has a reason to be one.
   if(format==LOADED_FORMAT && !c->loadedCount && !c->namesLoaded())return false;
   if(p!=n-4 || (seen&required)!=required)return false;

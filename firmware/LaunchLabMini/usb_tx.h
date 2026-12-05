@@ -23,6 +23,22 @@ template<class Port> bool drain(Port &port,int emptyFree,uint32_t ms) {
   }
   return true;
 }
+// The same hold strikes any line, not only replies: with the core reading the
+// host as connected, output can sit in the ring with the hardware FIFO free
+// and no refill interrupt pending, and leave only with the next write. A
+// Battles BATTLE_TELL written just after the radio started an advertisement
+// was held up to 1.2 s, until RPM_STATE followed (19 of 265 launches in a soak
+// on rig 70:04, 2026-12-03, and lines of every kind held up to 1.9 s). The
+// loop calls keepMoving() every pass: whatever is queued gets the restart
+// drain() gives it, so no line waits for the next one. Returns whether it
+// found the output stuck: queued, with nothing pending to move it
+// (Port::idle()).
+template<class Port> bool keepMoving(Port &port,int emptyFree) {
+  if(port.availableForWrite()>=emptyFree)return false;
+  const bool stuck=port.idle();
+  port.restart();
+  return stuck;
+}
 }
 
 #if defined(ARDUINO)
@@ -46,11 +62,21 @@ struct SerialPort {
   }
   uint32_t now(){return millis();}
   void wait(){delay(1);}
+  // The hardware FIFO is free and no interrupt is pending to refill it.
+  bool idle(){return usb_serial_jtag_ll_txfifo_writable() && !(usb_serial_jtag_ll_get_intsts_mask()&USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);}
 };
 inline bool drain(uint32_t ms) {
   SerialPort port;const bool ok=drain(port,emptyFree,ms);
   if(!ok)++drainTimeouts;
   return ok;
+}
+// Passes that found output stuck and restarted it, since boot.
+inline uint32_t stuckRestarts=0;
+// Once per loop pass. Before calibrate() there is nothing to compare with.
+inline void keepMoving() {
+  if(emptyFree<=0)return;
+  SerialPort port;
+  if(keepMoving(port,emptyFree))++stuckRestarts;
 }
 }
 #endif

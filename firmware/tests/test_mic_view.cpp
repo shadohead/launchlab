@@ -220,7 +220,7 @@ static void a_spin_the_ring_has_partly_lost_is_heard_in_time() {
 // runs while it is open.
 static void the_page_opens_from_the_menu_and_every_way_back_leaves_it() {
   using namespace Controls;
-  assert(MENU_COUNT==10 && uint8_t(Page::Analysis)==11);
+  assert(MENU_COUNT==11 && uint8_t(Page::Analysis)==11);
   State s;s.page=Page::Menu;s.menu=ANALYSIS_ROW;
   s.tapA();assert(s.page==Page::Analysis);
   assert(!s.autoRecap());  // a pull stays on the view, without a recap

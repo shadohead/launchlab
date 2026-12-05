@@ -10,8 +10,16 @@ struct Ring {
   // core believes the host is gone (`gone`), or a short reply is `stuck` in
   // the ring with the refill interrupt idle, nothing moves until restart().
   int rate=64;uint32_t stallUntil=0;bool gone=false,stuck=false;unsigned restarts=0;
+  // Restarts that do nothing yet (SerialPort::restart() returns while the
+  // core reads the host as gone).
+  unsigned refuse=0;
   int availableForWrite(){return capacity-queued;}
-  void restart(){++restarts;gone=false;stuck=false;}
+  bool idle(){return gone || stuck;}
+  void restart(){++restarts;if(refuse){--refuse;return;}gone=false;stuck=false;}
+  // HWCDC::write(): it arms the refill interrupt, and that also sends
+  // whatever was stuck before it; or the line is left stuck in the ring with
+  // the interrupt idle, as the BATTLE_TELL lines were.
+  void write(int bytes,bool leftStuck){queued+=bytes;if(leftStuck)stuck=true;else stuck=gone=false;}
   uint32_t now(){return ms;}
   void wait(){++ms;if(!gone && !stuck && ms>=stallUntil)queued=std::max(0,queued-rate);}
 };
@@ -58,5 +66,44 @@ int main() {
     // Nothing queued: returns at once.
     Ring r;assert(UsbTx::drain(r,r.capacity,50) && r.ms==0);
   }
+  {
+    // Root cause of the Battles tell told 1.1 s late: a BATTLE_TELL left
+    // stuck in the ring stays there until the next line, however long that takes.
+    Ring r;r.write(59,true);
+    for(int i=0;i<1000;++i)r.wait();
+    assert(r.queued==59);
+    r.write(60,false);r.wait();r.wait();assert(r.queued==0);
+  }
+  {
+    // keepMoving() on every loop pass sends it on the next pass, and says it was stuck.
+    Ring r;r.write(59,true);
+    const uint32_t passMs=5;uint32_t sent=0;unsigned stuck=0;
+    for(int pass=0;pass<200 && !sent;++pass) {
+      stuck+=UsbTx::keepMoving(r,r.capacity);
+      for(uint32_t i=0;i<passMs;++i)r.wait();
+      if(!r.queued)sent=r.ms;
+    }
+    assert(sent && sent<=passMs && stuck==1);
+  }
+  {
+    // A pass whose restart does nothing yet (the core reads the host as
+    // gone): the next one sends it.
+    Ring r;r.write(59,true);r.refuse=1;
+    assert(UsbTx::keepMoving(r,r.capacity) && r.queued==59);
+    r.wait();
+    assert(UsbTx::keepMoving(r,r.capacity));r.wait();assert(r.queued==0 && r.restarts==2);
+  }
+  {
+    // A long block on its way out is not stuck: each pass restarts like
+    // drain() and nothing is lost.
+    Ring r;r.write(4100,false);int passes=0;
+    while(r.queued){assert(!UsbTx::keepMoving(r,r.capacity));for(int i=0;i<5;++i)r.wait();++passes;}
+    assert(passes<=13 && r.queued==0 && r.restarts==unsigned(passes));
+  }
+  {
+    // Nothing queued: nothing touched.
+    Ring r;assert(!UsbTx::keepMoving(r,r.capacity) && r.restarts==0);
+  }
+  std::cout<<"PASS: a line stuck in the USB TX ring leaves on the next loop pass, not with the next line\n";
   std::cout<<"PASS: USB TX drain pushes queued output out through host stalls and a core marked disconnected, bounded, never discarding\n";
 }

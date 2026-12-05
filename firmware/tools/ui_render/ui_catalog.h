@@ -17,6 +17,7 @@
 #include "rpm_estimator.h"
 #include "mic_view_ui.h"
 #include "battle_ui.h"
+#include "training_ui.h"
 #include "analysis_ui.h"
 #include "analysis_result_ui.h"
 
@@ -215,6 +216,101 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
   else if(is("battle-result-long"))book.claim(ZED,Outcome::Lost,Finish::Burst);
   else if(is("battle-result-long-match"))book.claim(ZED,Outcome::Won,Finish::Xtreme);
   BattleUI::result(g,c,*book.find(rival),told);
+}
+// Training's pages: the Menu on its row, the playlists, a playlist, every
+// drill's three pages of explanation (so each drill's text is seen as the
+// device draws it), and one drill's launch page, results and summaries.
+// Pinned by the render check, and not in the theme preview.
+struct TrainingScreen {char id[32];char title[48];};
+inline constexpr unsigned TRAINING_FIXED=24;
+inline constexpr unsigned TRAINING_COUNT=TRAINING_FIXED+Training::DRILL_COUNT*Training::Run::BRIEF_PAGES;
+inline TrainingScreen trainingName(unsigned index) {
+  static constexpr Screen FIXED[TRAINING_FIXED]={
+    {"menu-training","Menu, Training"},{"training","Training"},{"training-progress","Training, stars won"},{"training-back","Training, Back"},
+    {"drills","Training, a playlist"},{"drills-progress","Training, a playlist with stars"},{"drills-back","Training, a playlist, Back"},
+    {"drill-ready","Drill, level and ready"},{"drill-ready-off","Drill, tilted off target"},{"drill-ready-wait","Drill, detector rearming"},
+    {"drill-ready-no-tilt","Drill, no tilt"},{"drill-ready-again","Drill, tilt not read"},{"drill-ready-under","Drill, a pull under Min RPM"},{"drill-ready-set","Drill, two launches in"},
+    {"drill-ready-tilted","Drill, a tilted target"},{"drill-ready-match","Drill, matching the first launch"},
+    {"drill-hit","Drill, a hit"},{"drill-miss","Drill, tilted too far"},{"drill-miss-power","Drill, too soft"},{"drill-last","Drill, the set's last launch"},
+    {"drill-paused","Drill, how again in the middle of a set"},{"drill-summary","Drill, three stars"},{"drill-summary-one","Drill, one star, a better best"},{"drill-summary-base","Drill, the power base set"},
+  };
+  TrainingScreen out{};
+  if(index<TRAINING_FIXED){snprintf(out.id,sizeof(out.id),"%s",FIXED[index].id);snprintf(out.title,sizeof(out.title),"%s",FIXED[index].title);return out;}
+  static constexpr const char *PAGE[]={"what","how","goal"};
+  const unsigned drill=(index-TRAINING_FIXED)/Training::Run::BRIEF_PAGES,page=(index-TRAINING_FIXED)%Training::Run::BRIEF_PAGES;
+  snprintf(out.id,sizeof(out.id),"brief-%02u-%s",unsigned(Training::drill(drill).id),PAGE[page]);
+  snprintf(out.title,sizeof(out.title),"%s, %s",Training::drill(drill).name,PAGE[page]);
+  return out;
+}
+inline void trainingScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip) {
+  const auto &c=look.colors;
+  ControlsUI::colors=c;
+  const TrainingScreen named=trainingName(index);const char *id=named.id;
+  auto is=[&](const char *name){return !std::strcmp(id,name);};
+  auto prefix=[&](const char *name){return !std::strncmp(id,name,std::strlen(name));};
+  g.fillScreen(c.background);g.setTextDatum(top_center);g.setTextColor(c.text,c.background);
+  if(is("menu-training")){ControlsUI::list(g,"Menu",ControlsUI::MENU,Controls::MENU_COUNT,Controls::TRAINING_ROW,Controls::MENU_GROUPS);ControlsUI::cornerBattery(g,detail::corner(),true);return;}
+  // A player part of the way in: a power base, the first playlist's drills at three, two and one star.
+  Training::Progress progress;
+  const float base=8400;
+  if(std::strstr(id,"progress") || prefix("drill-") || prefix("brief-")) {
+    progress.setBase(base);
+    const Training::Playlist &first=Training::playlist(0);
+    for(unsigned i=0;i<first.count && i<3;++i)progress.finish(Training::drill(first.drills[i]).id,3-i);
+  }
+  if(prefix("training")){TrainingUI::home(g,progress,is("training-back")?Training::PLAYLISTS:is("training-progress")?1%Training::PLAYLISTS:0);ControlsUI::cornerBattery(g,detail::corner());return;}
+  if(prefix("drills")) {
+    TrainingUI::drills(g,progress,0,is("drills-back")?Training::playlist(0).count:is("drills-progress")?1:0);ControlsUI::cornerBattery(g,detail::corner());return;
+  }
+  Training::Run run;
+  if(prefix("brief-")) {
+    const unsigned drill=(index-TRAINING_FIXED)/Training::Run::BRIEF_PAGES,page=(index-TRAINING_FIXED)%Training::Run::BRIEF_PAGES;
+    run.open(Training::drill(drill),base);for(unsigned i=0;i<page;++i)run.nextPage();
+    TrainingUI::brief(g,run,page==2?progress.stars(Training::drill(drill).id):0);return;
+  }
+  // The drills these pages show: the level one, the first that asks for a
+  // tilt off level, the first that matches its first launch, the one that sets the base.
+  unsigned level=0,tilted=0,match=0,power=0;
+  for(unsigned i=Training::DRILL_COUNT;i-->0;) {
+    const Training::Drill &d=Training::drill(i);
+    if(d.target.tilt.scored() && !d.target.tilt.min && d.target.power.scored() && !(d.flags&Training::SETS_BASE))level=i;
+    if(d.target.tilt.min)tilted=i;
+    if(d.target.match)match=i;
+    if(d.flags&Training::SETS_BASE)power=i;
+  }
+  const unsigned shown=is("drill-ready-tilted")?tilted:is("drill-ready-match")?match:is("drill-summary-base")?power:level;
+  const Training::Drill &d=Training::drill(shown);
+  run.open(d,base);run.begin();
+  // Launches by what they do against this drill's target.
+  const float inTilt=d.target.tilt.scored()?float(d.target.tilt.min)+2.0f:3.0f,inPower=base*float(d.target.power.min?d.target.power.min+6:60)/100.0f;
+  auto hit=[&]{run.launch({inPower,true,inTilt,4.0f},0);run.advance();};
+  auto tiltedOff=[&]{run.launch({inPower,true,float(d.target.tilt.max)+7.0f,6.0f},0);};
+  auto soft=[&]{run.launch({base*float(d.target.power.min>12?d.target.power.min-12:5)/100.0f,true,inTilt,3.0f},0);};
+  const auto shownLevel=[&](float degrees,float right,float down){return StickS3Level::forDisplay({StickS3Level::State::Valid,degrees,right,down},flip);};
+  if(prefix("drill-ready")) {
+    if(is("drill-ready-set")){hit();tiltedOff();run.advance();}
+    if(is("drill-ready-match"))hit();
+    if(is("drill-ready-again"))run.launch({inPower,false,0,0},0);
+    if(is("drill-ready-under"))run.underMin();
+    const bool off=is("drill-ready-off");
+    const float degrees=off?float(d.target.tilt.max)+9.0f:inTilt+0.4f;
+    const auto reading=shownLevel(degrees,.2f,-.35f);
+    TrainingUI::ready(g,run,!is("drill-ready-no-tilt"),degrees,reading.right,reading.down,!is("drill-ready-wait"));
+    return;
+  }
+  if(is("drill-paused")){hit();hit();run.review();TrainingUI::brief(g,run,0);return;}
+  if(is("drill-hit")){hit();hit();run.launch({inPower+140,true,inTilt+1,3.0f},0);TrainingUI::result(g,run);return;}
+  if(is("drill-miss")){hit();tiltedOff();TrainingUI::result(g,run);return;}
+  if(is("drill-miss-power")){hit();soft();TrainingUI::result(g,run);return;}
+  if(is("drill-last")){for(unsigned i=0;i+1<run.reps();++i)hit();run.launch({inPower,true,inTilt,2.0f},0);TrainingUI::result(g,run);return;}
+  // Summaries: every launch a hit; three hits of the set; the base's set.
+  for(unsigned i=0;i<run.reps();++i) {
+    if(is("drill-summary-one") && i>=3){tiltedOff();run.advance();}
+    else {run.launch({inPower+float(i)*90,true,inTilt+float(i%2),3.0f},0);run.advance();}
+  }
+  if(is("drill-summary-one"))progress.finish(d.id,2);
+  else progress.finish(d.id,run.stars());
+  TrainingUI::summary(g,run,progress.stars(d.id),!is("drill-summary-base"));
 }
 // The Analysis page's screens, composed as LaunchLabMini.ino's draw() composes
 // them: pinned by the render check, and not in the theme preview.

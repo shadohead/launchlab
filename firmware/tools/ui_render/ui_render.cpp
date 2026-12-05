@@ -39,6 +39,7 @@
 //
 //
 // --battle renders the battle cards and the Battles pages, in both flips.
+// --training renders Training's pages, in both flips.
 // --analysis renders the Analysis page's screens.
 //
 // tests/check_ui_render.py compares the hashes with fixtures/ui_render.txt,
@@ -56,7 +57,7 @@
 static uint64_t fnv64(const uint8_t *p,size_t n){uint64_t h=0xcbf29ce484222325ull;while(n--){h^=*p++;h*=1099511628211ull;}return h;}
 
 int main(int argc,char **argv) {
-  std::string out,costs;Palette::Custom custom;bool useCustom=false,celebrations=false,legibility=false,settled=false,battle=false,analysis=false;unsigned benchStep=0;
+  std::string out,costs;Palette::Custom custom;bool useCustom=false,celebrations=false,legibility=false,settled=false,battle=false,analysis=false,training=false;unsigned benchStep=0;
   std::vector<std::string> effects,sounds;
   for(int i=1;i<argc;++i) {
     const std::string arg=argv[i];
@@ -67,6 +68,7 @@ int main(int argc,char **argv) {
       std::strncpy(custom.name,argv[++i],Palette::Custom::MAX_NAME);
     } else if(arg=="--celebrations")celebrations=true;
     else if(arg=="--battle")battle=true;
+    else if(arg=="--training")training=true;
     else if(arg=="--analysis")analysis=true;
     else if(arg=="--legibility")legibility=true;
     else if(arg=="--settled")settled=true;
@@ -205,6 +207,16 @@ int main(int argc,char **argv) {
     for(bool flip:{false,true})for(unsigned s=0;s<UiCatalog::BATTLE_COUNT;++s) {
       UiCatalog::battleScreen(canvas,s,look,flip);
       if(!write(std::string(useCustom?"custom":"theme0")+(flip?"-flip-":"-")+UiCatalog::BATTLE_SCREENS[s].id))return 1;
+    }
+    return 0;
+  }
+  if(training) {
+    UiCatalog::Look look;
+    if(useCustom){look.colors=custom.colors();look.theme=Themes::slotTheme(0);look.name=custom.name;}
+    else {look.colors=Themes::builtIn(Appearance::Theme::Classic);look.theme=Appearance::Theme::Classic;}
+    for(bool flip:{false,true})for(unsigned s=0;s<UiCatalog::TRAINING_COUNT;++s) {
+      UiCatalog::trainingScreen(canvas,s,look,flip);
+      if(!write(std::string(useCustom?"custom":"theme0")+(flip?"-flip-":"-")+UiCatalog::trainingName(s).id))return 1;
     }
     return 0;
   }

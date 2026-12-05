@@ -843,6 +843,62 @@ def battle(rig):
     scenarios.drain_history(rig)
 
 
+def battle_air_soak(rig, minutes=10):
+    """Many second pulls inside a launch window, on the air, for `minutes`.
+
+    battle_air's check "a second pull inside the window is told in its place"
+    failed once in a release gate: the frame was built and told on the air on
+    time, but its BATTLE_TELL line sat in the USB TX ring until the next line
+    pushed it out, about a second later (usb_tx.h, keepMoving()). Each pull
+    here stops the scan while it is measured and starts it again with the
+    launch, as in battle_air, and every launch frame must reach the host within
+    0.5 s of its launch; before the fix 4-7% of them took up to 1.2 s.
+    """
+    import scenarios
+    scenarios.settle(rig)
+    d = rig.dev
+    late, latencies = [], []
+    try:
+        set_bluetooth(rig, True)
+        d.hil('battleclear', expect='HIL_OK battleclear')
+        stuck_before = scenarios.counter(d.status(), 'PERF', 'usb_stuck_restarts')
+        end = time.monotonic() + minutes * 60
+        n = 0
+        while time.monotonic() < end:
+            n += 1
+            mark = d.mark()
+            rig.pull(signals.standard_pull(6000 + 37 * (n % 40)), signals.launch_motion(tilt_rate_dps=310, pull_g=4, seed=200 + n))
+            launch = d.wait('BATTLE_LAUNCH', 2, since=mark)
+            time.sleep(1.2)
+            frames = told(d, mark)
+            tag = int(launch.f['tag'], 16) if launch else None
+            mine = [(line, f) for line, f in frames if f['tag'] == tag]
+            if launch is None or not mine:
+                late.append(f'pull {n}: launch={launch is not None} told={len(mine)}')
+            else:
+                line, f = mine[0]
+                after = line.t - launch.t
+                built = (f['age'] * 10 - int(launch.f['pull_began_ms_ago'])) / 1000
+                latencies.append(after)
+                if after > 0.5:
+                    late.append(f'pull {n}: told {after:.3f} s after BATTLE_LAUNCH, built {built:.3f} s after')
+            time.sleep(1.0)
+        block = d.status()
+        stuck = scenarios.counter(block, 'PERF', 'usb_stuck_restarts') - stuck_before
+        latencies.sort()
+        if latencies:
+            rig.note(f'{n} pulls, {len(latencies)} told: median {latencies[len(latencies) // 2]:.3f} s, '
+                     f'max {latencies[-1]:.3f} s; USB output found stuck and restarted {stuck} times')
+        rig.check('every launch is told within 0.5 s of its launch', not late and latencies, '; '.join(late[:20]))
+    finally:
+        try:
+            d.hil('battleclear', expect='HIL_OK battleclear')
+        except DeviceError:
+            pass
+        set_bluetooth(rig, False)
+    scenarios.drain_history(rig)
+
+
 def battle_air(rig):
     """The radio's side of a battle, on the air, with one stick.
 

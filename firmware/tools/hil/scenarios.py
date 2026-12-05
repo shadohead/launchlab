@@ -59,7 +59,7 @@ SINCE_BOOT = {
     'HEAP_STATUS': ('internal_min_free', 'dma_min_free'),  # heap_caps_get_minimum_free_size()
     'STACK': ('loop_min_free_bytes',),  # uxTaskGetStackHighWaterMark()
     'PERF': ('max_batch_us', 'max_read_gap_us', 'invalid_frames', 'lost_events', 'adc_stalls', 'ui_stalls',
-             'usb_drain_timeouts', 'usb_rejected_commands', 'adc_retimes'),
+             'usb_drain_timeouts', 'usb_rejected_commands', 'usb_stuck_restarts', 'adc_retimes'),
     'MOTION_STATUS': ('max_gap_us', 'gaps', 'max_poll_us', 'gate_misses', 'late_polls', 'missed_polls'),
     'IMU_FIFO_STATUS': ('errors', 'skipped_frames', 'anchors', 'max_bytes', 'length_errors', 'data_errors', 'parse_errors',
                         'oversize', 'overflows', 'stalls'),
@@ -1956,9 +1956,16 @@ def request_burst(rig):
     bytes) lost its end while HIL builds, with a larger queue, passed
     (2026-10-23). The HIL build now has production's USB configuration
     (check_usb_config), so this is what a customer's unit receives. The unit's
-    own table is sent back unchanged."""
+    own table is sent back unchanged, unless it names an added effect: a new
+    table may name only one installed now, and a stored one keeps slots deleted
+    since (a gate's loaded rollback leaves such a row), so the default table
+    goes instead."""
     settle(rig)
     header, rows = milestone_list(rig)
+    added = [e for _, row in rows for e in (row if isinstance(row, tuple) else (row,)) if not isinstance(e, str)]
+    if added:
+        rig.note(f'request_burst: the table names added effects {added}; sending the default table')
+        rows = list(milestones.DEFAULTS)
     table = [(rpm, list(e) if isinstance(e, tuple) else e) for rpm, e in rows]
     line = milestones.request_line('set', header.get('mode', 'best'), table, version=3)
     rig.check('a v3 request is one 312-character line', len(line) == 312, str(len(line)))
@@ -3555,9 +3562,9 @@ def key(rig, letter, wait=0.4):
     time.sleep(wait)
 
 
-# The Menu top to bottom (Controls::MenuRow, 0.20.9's order): B from Main opens it on
+# The Menu top to bottom (Controls::MenuRow, 0.20.9's order, Training from 0.22.0): B from Main opens it on
 # row 0, and each B after that goes one row down.
-MENU_ROWS = ['History', 'New session', 'Tournament', 'Battles', 'String wear check', 'Analysis', 'Device', 'Bluetooth', 'Settings', 'Back']
+MENU_ROWS = ['History', 'New session', 'Tournament', 'Battles', 'Training', 'String wear check', 'Analysis', 'Device', 'Bluetooth', 'Settings', 'Back']
 SETTINGS_MENU_ROW, BATTERY_MENU_ROW, WEAR_MENU_ROW = MENU_ROWS.index('Settings'), MENU_ROWS.index('Device'), MENU_ROWS.index('String wear check')
 
 ABOUT_PAGE, SETTINGS_PAGE, ABOUT_ROW = '12', '5', '12'  # Controls::Page::About, Page::Settings, Setting::About
@@ -4026,6 +4033,200 @@ def wear_check(rig):
     resets = d.since(began, 'WEAR_CHECK_RESET')
     rig.check('the only reset is the scenario A after the result', len(resets) == 1 and resets[0].f.get('source') == 'usb_a'
               and resets[0].f.get('stage') == 'complete', ' | '.join(l.text for l in resets) or 'no WEAR_CHECK_RESET')
+    buttons = d.since(began, 'HIL_BUTTON')
+    rig.check('no physical button edge on the rig', not buttons, ' | '.join(l.text for l in buttons[:3]))
+
+
+TRAINING_PAGE, DRILLS_PAGE, DRILL_PAGE = '19', '20', '21'  # Controls::Page::Training, Drills, Drill
+TRAINING_MENU_ROW = MENU_ROWS.index('Training')
+BRIEF, READY, RESULT, SUMMARY = '0', '1', '2', '3'  # Training::Run::Phase
+UNDER_MIN = '2'  # Training::Run::Notice::UnderMin
+# The launcher 15 degrees off level at release (Top frame): outside Flat launch's
+# "under 8", inside Tilt launch's 6 to 18.
+TRAINING_TILT = (0.2588, 0.0, 0.9659)
+
+
+def training_state(rig):
+    """`!training`: the record (base, played drills as id:best/sets) and the open set."""
+    line = rig.dev.hil('training', expect='HIL_OK training')
+    return line.f if line else {}
+
+
+def training_launch(rig, rpm, gravity, seed, label, shot=None):
+    """One launch while a set is open, the launcher still at `gravity` through
+    the pull: recorded like any other launch, then marked once its motion is
+    in. Returns its TRAINING_LAUNCH fields.
+
+    Training marks the tilt the orientation filter reads as the optical burst
+    ends, so this pull keeps it at the rest pose: it turns the unit about
+    gravity, and the launcher is held (push and pull back cancel, 1.5 g).
+    The usual launch_motion swings the unit about 80 degrees out and back,
+    making the mark depend on the burst's timing, and its one-way 4 g push
+    leaves the filter 12 to 16 degrees off: the first smoke read 4 to 26
+    degrees for a level rest. On the host the filter (VQF) reads this pull
+    about 2 degrees off level, and a 15-degree rest at about 16.5."""
+    d = rig.dev
+    rig.wait_ready(15)
+    start = d.mark()
+    r = rig.pull(signals.standard_pull(rpm), signals.launch_motion(tilt_rate_dps=250, axis=gravity, pull_g=1.5, gravity=gravity, seed=seed, held=True))
+    line = d.wait('TRAINING_LAUNCH', 4.0, since=start)
+    if shot and line:
+        rig.screenshot(shot)
+    rig.check(f'{label}: recorded in history like any launch', r.added is not None, str(r.launch))
+    rig.check(f'{label}: the drill marks it, with its motion', line is not None and line.f.get('counted') == '1' and line.f.get('motion') == '1',
+              line.text if line else 'no TRAINING_LAUNCH')
+    rpm_seen = number(line.f.get('rpm'), 0) if line else 0
+    rig.check(f'{label}: marked at the launch RPM', abs(rpm_seen - rpm) <= 0.03 * rpm, line.text if line else '')
+    print('   ', label, '->', line.text if line else 'no TRAINING_LAUNCH')
+    rig.scenario['pulls'].append({'label': label, 'training': line.text if line else None})
+    return line.f if line else {}
+
+
+def training(rig):
+    """Training (0.22) through the real buttons. Menu, Training, Basics, Full
+    power: its three explanation pages, then five level launches. With the
+    record and the bests cleared there is no power base yet, so only the tilt
+    is marked: five hits, three stars, and the set's fastest launch becomes the
+    base. Summary A goes on to Flat launch, marked against that base: a level
+    hit, a 15-degree launch missed on its tilt, a 60% launch missed on its
+    power, a pull under Min RPM that the drill never sees and says so, two more
+    hits; one star. The launches are in history. The record survives a reboot
+    and travels in the backup (format 8): cleared, then restored from it.
+    Leaves the record cleared, so later backups stay the format they were."""
+    d = rig.dev
+    settle(rig)
+    began = d.mark()
+    d.hil('training clear', expect='HIL_OK training')
+    d.hil('bests clear')
+    try:
+        # Preflight leaves every run at Min RPM 1,000; a player's unit is at 3,000.
+        line = d.hil(f'set {MIN_RPM_ROW} {MIN_RPM_DEFAULT}', expect='HIL_SET', timeout=8)
+        rig.check(f'Min RPM {MIN_RPM_DEFAULT_TEXT}, the default', line is not None and line.f.get('error') == '0', line.text if line else 'none')
+        d.hil('home')
+        settle(rig, 1.5)
+        mark = d.mark()
+        d.wait('HISTORY_SAVE', 20, since=mark)
+        st = training_state(rig)
+        rig.check('cleared: no power base, no drill played', st.get('base') == '0' and st.get('played') == 'none', str(st))
+        hold_still(rig, WEAR_LEVEL, 0)
+
+        key(rig, 'h')
+        for _ in range(TRAINING_MENU_ROW):
+            key(rig, 'h', 0.3)
+        u = ui_state(rig)
+        rig.check('B goes down the Menu to Training', u.get('page') == MENU_PAGE and u.get('menu') == str(TRAINING_MENU_ROW), str(u))
+        key(rig, 'a')
+        rig.check('A opens Training on its playlists', ui_state(rig).get('page') == TRAINING_PAGE)
+        rig.screenshot('training_playlists')
+        key(rig, 'a')
+        rig.check('A opens Basics', ui_state(rig).get('page') == DRILLS_PAGE)
+        rig.screenshot('training_basics')
+        key(rig, 'a')
+        st = training_state(rig)
+        rig.check('A opens Full power on its explanation, with no power base', ui_state(rig).get('page') == DRILL_PAGE and
+                  st.get('drill') == '0' and st.get('phase') == BRIEF and st.get('run_base') == '0', str(st))
+        rig.screenshot('training_what')
+        key(rig, 'h')
+        rig.screenshot('training_how')
+        key(rig, 'h')
+        rig.screenshot('training_goal')
+        key(rig, 'a')
+        st = training_state(rig)
+        rig.check('A starts the set: ready for launch 1 of 5', st.get('phase') == READY and st.get('count') == '0' and st.get('reps') == '5', str(st))
+        rig.screenshot('training_launch')
+
+        # Full power: five level launches; the fastest becomes the power base.
+        rpms = (9200, 9600, 10000, 9800, 9400)
+        for i, rpm in enumerate(rpms):
+            f = training_launch(rig, rpm, WEAR_LEVEL, 300 + i, f'Full power {i + 1}/5 at {rpm}', shot='training_hit' if i == 0 else None)
+            rig.check(f'Full power {i + 1}/5: level and a hit, power not marked without a base',
+                      f.get('rep') == f'{i + 1}/5' and f.get('hit') == '1' and number(f.get('tilt_deg'), 99) < 5, str(f))
+        done = d.wait('TRAINING_SET', 3.0, since=began)
+        rig.check('Full power: five hits, three stars, the fastest launch is the base',
+                  done is not None and done.f.get('drill') == '0' and done.f.get('hits') == '5/5' and done.f.get('stars') == '3' and
+                  abs(number(done.f.get('base_rpm'), 0) - 10000) <= 300, done.text if done else 'no TRAINING_SET')
+        st = training_state(rig)
+        rig.check('the last result waits for A', st.get('phase') == RESULT, str(st))
+        key(rig, 'a')
+        st = training_state(rig)
+        rig.check('A on the last result shows the summary', st.get('phase') == SUMMARY, str(st))
+        rig.screenshot('training_summary')
+
+        # Flat launch, marked against the new base.
+        key(rig, 'a')
+        st = training_state(rig)
+        base = number(st.get('run_base'), 0)
+        rig.check('A on the summary goes on to Flat launch, marked against the new base', st.get('drill') == '1' and st.get('phase') == BRIEF and
+                  abs(base - 10000) <= 300, str(st))
+        key(rig, 'a')
+        f = training_launch(rig, 9000, WEAR_LEVEL, 320, 'Flat launch 1/5: level, 90%')
+        rig.check('Flat launch 1/5: a hit', f.get('hit') == '1', str(f))
+        hold_still(rig, TRAINING_TILT, 15)
+        f = training_launch(rig, 9000, TRAINING_TILT, 321, 'Flat launch 2/5: 15 degrees, 90%', shot='training_miss_tilt')
+        # The filter reads this pull's 15 degrees at about 16.5 (17.3 on rig 70:04).
+        rig.check('Flat launch 2/5: missed on the tilt, read at 15 degrees', f.get('hit') == '0' and abs(number(f.get('tilt_deg'), 0) - 15) <= 4, str(f))
+        hold_still(rig, WEAR_LEVEL, 0)
+        f = training_launch(rig, round(0.6 * base), WEAR_LEVEL, 322, 'Flat launch 3/5: level, 60%', shot='training_miss_power')
+        rig.check('Flat launch 3/5: missed on power at 60% of the base', f.get('hit') == '0' and abs(number(f.get('power_pct'), 0) - 60) <= 3, str(f))
+        # Under Min RPM (3,000 by default): never recorded, so never the drill's; the page says so.
+        rig.wait_ready(15)
+        start = d.mark()
+        # Held and turned about gravity like training_launch's: the usual push leaves the filter tilted for the next launch.
+        rig.pull(signals.standard_pull(2500), signals.launch_motion(tilt_rate_dps=250, axis=WEAR_LEVEL, pull_g=1.5, seed=323, held=True),
+                 until='LAUNCH_BELOW_MIN')
+        time.sleep(1.0)
+        st = training_state(rig)
+        rig.check('under Min RPM: kept back, not marked, the set waits and says so',
+                  d.since(start, 'LAUNCH_BELOW_MIN') and not d.since(start, 'TRAINING_LAUNCH') and st.get('count') == '3' and st.get('notice') == UNDER_MIN, str(st))
+        rig.screenshot('training_under_min')
+        for i in (4, 5):
+            f = training_launch(rig, 9000, WEAR_LEVEL, 320 + i, f'Flat launch {i}/5: level, 90%')
+            rig.check(f'Flat launch {i}/5: a hit', f.get('hit') == '1', str(f))
+        flat = d.wait(lambda l: l.text.startswith('TRAINING_SET') and l.f.get('drill') == '1', 3.0, since=began)
+        rig.check('Flat launch: three hits of five, one star', flat is not None and flat.f.get('hits') == '3/5' and flat.f.get('stars') == '1',
+                  flat.text if flat else 'no TRAINING_SET')
+        added = d.since(began, 'HISTORY_ADDED')
+        rig.check('every launch a drill marked is in history (the one under Min RPM is not)', len(added) == 10, f'{len(added)} HISTORY_ADDED')
+        key(rig, 'a')
+        key(rig, 'b', 0.6)
+        rig.check('hold B leaves the drill for its playlist', ui_state(rig).get('page') == DRILLS_PAGE)
+        key(rig, 'b', 0.6)
+        key(rig, 'b', 0.6)
+        u = ui_state(rig)
+        rig.check('hold B twice more: back on the Menu', u.get('page') == MENU_PAGE, str(u))
+        key(rig, 'b', 0.6)
+
+        # The record is saved with the settings: it survives a reboot.
+        settle(rig, 4)
+        want = training_state(rig)
+        rig.check('the record: Full power 3 stars, Flat launch 1 star, each played once',
+                  want.get('played') == '0:3/1,1:1/1' and abs(number(want.get('base'), 0) - 10000) <= 300, str(want))
+        start = d.mark()
+        d.hil('reboot', expect='HIL_REBOOT')
+        restarted(rig, start, rig.boot_id)
+        st = training_state(rig)
+        rig.check('after a reboot the record is the same', st.get('base') == want.get('base') and st.get('played') == want.get('played'), str(st))
+
+        # In the backup (format 8), and back from it.
+        text = d.backup()
+        begin = next((l for l in text.splitlines() if l.startswith('BACKUP_BEGIN')), '')
+        rig.check('backup: format 8, carrying Training', 'format=8' in begin and 'training=1' in begin, begin)
+        d.hil('training clear', expect='HIL_OK training')
+        settle(rig, 4)
+        start = d.mark()
+        d.restore(text)
+        cut_boot(rig, start)
+        st = training_state(rig)
+        rig.check('restored from the backup: the record is back', st.get('base') == want.get('base') and st.get('played') == want.get('played'), str(st))
+    finally:
+        d.hil('training clear', expect='HIL_OK training')
+        line = d.hil(f'set {MIN_RPM_ROW} {MIN_RPM_OFF}', expect='HIL_SET', timeout=8)
+        d.hil('home')
+        settle(rig, 4)
+    rig.check('Min RPM back at 1000', line is not None and line.f.get('error') == '0', line.text if line else 'none')
+    text = d.backup()
+    begin = next((l for l in text.splitlines() if l.startswith('BACKUP_BEGIN')), '')
+    rig.check('cleared again: the backup no longer carries Training', 'training=0' in begin and 'format=8' not in begin, begin)
     buttons = d.since(began, 'HIL_BUTTON')
     rig.check('no physical button edge on the rig', not buttons, ' | '.join(l.text for l in buttons[:3]))
 
@@ -4734,6 +4935,7 @@ SCENARIOS = {
     'ble_tap': ble_scenarios.ble_tap,
     'battle': ble_scenarios.battle,
     'battle_air': ble_scenarios.battle_air,
+    'battle_air_soak': ble_scenarios.battle_air_soak,
     'bluetooth_storage': ble_scenarios.bluetooth_storage,
     'battery_icon': battery_icon,
     'min_rpm': min_rpm,
@@ -4759,6 +4961,7 @@ SCENARIOS = {
     'sound_sync': sound_sync,
     'songs': songs,
     'wear_check': wear_check,
+    'training': training,
     'shutdown_pull': shutdown_pull,
     'mic_page': mic_page,
     # One round previews every drawn effect for its whole length (about 6 s each with the readout).
