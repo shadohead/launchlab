@@ -138,7 +138,7 @@ public:
     resultValid=false;resultRpm=peakRpm=sustainedPeakRpm=singlePeakRpm=sustainedPeakAmplitude=singlePeakAmplitude=0;resultRevision++;ended=End::DataLoss;
     phase=enabled?Phase::Settling:Phase::Paused;quietSince=nowUs;
     clearSequence();rise=fall=0;initialized=false;sum=0;count=index=group=0;
-    diffCount=diffIndex=0;clearMotion();railSince=0;signalFault=false;swingCount=swingNext=0;
+    diffCount=diffIndex=0;clearMotion();railSince=0;signalFault=false;swingCount=swingNext=0;swingThrough=UINT64_MAX;rankedSwing=0;
     rewindPending=false;lastStrongEdge=0;resumeUntil=0;edgeWarmup=true;curve.clear();leadCount=0;
   }
   void feed(uint16_t raw) {
@@ -248,26 +248,30 @@ private:
   float swingSize[SWINGS]={},swingExtreme=0,swingPivot=0;
   uint64_t swingUs[SWINGS]={};
   unsigned swingCount=0,swingNext=0;
+  uint64_t swingThrough=UINT64_MAX;float rankedSwing=0;
   bool swingHigh=false;
   void trackSwing(float value) {
     const bool reversed=swingHigh?swingExtreme-value>=noiseBand:value-swingExtreme>=noiseBand;
     if(swingHigh)swingExtreme=fmaxf(swingExtreme,value);else swingExtreme=fminf(swingExtreme,value);
     if(!reversed)return;
-    swingSize[swingNext]=fabsf(swingExtreme-swingPivot);swingUs[swingNext]=nowUs;
+    swingSize[swingNext]=fabsf(swingExtreme-swingPivot);swingUs[swingNext]=nowUs;swingThrough=0;
     swingNext=(swingNext+1)%SWINGS;if(swingCount<SWINGS)swingCount++;
     swingPivot=swingExtreme;swingExtreme=value;swingHigh=!swingHigh;
   }
   // Third-largest swing of the last second: a revolution repeats its swing, so
   // up to two isolated baseline steps cannot raise the edge hysteresis. Old
   // strong pulses age out, so they cannot hide a weaker next pull either.
-  float pulseSwing() const {
+  float pulseSwing() {
+    if(nowUs<=swingThrough)return rankedSwing;
+    swingThrough=UINT64_MAX;
     float top[3]={0,0,0};
     for(unsigned i=0;i<swingCount;i++) {
       if(nowUs-swingUs[i]>SWING_WINDOW_US)continue;
+      swingThrough=std::min(swingThrough,swingUs[i]+SWING_WINDOW_US);
       float size=swingSize[i];
       for(unsigned j=0;j<3;j++)if(size>top[j])std::swap(size,top[j]);
     }
-    return top[2];
+    return rankedSwing=top[2];
   }
   uint64_t rise=0,fall=0,railSince=0,quietSince=0,lastCycle=0,slowStartUs=0,lastStrongCycle=0,lastStrongEdge=0,resumeUntil=0;
   uint32_t rewindRun=0,rewindPeriods[2]={};

@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -46,7 +47,7 @@ PROOF = REPO / 'launchlab-proof.json'
 M5GFX_DEFAULT = 'firmware/.arduino/m5-libraries/M5GFX'
 # Files whose change deserves a maintainer's look before trusting CI: they decide what CI runs and checks.
 TRUST_PATHS = ('scripts/firmware_tests.py', 'scripts/firmware_proof.py', 'scripts/host_cc_cache.py',
-               'scripts/test-firmware.sh', '.github/')
+               'scripts/test-firmware.sh', 'scripts/firmware_test_inputs.py', '.github/')
 
 
 def sha256(data):
@@ -128,11 +129,47 @@ def write(path, proof):
 
 # ---- host
 
+def compiler_identity():
+    """The first line of the host suite's compiler's --version, as firmware_tests.py records it."""
+    real = shlex.split(os.environ.get('CXX', 'c++'))
+    real[0] = shutil.which(real[0]) or real[0]
+    return version_of(real + ['--version'])
+
+
+def reused_result(path):
+    """A complete passing host suite result (--result-json) of exactly this committed tree, with this compiler.
+
+    The fingerprint is a digest of the inputs' contents, so a run on the final tree before it was
+    committed (firmware_release.py publish-public --run-tests) is a run of the commit."""
+    try:
+        result = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'{path}: not a host suite result ({error})') from None
+    problems = []
+    if not (result.get('passed') is True and result.get('complete') is True and not result.get('failed')
+            and result.get('tree_changed_during_run') is False):
+        problems.append('it is not a complete passing run')
+    if result.get('tree_fingerprint') != firmware_tests.fingerprint(REPO):
+        problems.append(f'it tested another tree ({result.get("tree_fingerprint")}, '
+                        f'this one is {firmware_tests.fingerprint(REPO)})')
+    checkout = 'public' if firmware_tests.public_checkout() else 'private'
+    if result.get('checkout') != checkout:
+        problems.append(f'it ran in a {result.get("checkout")} checkout, this is {checkout}')
+    if result.get('compiler') != compiler_identity():
+        problems.append(f'its compiler ({result.get("compiler")}) is not this one ({compiler_identity()})')
+    if problems:
+        raise SystemExit(f'{path} cannot be reused: ' + '; '.join(problems) + '. Run `firmware_proof.py host` without --result.')
+    print(f'Reusing the host suite run of this tree from {path} ({len(result["suites"])} suites, {result["seconds"]} s).')
+    return result
+
+
 def host(args):
     dirty = dirty_paths(REPO)
     if dirty:
         raise SystemExit('Commit your changes first: the proof is for a committed tree, and these differ from HEAD:\n  '
                          + '\n  '.join(dirty))
+    if args.result:
+        return write_host_proof(args, git(REPO, 'rev-parse', 'HEAD'), tested_objects(REPO), reused_result(args.result))
     m5gfx = m5gfx_dir()
     if not (m5gfx / 'src').is_dir():
         if args.no_fetch:
@@ -156,6 +193,10 @@ def host(args):
         result = json.loads(result_path.read_text())
     if git(REPO, 'rev-parse', 'HEAD') != commit or tested_objects(REPO) != objects:
         raise SystemExit('HEAD moved while the suite ran; run it again.')
+    return write_host_proof(args, commit, objects, result)
+
+
+def write_host_proof(args, commit, objects, result):
     proof = {
         'kind': KIND,
         'format': FORMAT,
@@ -365,6 +406,9 @@ def main():
     p.add_argument('-j', '--jobs', type=int, help='parallel suites (default: one per core)')
     p.add_argument('--no-cache', action='store_true', help='compile everything from scratch')
     p.add_argument('--no-fetch', action='store_true', help='do not fetch M5GFX when it is missing')
+    p.add_argument('--result', type=Path, metavar='JSON',
+                   help='reuse a complete passing --result-json run of this exact tree with this compiler '
+                        '(firmware_release.py publish-public --run-tests writes one) instead of running the suite again')
     p.add_argument('--out', type=Path, default=PROOF)
     p = sub.add_parser('hil', help='add a HIL run on your own M5StickS3 to the proof')
     p.add_argument('--port', required=True, help='the M5\'s USB serial port, e.g. /dev/cu.usbmodem1101')

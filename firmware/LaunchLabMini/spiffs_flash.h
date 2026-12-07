@@ -13,7 +13,15 @@ struct SpiffsFlash {
     partition=esp_partition_find_first(ESP_PARTITION_TYPE_DATA,ESP_PARTITION_SUBTYPE_DATA_SPIFFS,nullptr);
     return partition && partition->size>=FlashLayout::PARTITION_BYTES;
   }
-  bool read(uint32_t at,void *out,size_t n){return partition && esp_partition_read(partition,at,out,n)==ESP_OK;}
+#if LAUNCHLAB_HIL
+  uint32_t failReadAt=UINT32_MAX;
+#endif
+  bool read(uint32_t at,void *out,size_t n){
+#if LAUNCHLAB_HIL
+    if(at==failReadAt){failReadAt=UINT32_MAX;return false;}
+#endif
+    return partition && esp_partition_read(partition,at,out,n)==ESP_OK;
+  }
 #if LAUNCHLAB_HIL
   // HIL only (`!fxcut`): bytes left to program before a simulated power cut,
   // which writes what fits and restarts at once; -1 never.

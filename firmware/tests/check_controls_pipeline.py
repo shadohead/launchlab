@@ -97,7 +97,7 @@ enum class TournamentView:uint8_t{RecordingOnly,Rpm};
 static TournamentView tournamentView=TournamentView::RecordingOnly;
 static const char *tournamentViewName(){return tournamentView==TournamentView::Rpm?"rpm":"recording_only";}
 static PracticeUI::View historyView=PracticeUI::View::Recent;
-static PracticeHistory practice,demoPractice;
+static PracticeHistory practice;static PracticeHistory *demoPractice=nullptr;
 static struct {uint32_t number=1;} latestMotion;
 // The recap's replay length does not matter to navigation.
 namespace MotionReplay {template<typename T>static uint32_t playbackDurationMs(const T &){return 0;}}
@@ -176,6 +176,22 @@ milestone_load=source[milestone_start:source.index('  if(!effectSetStore.begin('
 prefix+='\nstatic void restoreMilestonesAtBoot(){'+milestone_load+'}\n'
 visible_start=source.index('static bool visibleDisplayFlipped()')
 prefix+='\n'+source[visible_start:source.index('}',visible_start)+1]+'\n'
+prefix+=r'''
+struct {uint32_t total,app,slot;} deviceFlash;
+struct {unsigned getFlashChipSize(){return 8388608;}} ESP;
+struct esp_partition_pos_t {uint32_t address,size;};
+struct esp_image_metadata_t {uint32_t image_len;};
+static esp_partition_pos_t appPartition{0x10000,0x330000};
+static bool running=true,metadataOk=true;
+static const auto *esp_ota_get_running_partition(){return running?&appPartition:nullptr;}
+static constexpr int ESP_OK=0;
+static int esp_image_get_metadata(const esp_partition_pos_t *p,esp_image_metadata_t *m){
+  assert(p->address==appPartition.address && p->size==appPartition.size);
+  m->image_len=2377632; // frozen 0.22.0 app, including its SHA trailer
+  return metadataOk?ESP_OK:-1;
+}
+'''
+prefix+=function('readDeviceFlash')+'\n'
 tests=r'''
 static void reset(){
   controls={};appearance={};appearanceStore={};bestEffect={};tournamentMode=historyPage=dirty=diagnostics=demo=motionDemo=motionPending=settingsSaveError=restorePreview=displayFlipped=false;shakeToWake=ShakeWakeSetting::DEFAULT_ON;
@@ -457,6 +473,9 @@ static void battles() {
              "the card takes A, B and hold B on the main screen alone; results, corrections and the Battles pages\n";
 }
 int main(){
+  readDeviceFlash();assert(deviceFlash.app==2377632 && deviceFlash.slot==0x330000);
+  metadataOk=false;readDeviceFlash();assert(!deviceFlash.app && deviceFlash.slot==0x330000);
+  running=false;readDeviceFlash();assert(!deviceFlash.app && !deviceFlash.slot && deviceFlash.total==8388608);
   battles();
   reset();holdB();assert(controls.page==Controls::Page::Analysis);
   analysis.begin(1,true,9000,500000);buttonB();assert(!analysis.running() && !analysis.results());

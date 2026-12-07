@@ -38,7 +38,10 @@ prefix = r'''
 #include <cstdint>
 #include <iostream>
 enum esp_sleep_wakeup_cause_t {ESP_SLEEP_WAKEUP_UNDEFINED=0,ESP_SLEEP_WAKEUP_EXT0=2,ESP_SLEEP_WAKEUP_TIMER=4};
-enum {I2C_NUM_1=1};
+enum {I2C_NUM_1=1,POWER_KEY_IRQ_PIN=13,INPUT_PULLUP=1};
+static bool irqHigh=true;
+static void pinMode(int pin,int mode){assert(pin==13 && mode==INPUT_PULLUP);}
+static bool digitalRead(int pin){assert(pin==13);return irqHigh;}
 enum {GPIO_NUM_47=47,GPIO_NUM_48=48};
 struct Asleep {};  // esp_deep_sleep_start() never returns
 static unsigned sleeps=0,delays=0;
@@ -60,15 +63,17 @@ struct StickS3ShakeWake {
   static constexpr uint8_t SYSTEM_IRQ_MASK=0x44;
   static constexpr uint64_t USB_RECHECK_US=15ULL*60*1000000;
   static inline uint64_t armedUs=0;
-  static bool deepSleepWakes(uint64_t us){armedUs=us;return true;}
+  static inline bool irqWake=false;
+  static bool deepSleepWakes(uint64_t us,bool irq=true){armedUs=us;irqWake=irq;return true;}
 };
 static UsbStandby usbStandby{};
 static bool finishStandby=false;
 static struct {bool ran=false,read=false;uint8_t source=0,mask=0xff;} standbyRecheck;
-static uint64_t standbyRecheckUs(){return StickS3ShakeWake::USB_RECHECK_US;}
+static uint64_t requestedUs=StickS3ShakeWake::USB_RECHECK_US;
+static uint64_t standbyRecheckUs(){return requestedUs;}
 '''
 tests = r'''
-static void reset(){M5.In_I2C=InternalI2C{};usbStandby={};finishStandby=false;standbyRecheck={};sleeps=delays=0;StickS3ShakeWake::armedUs=0;}
+static void reset(){irqHigh=true;requestedUs=StickS3ShakeWake::USB_RECHECK_US;M5.In_I2C=InternalI2C{};usbStandby={};finishStandby=false;standbyRecheck={};sleeps=delays=0;StickS3ShakeWake::armedUs=0;}
 static bool run(esp_sleep_wakeup_cause_t cause){try{recheckUsbStandby(cause);return false;}catch(Asleep&){return true;}}
 int main(){
   // No standby receipt, or not a timer wake: nothing happens here.
@@ -79,6 +84,10 @@ int main(){
   reset();usbStandby={UsbStandby::MAGIC,true};
   assert(run(ESP_SLEEP_WAKEUP_TIMER) && sleeps==1 && !finishStandby && M5.In_I2C.releases==1 && !M5.In_I2C.begun);
   assert(StickS3ShakeWake::armedUs==StickS3ShakeWake::USB_RECHECK_US && standbyRecheck.ran && standbyRecheck.read && standbyRecheck.mask==0x3D);
+  reset();usbStandby={UsbStandby::MAGIC,true};requestedUs=0;irqHigh=false;
+  assert(run(ESP_SLEEP_WAKEUP_TIMER) && !StickS3ShakeWake::irqWake && StickS3ShakeWake::armedUs==StickS3ShakeWake::USB_RECHECK_US);
+  reset();usbStandby={UsbStandby::MAGIC,true};requestedUs=0;M5.In_I2C.mask=0xff;
+  assert(run(ESP_SLEEP_WAKEUP_TIMER) && StickS3ShakeWake::irqWake && StickS3ShakeWake::armedUs==StickS3ShakeWake::USB_RECHECK_US);
   // An idle PM1 fails its first read: retried, still asleep again.
   reset();usbStandby={UsbStandby::MAGIC,false};M5.In_I2C.failFirst=1;
   assert(run(ESP_SLEEP_WAKEUP_TIMER) && M5.In_I2C.reads==3 && delays==1 && !finishStandby);

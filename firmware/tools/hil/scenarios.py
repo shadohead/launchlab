@@ -71,13 +71,7 @@ SINCE_BOOT = {
     'MOTION_GAP': (),
 }
 # {scenario: {figure: how the scenario guards it}}: deliberate since-boot reads with no reboot first.
-_WORST_SONG_LOW = ("worst_song reads the low-water mark before its plays (earlier) and counts the one after "
-                   "them only when an earlier scenario had not already taken it under the floor; otherwise that "
-                   "check is recorded as not covered (HIL all), and production_songs.py covers it after a boot")
-SINCE_BOOT_OK = {
-    'songs': {'HEAP_STATUS dma_min_free': _WORST_SONG_LOW, 'HEAP_STATUS internal_min_free': _WORST_SONG_LOW},
-    'sound_sync': {'SOUND_STATUS max_begin_us': 'only noted (each preview\'s begin time in the closing note), never checked'},
-}
+SINCE_BOOT_OK = {}
 
 
 # --------------------------------------------------------------------------- 1
@@ -139,12 +133,15 @@ def weak_noisy_optical(rig):
     d = rig.dev
     before = rig.counters()
     launches = counter(before, 'RPM_STATUS', 'launches')
+    cpu_before = task_run_us(rig)
     # Marks above the 80-count floor with heavy noise: still measured.
     for depth, noise in ((150, 10), (110, 14), (400, 40)):
         r = rig.pull(signals.standard_pull(6000, depth=depth, noise=noise, label=f'depth {depth} noise {noise}'))
         rig.check(f'depth {depth} noise {noise}: rpm reported', r.valid and abs(r.rpm - 6000) / 6000 < 0.05,
                   f'valid={int(r.valid)} rpm={r.rpm:.0f}')
         time.sleep(1.5)
+    cpu_after = task_run_us(rig)
+    rig.note(f"optical task during noisy pulls and rearm: {cpu_after.get('optical', 0) - cpu_before.get('optical', 0)} us")
     # Below the floor: no launch, no crash.
     r = rig.pull(signals.standard_pull(6000, depth=40, noise=4, label='depth 40 (below floor)'), expect_launch=False)
     rig.check('below-floor marks: no launch', not r.valid, f'launch={r.launch}')
@@ -740,6 +737,20 @@ def sleep_blockers(rig):
                   end is not None and count is not None and count.f.get('count') == '0' and count.f.get('shake_armed') == '1' and armed and
                   slept is not None and slept.f.get('wake') == 'imu_motion' and dry is not None and dry.f.get('imu_wake_armed') == '1',
                   ' / '.join(l.text for l in (count, slept, dry) if l) or 'no sleep')
+        healthy = next((l for l in lines if l.text.startswith('SLEEP_DRY_VIN ')), None)
+        rig.check('verified host unplug IRQ keeps standby timerless', healthy and healthy.f.get('recheck_us') == '0')
+        d.hil('nvs fail 100 idle_wakes', expect='HIL_OK nvs')
+        d.hil('sleepfault vin 1', expect='HIL_OK sleepfault')
+        for _ in range(2):
+            _, lines, end, _ = unused_wake(moving=False)
+            count, slept, dry, armed = wake_state(lines)
+            rig.check('refused counter leaves a key-only standby', end and count and count.f.get('saved') == '0' and
+                      count.f.get('count') == '1' and not armed and dry and dry.f.get('imu_wake_armed') == '0' and
+                      slept and slept.f.get('wake') == 'side_key' and any('unused_wakes_save_failed' in l.text for l in lines))
+            rig.check('failed unplug IRQ selects the 15 minute recheck', any(
+                l.text.startswith('SLEEP_DRY_VIN ') and l.f.get('recheck_us') == '900000000' for l in lines))
+        d.hil('sleepfault vin 0', expect='HIL_OK sleepfault')
+        d.hil('nvs clear', expect='HIL_OK nvs')
         rig.check('READY again after the unused wakes', rig.wait_ready(25) is not None)
         # 6. The history log closed and NVS refusing the pull.
         line = d.hil('logclose', expect='HIL_OK logclose')
@@ -766,9 +777,13 @@ def sleep_blockers(rig):
         reboot(rig)
         line = d.hil('logstatus', expect='HIL_OK logstatus')
         rig.check('the history log is open again after the reboot', line is not None and line.f.get('open') == '1', line.text if line else 'none')
+        shutdown_faults(rig)
         r = rig.pull(signals.standard_pull(9000), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=86))
         rig.check_pull(r, tolerance=0.03)
     finally:
+        for fault in ('capture', 'vin', 'off', 'owner'):
+            d.hil(f'sleepfault {fault} 0')
+        d.hil('bletap 0')
         d.hil('sleepscale 1', expect='HIL_OK sleepscale')
         d.hil('unusedwakes 0')
         d.hil('micstall 0')
@@ -780,6 +795,110 @@ def sleep_blockers(rig):
         d.hil('sleepdry 0', expect='HIL_OK sleepdry')
         d.hil(f'set {SHAKE_ROW} 1', expect='HIL_SET', timeout=6)
         d.hil('home')
+
+
+def shutdown_faults(rig):
+    """Additional sleep_blockers cases. The side key's off runs with PM1 refusing it once
+    (`!sleepfault off 1`): the path prints everything up to POWER_OFF and then
+    POWER_KEY_OFF_FAILED, and the unit stays on USB. A real USB-retained standby never
+    comes back on some hosts (this Mac, 2026-11-17 and 2026-12-07) and strands the rig
+    until its side key is pressed, so it stays out of `all` (pm1_refusal_standby)."""
+    d = rig.dev
+    d.hil('bletap 1', expect='HIL_OK bletap')
+    start = d.mark()
+    reply, error = ble_scenarios.ask(rig, '0f00')
+    dark = d.wait(lambda l: l.text.startswith('DISPLAY_POWER ') and l.f.get('asleep') == '1', 4, since=start)
+    rig.check('phone command sleeps the panel', reply == bytes([0]) and not error and dark and dark.f.get('backlight') == '0')
+    start = d.mark()
+    d.hil('bletap 0', expect='HIL_OK bletap')
+    lit = d.wait(lambda l: l.text.startswith('DISPLAY_POWER ') and l.f.get('asleep') == '0', 4, since=start)
+    rig.check('ending the phone link wakes the panel', lit and int(lit.f.get('backlight', 0)) > 0)
+
+    for side_key in (False, True):
+        d.hil(f'micfloor {heap_floor(rig)}', expect='HIL_OK micfloor')
+        rig.check('open Analysis before the allocation fault', mic_open(rig) is not None)
+        result = rig.pull(signals.standard_pull(8000), wait_motion=False)
+        rig.check_pull(result, tolerance=0.03, motion=False)
+        d.hil('sleepfault capture 1', expect='HIL_OK sleepfault')
+        start = d.mark()
+        analysis_stop(rig, 0)
+        rig.check('the stopped trace cannot allocate', d.wait('CAL_ERROR stop_capture_no_memory', 5, since=start) is not None)
+        with sleep_scale(rig) as scale:
+            start = d.mark()
+            asked = time.monotonic()
+            if side_key:
+                d.hil('sleepfault off 1', expect='HIL_OK sleepfault')
+                d.hil('usbstandby 5', expect='HIL_OK usbstandby')
+            else:
+                d.hil('sleepdry 1')
+                d.hil('sleepok 1')
+                d.write('S\n')
+            expired = d.wait('POWER_OFF_NOTICE calibration_capture_timeout', 10, since=start)
+            rig.check('capture grace expires from shutdown', expired and MIC_STOP_LIMIT_S / scale - 0.5 <= expired.t - asked <= 9)
+            reason = 'power_key' if side_key else 'inactivity'
+            off = d.wait(f'POWER_OFF reason={reason}', 30, since=start)
+            lines = d.since(start)
+            rig.check(f'{reason} finishes with the capture reported unsaved', off and off.f.get('saved') == '0' and
+                      any(l.text.startswith('POWER_OFF_NOTICE calibration_unsaved') and l.index < off.index for l in lines))
+            rig.check('the page stopped its mic before shutdown', off and any(l.text.startswith('MIC_STATE ') and
+                      l.f.get('state') == 'off' and l.index < off.index for l in lines))
+            if side_key:
+                rig.check('the refused off leaves the unit on USB', d.wait('POWER_KEY_OFF_FAILED', 10, since=start) is not None)
+        reboot(rig)  # also clears the PM1 refusal count
+
+    # Do not wait for READY on the boot where the optical task was never created.
+    d.hil('sleepfault owner 1', expect='HIL_OK sleepfault')
+    start, before = d.mark(), rig.boot_id
+    d.hil('reboot', expect='HIL_REBOOT')
+    if d.wait('HIL_BOOT', 8, since=start) is None:
+        d.reopen(30)
+    rig.boot_id = rig.hil_boot().get('boot_id')
+    rig.check('booted without an ADC owner', rig.boot_id not in (None, before) and
+              d.status().get('RPM_STATUS', {}).get('state', '').startswith('ADC'))
+    d.hil('sleepdry 1')
+    d.hil('sleepok 1')
+    lines, end = standby_dry_run(rig, 0, request=True)
+    rig.check('missing owner permits the inactivity checkpoint', end and any(l.text.startswith('POWER_OFF reason=inactivity') for l in lines))
+    start = d.mark()
+    d.hil('sleepfault off 1', expect='HIL_OK sleepfault')
+    d.hil('usbstandby 5', expect='HIL_OK usbstandby')
+    rig.check('missing owner permits the side-key checkpoint', d.wait('POWER_OFF reason=power_key', 10, since=start) is not None and
+              d.wait('POWER_KEY_OFF_FAILED', 10, since=start) is not None)
+    reboot(rig)  # the optical owner again, and no PM1 refusal count
+
+    # Two PM1 refusals in a row return awake; the third (pm1_refusal_standby) deep-sleeps.
+    pm1_refusals(rig, 2)
+    reboot(rig)
+
+
+def pm1_refusals(rig, count):
+    """`count` side-key offs that PM1 refuses, each returning awake on USB."""
+    d = rig.dev
+    d.hil(f'sleepfault off {count}', expect='HIL_OK sleepfault')
+    for _ in range(count):
+        start = d.mark()
+        d.hil('usbstandby 5', expect='HIL_OK usbstandby')
+        rig.check('transient PM1 refusal returns awake', d.wait('POWER_KEY_OFF_FAILED', 10, since=start) is not None)
+
+
+def pm1_refusal_standby(rig):
+    """By name, not in `all`: the unit leaves USB. The third PM1 refusal in a row
+    enters a timed deep sleep while the panel and ADC are down, and the timer brings
+    it back. On a host where a USB-retained standby never returns (this Mac) it
+    strands the rig until its side key is pressed, as usb_standby does."""
+    d = rig.dev
+    pm1_refusals(rig, 2)
+    d.hil('sleepfault off 1', expect='HIL_OK sleepfault')
+    start = d.mark()
+    d.hil('usbstandby 5', expect='HIL_OK usbstandby')
+    cut_boot(rig, start)
+    lines = d.since(start)
+    rig.check('third PM1 refusal entered the timed fallback',
+              any(l.text.startswith('POWER_OFF_NOTICE pm1_refused_deep_sleep') for l in lines) and
+              not any(l.text.startswith('POWER_KEY_OFF_FAILED') for l in lines))
+    receipt = d.hil('standbywake', expect='HIL_STANDBY_WAKE')
+    rig.check('recovered through the standby timer', receipt and receipt.f.get('esp_cause') == '4' and
+              receipt.f.get('in_standby') == '1')
 
 
 def usb_standby(rig, recheck_s=20):
@@ -1041,6 +1160,8 @@ def imu_faults_during_pull(rig):
         motion = signals.launch_motion(tilt_rate_dps=500, pull_g=5, seed=80 + i)
         signals.program_optical(d, optical)
         signals.program_imu(d, motion)
+        if command == 'gate 600':
+            polls = int(d.hil('hil', expect='HIL_FAULTS').f['gate_button_polls'])
         start = d.mark()
         d.hil('pull 60', expect='HIL_PULL')
         time.sleep(0.35)
@@ -1051,6 +1172,9 @@ def imu_faults_during_pull(rig):
         q = (r.motion or {}).get('quality')
         rig.check(f'{label} mid-pull: motion honest', q in ('valid', 'Motion incomplete'), f'quality={q} issue={r.issue}')
         rig.check(f'{label} mid-pull: never out of range', q != 'Motion out of range')
+        if command == 'gate 600':
+            after = int(d.hil('hil', expect='HIL_FAULTS').f['gate_button_polls'])
+            rig.check('GPIO buttons polled during the held I2C gate', after > polls, f'{after - polls} polls')
         time.sleep(2)
     drain_history(rig)
 
@@ -1203,6 +1327,11 @@ def settings_saves(rig):
             break
     rig.check('sensor idle pause reached with USB idle override', resting is not None, severity='warn')
     if resting:
+        # Reading !tasks can itself be USB activity. Use the passive status stream
+        # to check the stopped owner while no command arrives.
+        mark = d.mark()
+        line = d.wait('RPM_STATUS', 5, since=mark)
+        rig.check('stopped optical owner keeps its published state', line is not None and line.f.get('state') == 'RESTING')
         apply('Apply while resting')
         r = rig.pull(signals.standard_pull(6500, label='pull after resting Apply'))
         rig.check('pull after resting Apply: rpm reported', r.valid)
@@ -1393,6 +1522,29 @@ def imu_timeline(rig):
     anchors, period = timeline_window(rig, 4)
     rig.check('nominal clock: no re-anchoring', anchors == 0, f'anchors +{anchors} period_us={period}')
     aligned(rig, 'nominal clock')
+    # Identical 7,500 rpm marks from 100 to 292 ms. Delay the real DMA reader
+    # over confirmation, then over gap publication. The input keeps converting.
+    d.hil('idle 1800 0')
+    d.upload_optical([1800] * 5000 + ([2400] * 200 + [1800] * 200) * 24 + [1800] * 8000)
+    d.hil('opt buf')
+    stamps = []
+    backlogs = int(d.hil('optclock', expect='HIL_OPTCLOCK').f['backlogs'])
+    for lag in (-1, 95, 285):
+        rig.wait_ready(15)
+        mark = d.mark()
+        trigger = d.hil(f'pull 80 {lag}', expect='HIL_PULL')
+        result = d.wait('LAUNCH_RESULT', 4, since=mark)
+        recap = d.wait('MOTION_RESULT', 4, since=mark)
+        clock = d.hil('optclock', expect='HIL_OPTCLOCK').f
+        origin = int(trigger.f['start_us'])
+        stamps.append((int(clock['start_us']) - origin, int(clock['end_us']) - origin))
+        rig.check(f'DMA backlog {lag}: RPM and full recap', result and abs(number(result.f.get('peak_rpm'), 0) - 7500) < 80
+                  and recap and recap.f.get('points') == '48', str(stamps[-1]))
+        backlogs += int(lag >= 0)
+        rig.check(f'DMA backlog {lag}: reader delay count', int(clock['backlogs']) == backlogs)
+    rig.check('queued frames retain both burst timestamps within 2 ms',
+              all(abs(value - stamps[0][j]) <= 2000 for pair in stamps[1:] for j, value in enumerate(pair)), str(stamps))
+    rig.note(f"recap capture_max_us={d.status().get('MOTION_RING', {}).get('capture_max_us')}")
     for ppm in (10000, 20000, 30000, -10000, -20000, -30000):
         rig.idle_sources()  # resets faults; the IMU source stays virtual and continuous
         time.sleep(3)
@@ -1523,6 +1675,16 @@ def stray_bytes(rig, bursts=12, size=2048, seed=17):
         rig.check(f'{tag} {key} unchanged', b == a, f'{b} -> {a}')
     rejected = [l.text for l in d.since(start, 'PERF')][-1:]
     rig.note(f'PERF after: {rejected}')
+    # Begin a binary export while a periodic report is in flight.
+    mark = d.mark()
+    d.read_delay = 0.003
+    try:
+        head = d.wait('BLE_STATUS', 4, since=mark)
+        shot = d.snapshot()
+    finally:
+        d.read_delay = 0.0
+    rig.check('binary screen export during periodic status', head is not None and shot is not None and
+              len(shot.data) == shot.width * shot.height * 2 and b'STATUS ' not in shot.data and b'PERF ' not in shot.data)
     # The rest of a line a transfer refused runs nothing, K and R included: an
     # R in a backup line 0.18 refused started another restore, which took the
     # commands after it. '*' is refused as a bad character.
@@ -2110,6 +2272,30 @@ def rpm_milestones(rig):
     f, text = milestone_request(rig, milestones.request_line('set', 'milestones', ladder))
     header, rows = milestone_list(rig)
     rig.check('upload: a twelve-row 500 RPM ladder', text.startswith('MILESTONE_OK') and rows == ladder and header.get('max_rows') == '12', str((text, rows)))
+    saved_level = d.status()['SOUND_STATUS']['level']
+    try:
+        extra = milestones.DRAWN[12]
+        d.hil(f'set 6 {extra}', expect='HIL_SET')
+        d.hil('set 7 2', expect='HIL_SET')
+        d.hil('set 8 1', expect='HIL_SET')
+        wanted = {name for _, name in ladder} | {milestones.EFFECTS[extra]}
+        deadline = time.monotonic() + 60
+        while True:
+            warm = d.status().get('SOUND_STATUS', {})
+            if set(warm.get('rendered', '').split(',')) == wanted or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        rig.check('Both keeps twelve row clips and the independent Best', set(warm.get('rendered', '').split(',')) == wanted, str(warm))
+        time.sleep(2)
+        after = d.status()
+        rig.check('no more evictions after warming', warm.get('buffers') == '13' and
+                  after.get('SOUND_STATUS', {}).get('evictions') == warm.get('evictions'), str(warm))
+        rig.note(f"thirteen clips: psram_free={after.get('HEAP_STATUS', {}).get('psram_free')}")
+    finally:
+        d.hil(f'set 8 {("Off", "Low", "High").index(saved_level)}', expect='HIL_SET')
+        d.hil('set 6 0', expect='HIL_SET')
+        d.hil('set 7 1', expect='HIL_SET')
+        d.hil('home')
     for i, rpm in enumerate((9250, 11800, 14700)):
         celebrated_pull(rig, rpm, ladder, 'Orbit', seed=50 + i)
     f, text = milestone_request(rig, milestones.request_line('set', 'milestones', ladder + [(15500, 'Slash')]))
@@ -2684,6 +2870,34 @@ def sound_sync(rig):
     sound; SOUND_SYNC reports each start's present lag, output latency and
     the clock shift that lines the frames up with the sound."""
     d = rig.dev
+    # Cold Best editor previews stay silent. The Sound editor can audition
+    # a draft before the owner applies it.
+    d.hil('set 8 0', expect='HIL_SET', timeout=6)
+    reboot(rig)
+    settle(rig)
+    saved, _ = cycle(rig, 0)
+    try:
+        d.hil('set 6 0', expect='HIL_SET', timeout=6)  # Orbit, cursor on Best effect
+        key(rig, 'a')
+        key(rig, 'h')
+        silent = d.status().get('SOUND_STATUS', {})
+        rig.check('cold Best previews allocate no sound', silent.get('level') == 'Off' and
+                  silent.get('buffers') == '0' and silent.get('plays') == '0', str(silent))
+        key(rig, 'b')
+        d.hil('set 8 0', expect='HIL_SET', timeout=6)
+        key(rig, 'a')
+        key(rig, 'h')  # draft Low; synthesis runs in idle slices
+        draft = {}
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            draft = d.status().get('SOUND_STATUS', {})
+            if draft.get('plays') == '1':
+                break
+            time.sleep(0.2)
+        rig.check('Low draft plays while saved Sound is Off', draft.get('level') == 'Off' and draft.get('plays') == '1', str(draft))
+        key(rig, 'b')
+    finally:
+        d.hil(f'set 6 {saved}', expect='HIL_SET', timeout=6)
     # `set` leaves the Settings page open; settle() goes home, so the pull's recap shows.
     line = d.hil('set 8 1', expect='HIL_SET', timeout=6)
     rig.check('Sound set to Low', line is not None and line.f.get('error') == '0', line.text if line else 'none')
@@ -2837,6 +3051,48 @@ def cut_boot(rig, start):
     return boot
 
 
+def backup_effect_section(text):
+    data = base64.b64decode(''.join(line.split()[1] for line in text.splitlines() if line.startswith('BACKUP_DATA ')), validate=True)
+    if len(data) != int.from_bytes(data[8:12], 'little') or fx_client.fnv1a(data[:-4]) != int.from_bytes(data[-4:], 'little'):
+        raise DeviceError('incomplete backup')
+    at = 44
+    while at + 8 <= len(data) - 4:
+        end = at + 8 + int.from_bytes(data[at + 4:at + 8], 'little')
+        if end > len(data) - 4:
+            raise DeviceError('short backup section')
+        if data[at] == 10:
+            return data[at + 8:end]
+        at = end
+    raise DeviceError('missing loaded effects')
+
+
+def restore_buffer_heap(rig):
+    d = rig.dev
+
+    def heap():
+        time.sleep(0.05)  # A refused upload may still own its line.
+        start = d.mark()
+        d.hil('heap', expect='HIL_OK heap')
+        fields = d.latest('HEAP_STATUS', since=start).f
+        return tuple(int(fields[key]) for key in ('psram_free', 'psram_largest'))
+
+    before = heap()
+    for tail, reason in (('*\n', 'bad_character'), ('QQ==\n.\n', 'invalid_backup'), ('', 'timeout')):
+        start = d.mark()
+        d.write('R')
+        ready = d.wait('RESTORE_READY', 5, since=start)
+        if ready is None:
+            raise DeviceError('restore did not open')
+        if tail:
+            d.write(tail)
+        error = d.wait('RESTORE_ERROR', 20, since=start)
+        rig.check(f'restore {reason}: written=0', error and error.f.get('reason') == reason and error.f.get('written') == '0',
+                  error.text if error else 'timeout')
+        after = heap()
+        rig.check(f'restore {reason}: PSRAM free and largest block recovered',
+                  all(b - a < 4096 for b, a in zip(before, after)), f'{before} -> {after}')
+
+
 def loaded_store(rig):
     """The loaded-effect store (effect_store.h, USB F and X): the first install
     formats the effect region, an installed effect plays as E96 within the 9 ms
@@ -2873,17 +3129,23 @@ def loaded_store(rig):
     rig.check('X source reads the packed source back', packed == b'packed source', reply.text)
     _, reply = fx_client.source(d, 5)
     rig.check('X source of an empty slot: not_found', reply.f.get('reason') == 'not_found', reply.text)
-    # It plays, within the guard.
-    line = effect_preview(rig, 96)
-    rig.check('E96 previews the loaded effect', line is not None and not line.text.startswith('EFFECT_PREVIEW_ERROR'), line.text if line else 'none')
-    time.sleep(3.6)
-    perf = d.status().get('PERF', {})
-    rig.check('E96: slowest effect pass within the guard', int(number(perf.get('max_effect_us'), 0)) <= 10000, str(perf.get('max_effect_us')))
+    def timed_preview(label):
+        line = effect_preview(rig, 96)
+        rig.check(f'{label}: E96 previews Comet', line is not None and line.f.get('effect') == 'Comet', line.text if line else 'none')
+        time.sleep(3.6)
+        frames = d.hil('effectframes', expect='HIL_EFFECT_FRAMES')
+        costs = [tuple(map(int, pair.split(':'))) for pair in frames.text.split()[2:]] if frames else []
+        rig.check(f'{label}: first timed pass and warm frames', len(costs) > 1 and costs[0][0] == 0, str(costs[:3]))
+        rig.note(f'{label}: first and subsequent frame times {costs[:5]}')
+        perf = d.status().get('PERF', {})
+        rig.check(f'{label}: slowest effect pass within the guard', 0 < int(number(perf.get('max_effect_us'), 0)) <= 10000, str(perf))
+    timed_preview('install')
     # The same uid replaces itself in its slot.
     comet2 = fx_client.compile_text(fx_client.effect_source(0xC0FFEE01, 'Comet', fallback='Tidal', revision=2, size=3))
     reply = fx_client.put(d, comet2)
     store, slots = fx_client.listing(d)
     rig.check('replace: same slot, revision 2', reply.text.startswith('FX_OK') and reply.f.get('slot') == '0' and slots[0].get('revision') == '2', reply.text)
+    timed_preview('replacement')
     # Power cut at points through a replace (payload start, middle, inside the
     # header written last): old or new, whole.
     for point in ('start', 'middle', 'header'):
@@ -2899,15 +3161,34 @@ def loaded_store(rig):
         store, slots = fx_client.listing(d)
         state = slots.get(0, {})
         rig.check(f'power cut in the {point}: slot 0 ok, one copy', state.get('state') == 'ok' and store.get('installed') == '1', f'{store} {state}')
+    for copy in (0, 1):
+        probe = d.hil(f'superread {copy}', expect='HIL_OK superread')
+        rig.check(f'layout read failure at copy {copy}: both stores refuse without writing',
+                  all(probe.f.get(key) == '1' for key in ('history', 'effects', 'refused')) and probe.f.get('mutations') == '0', probe.text)
+    restore_buffer_heap(rig)
     # A full store refuses the 33rd effect; clear empties it.
     for k in range(31):
-        reply = fx_client.put(d, fx_client.compile_text(fx_client.effect_source(0xF00D0000 + k, f'Fill {k}')))
+        reply = fx_client.put(d, fx_client.compile_text(fx_client.effect_source(0xF00D0000 + k, f'Fill {k}')), b'fill source')
         if not reply.text.startswith('FX_OK'):
             break
     store, _ = fx_client.listing(d)
     rig.check('32 installed', store.get('installed') == '32' and store.get('free_slots') == '4', str(store))
     reply = fx_client.put(d, fx_client.compile_text(fx_client.effect_source(0xF00DFFFF, 'One too many')))
     rig.check('the 33rd: slots_full', reply.f.get('reason') == 'slots_full', reply.text)
+    for part in (0, 1):
+        d.hil(f'fxunread 31 {part}', expect='HIL_OK fxunread')
+        start = d.mark()
+        d.write('K')
+        end = d.wait(lambda l: l.text.startswith(('BACKUP_ERROR', 'BACKUP_END')), 30, since=start)
+        rig.check(f'backup read failure at slot 31 part {part}: no partial backup', end and end.text == 'BACKUP_ERROR effect_read_failed'
+                  and not d.since(start, 'BACKUP_BEGIN'), end.text if end else 'timeout')
+    full = d.backup()
+    effects = backup_effect_section(full)
+    rig.check('backup contains all 32 slots', effects[0] == 32, str(effects[0]))
+    start = d.mark()
+    d.restore(full)
+    cut_boot(rig, start)
+    rig.check('all 32 files, sources and slot numbers match after restore and reboot', backup_effect_section(d.backup()) == effects)
     reply = fx_client.clear(d)
     rig.check('clear: none installed', reply.text.startswith('FX_OK') and reply.f.get('installed') == '0', reply.text)
     # A milestone row names the effect; deleted, it celebrates as its fallback (Tidal).
@@ -3011,6 +3292,9 @@ def restore_partial(rig):
     try:
         d.hil('bests clear', expect='HIL_OK bests')
         for i, rpm in enumerate((14100, 14300, 14500)):
+            # Each its own pull: the last one's rearm ends first (rig.pull does not wait,
+            # and the host now programs a pull within a second of the last result).
+            rig.check('detector READY before the pull', rig.wait_ready(15, fusion=False) is not None)
             r = rig.pull(signals.standard_pull(rpm, label=f'B pull {i + 1}'), signals.launch_motion(seed=90 + i))
             rig.check_pull(r, tolerance=0.03)
         drain_history(rig)
@@ -3095,6 +3379,9 @@ def restore_partial(rig):
 
         # 5. NVS below the history rewrite: restored or refused whole, never a mix.
         for i, rpm in enumerate((14900, 15100)):
+            # Each its own pull: the last one's rearm ends first (rig.pull does not wait,
+            # and the host now programs a pull within a second of the last result).
+            rig.check('detector READY before the pull', rig.wait_ready(15, fusion=False) is not None)
             r = rig.pull(signals.standard_pull(rpm, label=f'B2 pull {i + 1}'), signals.launch_motion(seed=97 + i))
             rig.check_pull(r, tolerance=0.03)
         drain_history(rig)
@@ -3293,6 +3580,10 @@ def songs(rig):
     d.hil('home')
     settle(rig)
     fx_client.clear(d)
+    reboot(rig)
+    settle(rig)
+    empty = d.status().get('MUSIC_STATUS', {})
+    rig.check('empty store boots without a music worker', empty.get('ready') == '0', str(empty))
     # A recap to preview on.
     r = rig.pull(signals.standard_pull(9000), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=71))
     rig.check_pull(r, tolerance=0.03)
@@ -3303,6 +3594,9 @@ def songs(rig):
         reply = fx_client.put(d, fx_client.compile_text((music / f'{key}.fx').read_text()), timeout=60)
         rig.check(f'{name}: installed', reply.text.startswith('FX_OK'), reply.text)
         ids[key] = int(reply.f.get('id', 0))
+        if len(ids) == 1:
+            worker = d.status().get('MUSIC_STATUS', {})
+            rig.check('first installed song starts its worker', worker.get('ready') == '1', str(worker))
 
     # 1. Streaming, core 0 and the heap, with nothing of the rig's own running.
     heap0 = d.status().get('HEAP_STATUS', {})
@@ -3320,6 +3614,8 @@ def songs(rig):
         heaps.append((name, mid.get('HEAP_STATUS', {}), mid.get('MUSIC_STATUS', {}).get('streaming')))
         time.sleep(max(0.0, seconds + 1.0 - (time.monotonic() - t0)))
         after, tasks1, wall = d.status().get('MUSIC_STATUS', {}), task_run_us(rig), time.monotonic() - t0
+        gaps = d.hil('feedgaps', expect='HIL_OK feedgaps')
+        rig.note(f'{name}: longest song feed interval {gaps.f.get("max_us")} us')
         idle = d.hil('idle0', expect='HIL_IDLE0')
         plays = int(number(after.get('plays'), 0)) - int(number(before.get('plays'), 0))
         # start() resets the count: this play's own (a difference failed the next song too).
@@ -3818,6 +4114,23 @@ def frame_rows(rig):
         rig.note(f"rows per partial frame: {(delta['pushed_rows'] - 240 * delta['whole_frames']) / partial:.0f} of 240")
     r = rig.pull(signals.standard_pull(9000, label='pull after tilting'), signals.launch_motion(seed=78))
     rig.check_pull(r, tolerance=0.03, saturated=False)
+    # Arm the same generator program against moving recap frames, varying
+    # the start through a 50 ms frame period. Stress bypasses the draw gate.
+    optical = signals.standard_pull(9000, label='pull during animation')
+    motion = signals.launch_motion(seed=78)
+    signals.program_optical(d, optical)
+    signals.program_imu(d, motion, 0)
+    before = d.status()
+    for lead in (60, 77, 94):
+        rig.check('ready for the next redraw pull', rig.wait_ready(25) is not None)
+        preview = effect_preview(rig, 0)
+        rig.check('Orbit preview started', preview is not None and preview.f.get('effect') == 'Orbit')
+        r = rig.pull(optical, motion, lead_ms=lead, program=False)
+        rig.check_pull(r, tolerance=0.03, saturated=False)
+    after = d.status()
+    rig.check('no optical event lost across redraw pulls',
+              counter(after, 'PERF', 'lost_events') == counter(before, 'PERF', 'lost_events'))
+    rig.note(f"redraw pulls: max_read_gap_us={after.get('PERF', {}).get('max_read_gap_us')}")
     drain_history(rig)
 
 
@@ -4549,16 +4862,18 @@ def mic_page(rig):
     rig.check('no speaker power while it runs', on.get('SOUND_STATUS', {}).get('powered') == '0', str(on.get('SOUND_STATUS')))
     rig.note(f"mic on: dma_free={heap.get('dma_free')} (was {heap_off}) psram_free={heap.get('psram_free')} start_ms={mic.get('start_ms')} gate_max_us={mic.get('gate_max_us')}")
 
-    # The bench runs by itself on the first open.
+    prior = number(before.get('MIC_BENCH', {}).get('runs'), -1)
+    rig.check('opening the page leaves the bench idle', prior >= 0 and number(on.get('MIC_BENCH', {}).get('runs'), -1) == prior, str(on.get('MIC_BENCH')))
+    d.write('Y\n')
     # It runs at the idle priority: with Analysis's page drawing and the status
     # polled every second it can wait (0.21.0 smoke: none within 20 s).
     deadline = time.time() + 60
     block = on
-    while time.time() < deadline and number(block.get('MIC_BENCH', {}).get('runs'), 0) < 1:
+    while time.time() < deadline and number(block.get('MIC_BENCH', {}).get('runs'), -1) <= prior:
         time.sleep(3)
         block = d.status()
     bench = block.get('MIC_BENCH', {})
-    rig.check('the bench ran on the first open', number(bench.get('runs'), 0) >= 1, str(bench))
+    rig.check('USB Y ran the bench', number(bench.get('runs'), -1) > prior, str(bench))
     # The bench times each FFT once, by wall clock, in an idle-priority task: a
     # frame drawn in between lands in either figure (HIL all, 0.20.7 gate:
     # esp-dsp 31,113 us against 10,732, the smoke 7,986 against 8,684). Up to
@@ -4925,6 +5240,7 @@ SCENARIOS = {
     'standby': standby,
     'sleep_blockers': sleep_blockers,
     'usb_standby': usb_standby,
+    'pm1_refusal_standby': pm1_refusal_standby,
     'wipe_blocked': wipe_blocked,
     'imu_faults': imu_faults,
     'imu_faults_pull': imu_faults_during_pull,

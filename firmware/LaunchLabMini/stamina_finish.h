@@ -89,24 +89,18 @@ inline double blendFinish(const LiveFit &fit, double baseline, const Paces &live
     return baseline + weight * (sum / live.size() - baseline);
 }
 
-// Input contains only delivered observations in measurement order. Reuse the
-// scratch space per launch. No allocation or training takes place on the device.
-template<class Get>
-double predict(const LiveFit &fit, const Publications &published, unsigned size, Get get,
-               Scratch &scratch, EarlyReference &early, const Model &model = WEIGHTS) {
-    if (fit.elapsedMs < 10000 || !(fit.launchRpm > 0)) return NAN;
-    const double elapsed = fit.elapsedMs / 1000.;
-    unsigned trusted = 0, opening = 0, firstThirty = 0, first = 0, last = 0;
+// Cache the settled prefix of an append-only trace. Later delivered points
+// still contribute to the optical prior before they enter the pace window.
+struct Counts {
+    unsigned next = 0, trusted = 0, opening = 0, firstThirty = 0, first = 0, last = 0;
     unsigned liveCount = 0, openingCount = 0;
     double latestRpm = 0;
-    for (unsigned i = 0; i < size; ++i) {
-        const auto p = get(i);
-        if (!(p.rpm > 0) || p.recovered) continue;
-        // Replay treats an original lock as available 200 ms after its center.
+    void add(const Observation &p, unsigned now) {
+        if (!(p.rpm > 0) || p.recovered) return;
         if (p.ms <= 9800) ++opening;
         if (p.ms <= 30000) ++firstThirty;
-        if (p.rejected) continue;
-        if (p.ms <= fit.elapsedMs) {
+        if (p.rejected) return;
+        if (p.ms <= now) {
             ++liveCount;
             if (p.ms <= 15000) ++openingCount;
         }
@@ -115,6 +109,25 @@ double predict(const LiveFit &fit, const Publications &published, unsigned size,
         latestRpm = p.rpm;
         ++trusted;
     }
+};
+
+// Input contains only delivered observations in measurement order. Reuse the
+// scratch space per launch. No allocation or training takes place on the device.
+template<class Get>
+double predict(const LiveFit &fit, const Publications &published, unsigned size, Get get,
+               Scratch &scratch, EarlyReference &early, const Model &model = WEIGHTS, Counts *history = nullptr) {
+    if (fit.elapsedMs < 10000 || !(fit.launchRpm > 0)) return NAN;
+    const double elapsed = fit.elapsedMs / 1000.;
+    Counts counts;
+    if (history && history->next <= size && history->last <= fit.elapsedMs) counts = *history;
+    for (; counts.next < size; ++counts.next) {
+        auto p = get(counts.next);
+        if (p.ms > fit.elapsedMs) break;
+        counts.add(p, fit.elapsedMs);
+    }
+    if (history) *history = counts;
+    for (unsigned i = counts.next; i < size; ++i) counts.add(get(i), fit.elapsedMs);
+    const auto &[next, trusted, opening, firstThirty, first, last, liveCount, openingCount, latestRpm] = counts;
 
     const double launchAngle = AcousticClock::angle(fit.launchRpm);
     const double toppleAngle = AcousticClock::angle(578);

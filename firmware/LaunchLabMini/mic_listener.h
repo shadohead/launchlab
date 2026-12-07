@@ -100,7 +100,7 @@ public:
 #endif
     take(number,valid,rpm,startUs,endUs);
   }
-  // USB `Y`: the bench again, as soon as the task is idle.
+  // USB `Y`: run the bench, as soon as the task is idle.
   void askBench(){portENTER_CRITICAL(&clockMux_);benchAsked_=on();portEXIT_CRITICAL(&clockMux_);if(task_ && on())xTaskNotifyGive(task_);else Serial.println("MIC_BENCH none");}
   // USB `A`: the last pull's sound (0.5 s before it to 2.5 s after it ended)
   // through the raw transfer, then capture resumes. The ring holds only 8 s, so
@@ -155,7 +155,7 @@ public:
   }
   // Every counter stays until the next boot, and the last spins with it: a
   // unit unplugged for its pulls still reports them on the next `p`.
-  void status() {
+  uint32_t status() {
     Serial.printf("MIC_STATUS state=%s why=%s samples=%llu late_chunks=%lu record_misses=%lu restarts=%lu starts=%lu start_ms=%lu stop_ms=%lu stop_max_ms=%lu stop_task_ms=%lu stop_end_ms=%lu gate_max_us=%lu heap_low=%ld floor=%ld peak=%d min_interval_us=%lu max_interval_us=%lu task_stack_free=%lu behind_max_ms=%lu overruns=%lu late_starts=%lu lost_steps=%lu reading_us_max=%lu\n",
       name(state()),name(why()),(unsigned long long)written(),(unsigned long)late_,(unsigned long)misses_,(unsigned long)restarts_,(unsigned long)starts_,
       (unsigned long)startMs_,(unsigned long)stopMs_,(unsigned long)stopMaxMs_,(unsigned long)stopTaskMs_,(unsigned long)stopEndMs_,(unsigned long)gateMaxUs_,(long)heapLow_,(long)floor_,takePeak(),
@@ -167,7 +167,12 @@ public:
     Serial.printf("MIC_BENCH runs=%lu prior_us=%lu near_us=%lu full_us=%lu quiet_us=%lu fft_us=%lu plain_fft_us=%lu fft_error=%.6f decimate_us_per_s=%lu\n",
       (unsigned long)bench_.runs,(unsigned long)bench_.wall[1],(unsigned long)bench_.wall[2],(unsigned long)bench_.wall[3],(unsigned long)bench_.wall[0],
       (unsigned long)bench_.fft,(unsigned long)bench_.plainFft,bench_.fftError,(unsigned long)bench_.decimate);
-    if(spins_)for(uint32_t i=logged_.load()>SPINS?logged_.load()-SPINS:0;i<logged_.load();++i)print("MIC_SPIN_LOG",spins_[i%SPINS]);
+    return logged_.load();
+  }
+  void statusSpins(uint32_t end,unsigned offset) {
+    const auto first=end-std::min<uint32_t>(end,SPINS);
+    for(unsigned j=offset;spins_ && j<offset+2 && j<end-first;++j)
+      if(logged_.load()-(first+j)<=SPINS)print("MIC_SPIN_LOG",spins_[(first+j)%SPINS]);
   }
 #if LAUNCHLAB_HIL
   // !micfloor: production's floor less the HIL image's own internal RAM.
@@ -225,12 +230,17 @@ private:
   bool ensureTrace() {
     const unsigned capacity=analysisMode_?MicTrace::ANALYSIS_READINGS:MicTrace::MAX_READINGS;
     if(trace_ && trace_->capacity()>=capacity)return true;
-    void *memory=heap_caps_calloc(1,sizeof(MicTrace::Trace)+capacity*sizeof(uint16_t)*(analysisMode_?2:1)+(analysisMode_?(capacity+7)/8+capacity:0),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    // One PSRAM block: the trace, the forecast's history, then the slots.
+    using History=MicTrace::Trace::ForecastHistory;
+    constexpr size_t HISTORY_AT=(sizeof(MicTrace::Trace)+alignof(History)-1)/alignof(History)*alignof(History);
+    constexpr size_t SLOTS_AT=HISTORY_AT+sizeof(History);
+    void *memory=heap_caps_calloc(1,SLOTS_AT+capacity*sizeof(uint16_t)*(analysisMode_?2:1)+(analysisMode_?(capacity+7)/8+capacity:0),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!memory)return false;
-    auto *slots=reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(memory)+sizeof(MicTrace::Trace));
+    auto *slots=reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(memory)+SLOTS_AT);
+    auto *history=new(static_cast<uint8_t *>(memory)+HISTORY_AT) History{};
     auto *replacement=new(memory) MicTrace::Trace(slots,capacity,analysisMode_?slots+capacity:nullptr,
         analysisMode_?reinterpret_cast<uint8_t*>(slots+2*capacity):nullptr,
-        analysisMode_?reinterpret_cast<uint8_t*>(slots+2*capacity)+(capacity+7)/8:nullptr);
+        analysisMode_?reinterpret_cast<uint8_t*>(slots+2*capacity)+(capacity+7)/8:nullptr,history);
     heap_caps_free(trace_);trace_=replacement;return true;
   }
   void take(uint32_t number,bool valid,float rpm,uint64_t startUs,uint64_t endUs) {
@@ -378,7 +388,7 @@ private:
     while(!quit_) {
       if(chain_.relight(M5.Mic.isRecording())){++restarts_;start();}
       if(takePull()){follow();continue;}
-      if((takeBenchAsk() || !bench_.runs) && !waiting_)benchmark();
+      if(!waiting_ && takeBenchAsk())benchmark();
       ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(100));
     }
   }

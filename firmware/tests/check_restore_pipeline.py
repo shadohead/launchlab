@@ -40,7 +40,7 @@ def restore_glue(source):
         parts.append(struct(source, 'RestoreEffects'))
     if 'static bool restoreLoaded(' in source:
         parts.append(function(source, 'restoreLoaded'))
-    parts.append(function(source, 'finishRestore'))
+    parts.extend(function(source, name) for name in ('startRestore', 'finishRestore', 'pollRestore'))
     return '\n'.join(parts)
 
 
@@ -67,6 +67,7 @@ PREFIX = r'''
 #endif
 #include "nor_flash.h"
 #include "../../tools/fx/fx_compiler.h"
+#include <cassert>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -97,9 +98,11 @@ template<class F> struct LoadedEffects {
   };
   Store store_;unsigned clears=0,writes=0;bool fail=false;std::map<unsigned,std::vector<uint8_t>> slots;
   Store &store(){return store_;}
-  typename Store::Result clear(){++clears;if(!durable())return Store::Result::Failed;slots.clear();return Store::Result::Ok;}
-  typename Store::Result restore(unsigned slot,const uint8_t *file,size_t bytes,const uint8_t *,size_t) {
-    ++writes;if(fail || !durable())return Store::Result::Failed;slots[slot]={file,file+bytes};return Store::Result::Ok;
+  typename Store::Result restore(const DeviceBackup::Contents::Loaded *entries,unsigned count) {
+    ++clears;if(!durable())return Store::Result::Failed;slots.clear();
+    for(unsigned i=0;i<count;++i){++writes;if(fail || !durable())return Store::Result::Failed;
+      const auto &e=entries[i];slots[e.slot]={e.file,e.file+e.fileBytes};}
+    return Store::Result::Ok;
   }
 };
 static LoadedEffects<SpiffsFlash> effectStore;static LoadedEffects<SpiffsFlash> *loadedEffects=&effectStore;
@@ -131,6 +134,9 @@ static struct {bool suspended=false;
   bool request(Action a,uint32_t=0){suspended=a==Action::IdleCheckpointBegin;return true;}} acquisition;
 static std::vector<std::string> lines;
 static struct {
+  std::string input;size_t pos=0;
+  bool available(){return pos<input.size();}
+  char read(){return input[pos++];}
   void println(const char *s){lines.push_back(s);}
   void printf(const char *f,...){char b[512];va_list a;va_start(a,f);std::vsnprintf(b,sizeof(b),f,a);va_end(a);
     std::string s(b);if(!s.empty() && s.back()=='\n')s.pop_back();lines.push_back(s);}
@@ -139,10 +145,13 @@ namespace UsbTx {inline bool drain(uint32_t){return true;}}
 static void delay(unsigned){}
 static void heapStatus(){}
 static unsigned restarts=0;static struct {void restart(){++restarts;}} ESP;
-static std::vector<uint8_t> sent;static char *restoreText=nullptr;
-static struct {
-  bool take(uint8_t *out,size_t capacity,size_t &n){if(sent.size()>capacity)return false;std::copy(sent.begin(),sent.end(),out);n=sent.size();return true;}
-} restoreRx;
+constexpr unsigned MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
+static unsigned buffers=0;
+static void *heap_caps_malloc(size_t n,unsigned){++buffers;return std::malloc(n);}
+static void heap_caps_free(void *p){if(p){assert(buffers);--buffers;std::free(p);}}
+static uint32_t now=1000;
+static uint32_t millis(){return now;}
+static struct {bool mid=false;void refused(uint32_t,bool inside){mid=inside;}}usbCommands;
 '''
 
 HARNESS = r'''
@@ -238,9 +247,15 @@ static DeviceBackup::Contents backup(bool effects) {
   return b;
 }
 static std::string restore(const DeviceBackup::Contents &c) {
-  sent.assign(DeviceBackup::encodedBound(c),0);sent.resize(DeviceBackup::encode(c,"0.20.10-test",sent.data(),sent.size()));
+  std::vector<uint8_t> sent(DeviceBackup::encodedBound(c));sent.resize(DeviceBackup::encode(c,"0.20.10-test",sent.data(),sent.size()));
   if(sent.empty())std::abort();
-  lines.clear();Snapshot s;finishRestore(s);
+  lines.clear();Snapshot s;startRestore();
+  if(restoreRx.active()){
+    Serial.input.clear();Serial.pos=0;
+    DeviceBackup::base64Lines(sent.data(),sent.size(),96,[](const char *line){Serial.input+=line;Serial.input+='\n';});
+    Serial.input+=".\n";while(restoreRx.active())pollRestore(s);
+  }
+  assert(!buffers && !restoreRx.buffer());
   for(const auto &l:lines)if(l.rfind("RESTORE_OK",0)==0 || l.rfind("RESTORE_ERROR",0)==0)return l;
   return "none";
 }
@@ -268,7 +283,17 @@ static std::string history(){char b[96];std::snprintf(b,sizeof(b),"history recor
   practice.recent()?practice.recent()->rpm:0.0,unsigned(practice.generation()));return b;}
 
 int main() {
-  static std::vector<char> text(DeviceBackup::LOADED_TEXT_BYTES);restoreText=text.data();
+  Snapshot idle;
+  for(unsigned repeat=0;repeat<3;++repeat) {
+    startRestore();assert(buffers==1);restoreRx.cancel();restoreRx.cancel();assert(!buffers && !restoreRx.active());
+    startRestore();Serial.input="AB";Serial.pos=0;pollRestore(idle);now+=DeviceBackup::BufferReceiver::IDLE_MS;
+    pollRestore(idle);assert(!buffers && usbCommands.mid && lines.back()=="RESTORE_ERROR reason=timeout written=0");
+    for(const char *bad:{"*","QQ==\n.\n"}) {
+      startRestore();Serial.input=bad;Serial.pos=0;pollRestore(idle);
+      assert(!buffers && !restoreRx.active() && lines.back().find("RESTORE_ERROR")==0);
+    }
+    motionPending=true;assert(restore(backup(false))=="RESTORE_ERROR reason=busy written=0");motionPending=false;
+  }
   Preferences::beforeWrite=[]{durable();};
 
   // 1. The reviewer's case, log closed (as before 0.18): bests are refused
@@ -413,7 +438,8 @@ HELPERS = ('historyUnsaved', 'bestsUnsaved', 'logHistory', 'logBests')
 
 with tempfile.TemporaryDirectory() as tmp:
     cpp = pathlib.Path(tmp) / 'restore.cpp'
-    cpp.write_text(PREFIX + '\n'.join(function(SOURCE, name) for name in HELPERS) + '\n' + restore_glue(SOURCE) + HARNESS)
+    receiver = SOURCE[SOURCE.index('struct RestoreReceiver:'):SOURCE.index('static RestoreReceiver restoreRx;') + len('static RestoreReceiver restoreRx;')]
+    cpp.write_text(PREFIX + receiver + '\n' + '\n'.join(function(SOURCE, name) for name in HELPERS) + '\n' + restore_glue(SOURCE) + HARNESS)
     exe = pathlib.Path(tmp) / 'restore'
     subprocess.run(['c++', '-std=c++17', '-O1', '-g', '-DVQF_SINGLE_PRECISION', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     '-I' + str(TESTS / 'fakes'), '-I' + str(SKETCH), '-I' + str(SKETCH.parent / 'LaunchLabRpm'), str(cpp),

@@ -12,12 +12,15 @@ when any suite fails.
   scripts/test-firmware.sh -k usb -v       # only suites whose name contains "usb"
   scripts/test-firmware.sh --no-cache --result-json OUT.json   # release run
   scripts/test-firmware.sh --list
+  scripts/test-firmware.sh --affected origin/main   # development: only suites whose inputs changed
 
 Compiles go through a cache keyed on preprocessed sources (host_cc_cache.py);
 the test binaries always run. The build gate (firmware/tools/host_suite_gate.sh)
 uses --gate-dir: the run is tied to a fingerprint of the exact working tree,
 refused when the tree changes during the run, and a pass is remembered so an
-unchanged tree is not tested twice.
+unchanged tree is not tested twice. The fingerprint is a digest of the input
+files' contents (scripts/firmware_test_inputs.py), so committing a tested tree
+unchanged keeps its pass. A partial run (-k, --affected) never records one.
 
 Every test_*.cpp and check_*.py in firmware/tests must be a suite here or be
 listed in NOT_IN_HOST_SUITE with a reason, so a new test cannot be left out.
@@ -44,12 +47,18 @@ import tempfile
 import threading
 import time
 
+if str(Path(__file__).resolve().parent) not in sys.path:  # also when loaded by path (importlib)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import firmware_test_inputs as inputs  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = 'firmware/tests'
 # Everything the suite and the firmware build read. Build outputs are ignored. A pass is reused
-# for an unchanged fingerprint, so a file a suite reads must be here; firmware/tests/test_ci_checkout.py
-# checks that, and that the host suite workflow's path filters cover the same files.
+# for an unchanged fingerprint, so a file a suite reads must be here, or be a module a Python suite
+# imports or a script it names (added by firmware_test_inputs.input_paths), less FINGERPRINT_EXCLUDE there;
+# firmware/tests/test_ci_checkout.py checks that, and that the host suite workflow's path filters cover the same files.
 FINGERPRINT_PATHS = ['firmware', 'scripts/test-firmware.sh', 'scripts/firmware_tests.py', 'scripts/host_cc_cache.py',
+                     'scripts/firmware_test_inputs.py',
                      'scripts/check-release-gate.py', 'scripts/firmware-channel.py', 'scripts/firmware_proof.py',
                      'scripts/sync_public_firmware.py', 'docs/FIRMWARE_HAND_TEST_CHECKLIST.md',
                      '.github/workflows/firmware-host-suite.yml', '.github/workflows/firmware-device-build.yml']
@@ -77,13 +86,13 @@ elemental_effects effect_set effect_set_compat milestone_rollback flash_log hist
 eva_effects slayer_effects ninja_effects nier_effects sorcery_effects
 aura_effects alchemy_effects phantom_effects armory_effects grimoire_effects ripsaw_effects corsair_effects reaper_effects
 fx_effects fx_sound fx_music music_stream fx_fuzz fx_share effect_store loaded_compat loaded_effects fx_transfer
-shake_wake wear_check rpm_curve power_lab frame_rows adc_clock mic_rpm mic_view mic_session
+shake_wake wear_check rpm_curve power_lab frame_rows celebration_pacing adc_clock mic_rpm mic_view mic_session
 dark_display ble_security ble_battle_pass ble_motion bluetooth_setting radio_calibration
 battle_beacon rival_book battle_session battle_ui training training_ui
 '''.split()
 
-# Libraries a VQF suite links besides the filter: share codes are zlib streams.
-SUITE_LIBS = {'fx_share': ['-lz']}
+# Libraries a VQF suite links besides the filter: share codes are zlib streams; appearance draws its themes on threads.
+SUITE_LIBS = {'fx_share': ['-lz'], 'appearance': ['-pthread']}
 
 # C++ suites for the original LaunchLab RPM board (firmware/LaunchLabRpm).
 RPM_BOARD_SUITES = 'launch_detector launch_history optical_calibration touch_filter'.split()
@@ -95,7 +104,7 @@ imu_startup mount_pipeline wipe_pipeline controls_pipeline best_sound_pipeline
 pm1_idle power_key_pipeline idle_power_pipeline sensor_idle_pipeline save_paths
 cpu_power_pipeline hil_isolation mic_isolation usb_flush hil_rig_upload usb_command_pipeline
 ui_render hil_themes hil_milestones hil_commands usb_config wear_pipeline usb_standby_pipeline keep_awake status_feeds
-codec_handover sleep_scale hil_since_boot main_layout listing_pipeline restore_pipeline hil_power_bounds hil_stalled_transfers
+codec_handover sleep_scale hil_since_boot main_layout listing_pipeline restore_pipeline backup_export hil_power_bounds hil_stalled_transfers
 analysis_pipeline analysis_lifecycle analysis_worker analysis_result_persistence calibration_export analysis_release training_pipeline
 '''.split()
 
@@ -107,7 +116,7 @@ analysis_pipeline analysis_lifecycle analysis_worker analysis_result_persistence
 PYTHON_TESTS = ('captured_replay_runner mic_capture release_gate release_gate_plan gate_evidence hil_since_boot firmware_channels host_cc_cache build_gate '
                 'static_ram link_wraps hil_overhead hil_settings_walk public_layout ci_checkout hil_status_read hil_preflight hil_mic_stop_wait hil_mic_gaps hil_history_fill hil_restore_partial hil_nvs_erased '
                 'hil_boot_notice hil_snapshot_order hil_milestone_list hil_held_pull hil_usb_recovery flash_unit '
-                'firmware_proof sync_public_firmware').split()
+                'firmware_proof sync_public_firmware host_suite_inputs toolchain').split()
 
 # Replay checks on firmware/evidence: (check script, replay source or None).
 REPLAY_CHECKS = [
@@ -267,26 +276,18 @@ def git(*args, root=ROOT):
     return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True).stdout
 
 
+def input_paths(root=ROOT):
+    """FINGERPRINT_PATHS and the scripts the registered Python suites import or name."""
+    return inputs.input_paths(Path(root), FINGERPRINT_PATHS, suites(Path('build'), ['c++']))
+
+
 def fingerprint(root=ROOT):
-    """Content hash of everything the suite and the build read, without writing to git."""
-    digest = hashlib.sha256()
-    try:
-        # HEAD's trees for the paths, the uncommitted diff and untracked files.
-        digest.update(git('ls-tree', 'HEAD', '--', *FINGERPRINT_PATHS, root=root))
-        digest.update(git('diff', 'HEAD', '--binary', '--no-ext-diff', '--no-textconv', '--', *FINGERPRINT_PATHS, root=root))
-        untracked = git('ls-files', '-z', '--others', '--exclude-standard', '--', *FINGERPRINT_PATHS, root=root)
-        files = [root / name for name in untracked.decode().split('\0') if name]
-    except (OSError, subprocess.CalledProcessError):
-        # Not a git checkout: hash every non-build file.
-        files = [path for top in FINGERPRINT_PATHS for path in sorted((root / top).rglob('*') if (root / top).is_dir()
-                 else [root / top]) if not any(part.startswith(('build', '.')) for part in path.relative_to(root).parts)]
-    for path in sorted(files):
-        digest.update(str(path.relative_to(root)).encode() + b'\0')
-        if path.is_symlink():
-            digest.update(b'link:' + os.readlink(path).encode())
-        elif path.is_file():
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.hexdigest()[:32]
+    """Digest of the contents of everything the suite and the build read, without writing to git.
+
+    It is the same for the same file contents whatever is committed, and ignores
+    files outside the inputs (firmware_test_inputs.FINGERPRINT_EXCLUDE).
+    """
+    return inputs.digest(inputs.tree_entries(Path(root), input_paths(root)))
 
 
 class Runner:
@@ -405,6 +406,9 @@ def main():
                         help='one suite at a time with live output and no compile cache (debugging)')
     parser.add_argument('-v', '--verbose', action='store_true', help='print every suite\'s output, not only failures')
     parser.add_argument('-k', dest='only', action='append', default=[], help='run suites whose name contains this')
+    parser.add_argument('--affected', metavar='BASE',
+                        help='development only: run the suites whose inputs differ from the commit BASE '
+                             '(never a full pass: no gate stamp, an incomplete --result-json)')
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--no-cache', action='store_true', help='compile everything from scratch')
     parser.add_argument('--cache-dir', type=Path, default=ROOT / 'firmware/build-host-suite/cc-cache')
@@ -462,13 +466,25 @@ def run_suite(args, build):
         if not selected:
             print(f'No suite matches {args.only}', file=sys.stderr)
             return 1
+    affected = getattr(args, 'affected', None)
+    partial = bool(args.only or affected)
+    if affected:
+        if args.gate_dir or args.expect_fingerprint:
+            print('--affected is for development only, not for the build gate', file=sys.stderr)
+            return 2
+        selected = affected_suites(args, selected, env)
+        if selected is None:
+            return 2
+        if not selected:
+            print('HOST SUITE: nothing to run')
+            return 0
 
     tree = fingerprint()
     if args.expect_fingerprint and tree != args.expect_fingerprint:
         print(f'Working tree changed before the host suite started ({tree} != {args.expect_fingerprint})',
               file=sys.stderr)
         return TREE_CHANGED
-    stamp = args.gate_dir / f'{tree}.pass' if args.gate_dir and not args.only else None
+    stamp = args.gate_dir / f'{tree}.pass' if args.gate_dir and not partial else None
     # A release run (--result-json) always runs: it records this run, not an earlier pass.
     if stamp and stamp.exists() and not args.result_json:
         print(f'HOST SUITE PASSED: already passed for this exact working tree ({tree}); not re-run')
@@ -502,10 +518,11 @@ def run_suite(args, build):
     elif changed:
         print('HOST SUITE RESULT DISCARDED: the working tree changed while it ran; run it again.')
     else:
-        print(f'HOST SUITE PASSED: {len(selected)} suites in {elapsed:.0f} s')
+        print(f'HOST SUITE PASSED: {len(selected)} suites in {elapsed:.0f} s'
+              f'{f" (partial: {len(selected)} of {len(all_suites)}, not a full pass)" if partial else ""}')
     if args.result_json:
         write_result(args.result_json, passed=passed, suites=[suite.name for suite in selected],
-                     failed=sorted(failed), complete=not args.only, tree=tree, tree_changed=changed,
+                     failed=sorted(failed), complete=not partial, tree=tree, tree_changed=changed,
                      compile_cache=cache_dir is not None, started=started, seconds=elapsed, compiler=identity,
                      not_run=not_run)
     if passed and stamp:
@@ -518,11 +535,31 @@ def run_suite(args, build):
     return 0 if passed else 1 if failed else TREE_CHANGED
 
 
-def source():
-    """(HEAD commit, whether anything the suite or build reads differs from it)."""
+def affected_suites(args, candidates, env):
+    """The suites of `candidates` whose inputs differ from args.affected, or None when that is not a commit."""
     try:
-        return (git('rev-parse', 'HEAD').decode().strip(),
-                bool(git('status', '--porcelain', '--', *FINGERPRINT_PATHS).strip()))
+        changed = inputs.changed_since(ROOT, args.affected, input_paths())
+    except subprocess.CalledProcessError as error:
+        print(f'--affected {args.affected}: {error.stderr.decode(errors="replace").strip()}', file=sys.stderr)
+        return None
+    start = time.monotonic()
+    real = json.loads(env['LAUNCHLAB_REAL_CXX'])
+    names, reason = inputs.affected(changed, inputs.suite_inputs(
+        ROOT, candidates, real, args.cache_dir.parent / 'deps', max(1, args.jobs)))
+    chosen = candidates if names is None else [suite for suite in candidates if suite.name in names]
+    print(f'Affected since {args.affected}: {len(chosen)} of {len(candidates)} suites '
+          f'({"all: " if names is None else ""}{reason}; worked out in {time.monotonic() - start:.1f} s). '
+          'A partial run: the build gate and CI still run every suite.', flush=True)
+    return chosen
+
+
+def source(root=None):
+    """(HEAD commit, whether anything the suite or build reads differs from it)."""
+    root = root or ROOT
+    try:
+        status = git('status', '--porcelain', '-z', '--no-renames', '--', *input_paths(root), root=root).decode().split('\0')
+        return (git('rev-parse', 'HEAD', root=root).decode().strip(),
+                any(line[3:] and not inputs.excluded(line[3:]) for line in status))
     except (OSError, subprocess.CalledProcessError):
         return None, True
 

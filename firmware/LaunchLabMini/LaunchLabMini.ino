@@ -19,6 +19,7 @@ namespace Hil{inline bool nvsWrite(const char *key,size_t bytes);}
 #include "cpu_power.h"
 #include "power_savers.h"
 #include "frame_rows.h"
+#include "celebration_pacing.h"
 #ifndef LAUNCHLAB_MOTION_ADC_GATE
 #define LAUNCHLAB_MOTION_ADC_GATE 0
 #endif
@@ -39,6 +40,7 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include <sys/time.h>
 #include <esp32-hal-cpu.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <esp_ota_ops.h>
 #include <esp_image_format.h>
 #include <esp_memory_utils.h>
@@ -95,11 +97,11 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "firmware_version.h"
 #if LAUNCHLAB_HIL
 // Test-only hardware-in-the-loop build; never a release. See tools/hil.
-static constexpr char VERSION[] = "0.22.0-sticks3-songs-hil-pm";
+static constexpr char VERSION[] = "0.22.1-sticks3-songs-hil-pm";
 #elif LAUNCHLAB_CPU_PM
-static constexpr char VERSION[] = "0.22.0-sticks3-songs-pm";
+static constexpr char VERSION[] = "0.22.1-sticks3-songs-pm";
 #else
-static constexpr char VERSION[] = "0.22.0-sticks3-songs";
+static constexpr char VERSION[] = "0.22.1-sticks3-songs";
 #endif
 static_assert(sizeof(VERSION)<=DeviceBackup::RUNTIME_BYTES,"Runtime must fit the USB backup header");
 #ifndef LAUNCHLAB_CPU_MHZ
@@ -132,7 +134,17 @@ static PracticeHistory practice;
 // USB `t`'s synthetic history (2.6 KB), in PSRAM like micListener: only the
 // loop reads it (the History page, its B button and `t`), never a save, the
 // IMU or acquisition tasks, an interrupt or a flash write.
-static PracticeHistory &demoPractice=*new(heap_caps_aligned_alloc(alignof(PracticeHistory),sizeof(PracticeHistory),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)) PracticeHistory;
+static HistoryLog::Scratch<PracticeHistory> demoPractice;
+// Required boot objects normally leave internal RAM for acquisition. If both
+// heaps refuse one, report its name before any store can be opened or saved.
+// A lambda, not a function: the Arduino builder puts every generated prototype
+// before the sketch's first function, and this one precedes the Snapshot alias.
+static constexpr auto bootMemory=[](size_t alignment,size_t bytes,const char *name)->void * {
+  void *p=heap_caps_aligned_alloc(alignment,bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  if(!p)p=heap_caps_aligned_alloc(alignment,bytes,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  if(!p)esp_system_abort(name);
+  return p;
+};
 static PracticeStore practiceStore;
 static Appearance::Config appearance;
 static Appearance::Bests personalBests;
@@ -257,7 +269,7 @@ static bool bluetoothAtBoot=BluetoothSetting::DEFAULT_ON;
 // stick's side of the battle it is in. The record is in PSRAM, as demoPractice
 // is: only the loop reads and changes it, and its save copies it to a PSRAM
 // image before any flash write. It is saved to the history log (history_log.h).
-static Battle::Book &rivals=*new(heap_caps_aligned_alloc(alignof(Battle::Book),sizeof(Battle::Book),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)) Battle::Book;
+static Battle::Book &rivals=*new(bootMemory(alignof(Battle::Book),sizeof(Battle::Book),"no memory for battle records")) Battle::Book;
 static Battle::Session battle;
 static uint32_t loggedRivals=0;
 // Auto battles (battles_setting.h): whether a launch looks for a rival's, and
@@ -314,8 +326,13 @@ static bool pm1WakeValid=false;
 static StickS3MotionAcquisition imuAcquisition;
 static BestEffectSpeaker soundPlayer(imuAcquisition);
 // In PSRAM, made before setup() (the IDF adds PSRAM to the heap before the
-// constructors run): the internal heap keeps every byte for pulls and songs.
-static MicListener &micListener=*new(heap_caps_aligned_alloc(alignof(MicListener),sizeof(MicListener),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)) MicListener(imuAcquisition);
+// constructors run), with internal memory as the fallback.
+static MicListener &micListener=*new(bootMemory(alignof(MicListener),sizeof(MicListener),"no memory for mic listener")) MicListener(imuAcquisition);
+// The IMU snapshot status group 20 takes and groups 21 to 24 print, kept
+// across loop passes (480 bytes): in PSRAM like micListener, so the spread-out
+// status report adds no static internal RAM (0.22.1).
+static StickS3MotionAcquisition::Snapshot &imuStatus=*new(bootMemory(alignof(StickS3MotionAcquisition::Snapshot),
+    sizeof(StickS3MotionAcquisition::Snapshot),"no memory for imu status")) StickS3MotionAcquisition::Snapshot;
 // A frame costs 22-43 ms at 80 MHz (the 0.20.5 gate's recaps) and the tracker
 // runs below the UI, so Analysis redraws at 5 Hz at most.
 static constexpr uint32_t MIC_PAGE_FRAME_MS=200;
@@ -356,9 +373,11 @@ static bool motionRestoreNeeded=false;
 static uint32_t motionInitAttempts=0,lastMotionInit=0;
 static bool motionInitPaired=false,motionInitSuccess=false;
 static MotionStore motionStore;
-// A restore's base64 text, in PSRAM (allocated at the first R): a backup
-// with loaded effects can carry up to 32 of them. Decoded in place.
-static DeviceBackup::BufferReceiver restoreRx;static char *restoreText=nullptr;
+// A restore owns its PSRAM until the decoded effect files have been stored.
+struct RestoreReceiver:DeviceBackup::BufferReceiver {
+  void cancel(){heap_caps_free(buffer());DeviceBackup::BufferReceiver::cancel();}
+};
+static RestoreReceiver restoreRx;
 // One framed custom theme request (USB `T`).
 static DeviceBackup::LineReceiver<(Themes::Request::BYTES+2)/3*4> themeRx;
 // One framed milestone request (USB `U`).
@@ -613,18 +632,24 @@ LOOP_HELPER static void nvsStatus() {
 #if LAUNCHLAB_HIL
 static uint32_t hilStatusRuns=0;  // !feedgaps: whether a status print starved a song
 #endif
-// About 6 KB at USB speed, 40-62 ms: longer than a song's two queued 32 ms
-// blocks can cover, so it feeds the song between groups of lines (0.20.7,
-// HIL !feedgaps; a Mic RPM session's lines made it underrun).
-LOOP_HELPER static void status() {
+// USB exports run synchronously on this task. A periodic report emits one
+// group per loop pass; an explicit p completes all groups before returning.
+static unsigned periodicGroup=0;
+LOOP_HELPER static bool statusGroup(unsigned group,const Snapshot &s) {
+  auto &imu=imuStatus;
+  static uint32_t spinLogs=0;
+  const uint32_t now=millis();
 #if LAUNCHLAB_HIL
   ++hilStatusRuns;
 #endif
+  switch(group) {
+case 1:
   BleLink::status();
   BattleFeed::status();
   RadioCalibration::status();
+  break;
+case 2:
   Serial.printf("MOTION_RING psram=%d capture_max_us=%lu sizeof=%u\n",imuAcquisition.ringInPsram(),(unsigned long)imuAcquisition.maxCaptureUs,unsigned(sizeof(LaunchMotion::Ring)));
-  const Snapshot s=acquisition.snapshot();
   // Least free stack the loop task has had since boot; 0.11.0 overflowed its 8 KB.
   Serial.printf("STACK loop_min_free_bytes=%u\n",unsigned(uxTaskGetStackHighWaterMark(nullptr)));
   Serial.printf("STATUS v=%s board=StickS3 board_id=%d gpio=%u adc_ready=%d suspended=%d ext5v=%d width=%d height=%d rotation=%u samples=%llu delivered_sps=%.0f mean=%.1f min=%lu max=%lu last=%lu overflow_events=%lu read_errors=%lu adc_error=%s\n",
@@ -632,6 +657,8 @@ LOOP_HELPER static void status() {
     unsigned(M5.Display.getRotation()),
     (unsigned long long)s.samples,s.rate,s.mean,(unsigned long)s.minimum,(unsigned long)s.maximum,
     (unsigned long)s.last,(unsigned long)s.overflows,(unsigned long)s.readErrors,esp_err_to_name(s.error));
+  break;
+case 3:
   Serial.printf("RPM_STATUS state=%s valid=%d peak_rpm=%.1f live_peak=%.1f launches=%lu edges=%lu weak_rejected=%lu slow_rejected=%lu noise=%.1f amplitude=%.1f rearm_ms=%lu candidate_rpm=%.1f contrast=%.1f hysteresis=%.1f shape_rejected=%lu inconsistent=%lu rearm_extensions=%lu detector_us=%llu recorder_s=%lu min_mark=%.0f edge_fraction=%.2f start_floor=%.0f start_mark=%.0f sound_held=%lu ref_pulls=%u ref_median=%.0f min_rpm=%.0f below_min=%lu\n",
     s.stateName(),s.valid,s.resultRpm,s.peakRpm,(unsigned long)s.launches,(unsigned long)s.edges,
     (unsigned long)s.weak,(unsigned long)s.slow,s.noise,s.amplitude,(unsigned long)s.rearmMs,
@@ -639,7 +666,8 @@ LOOP_HELPER static void status() {
     (unsigned long)s.rearmExtensions,(unsigned long long)s.detectorUs,
     acquisition.storage()?60ul:0ul,StickS3SensorProfile::minMark(s.sensorProfile),StickS3SensorProfile::EDGE_SWING_FRACTION,
     s.startFloor,s.startMark,(unsigned long)s.soundHeld,unsigned(startMarks.count),startMarks.median(),s.minRpm,(unsigned long)s.belowMin);
-  soundPlayer.feedSong();
+  break;
+case 4:
   Serial.printf("SENSOR_PROFILE_STATUS selected=%s min_mark=%.0f saved_setting=%s\n",
     StickS3SensorProfile::name(s.sensorProfile),StickS3SensorProfile::minMark(s.sensorProfile),StickS3SensorProfile::name(sensorProfile));
   Serial.printf("RPM_ESTIMATORS selected=%s units=rpm three_turn_peak_rpm=%.1f single_turn_peak_rpm=%.1f confirmation_turns=3 max_rpm=30000 single_updates=%lu single_rejected=%lu\n",
@@ -647,24 +675,32 @@ LOOP_HELPER static void status() {
     (unsigned long)s.singlePeakUpdates,(unsigned long)s.singlePeakRejected);
   Serial.printf("SETTINGS_SAVE_STATUS pending=0x%03lx failed=%d saves=%lu errors=%lu refusals=%lu\n",(unsigned long)settingsSave.pending(),
     settingsSave.failed(),(unsigned long)settingsSave.saves(),(unsigned long)settingsSave.errors(),(unsigned long)settingsSave.refusals());
-  soundPlayer.feedSong();
+  break;
+case 5:
   Serial.printf("TOURNAMENT_STATUS enabled=%d display=%s persistent=wake\n",tournamentMode,tournamentViewName());
   Serial.printf("MILESTONE_STATUS mode=%s rows=%u revision=%lu store=%s\n",Milestones::name(milestones.mode()),milestones.count(),
     (unsigned long)milestones.revision,milestoneStoreName());
   soundPlayer.status(appearance.sound);
+  break;
+case 6:
   // Not while the speaker is powered (the mic is off then): this pass also
   // feeds a song, with 64 ms queued, and the mic's lines (up to 8 spins'
   // logs) took a status print past it, so songs underran after a Mic RPM
   // session (0.20.7, HIL !feedgaps). Its counters wait for the next status.
-  if(!soundPlayer.powered())micListener.status();
-  soundPlayer.feedSong();
+  spinLogs=soundPlayer.powered()?0:micListener.status();
+  break;
+case 7:case 8:case 9:case 10:
+  if(!soundPlayer.powered())micListener.statusSpins(spinLogs,(group-7)*2);
+  break;
+case 11:
   Serial.printf("SOUND_SYNC present_lag_us=%lu output_us=%lu clock_shift_ms=%ld skipped_samples=%lu\n",(unsigned long)presentLagUs,
     (unsigned long)soundPlayer.outputUs(),(long)soundShiftMs,(unsigned long)soundSkipped);
   Serial.printf("UI_STATUS page=%u menu=%u history=%u setting=%u draft=%u battery_icon=%d corner_fill=%u corner_bolt=%d recording=%s\n",
     unsigned(controls.page),controls.menu,controls.history,controls.setting,controls.draft,batteryIcon,unsigned(drawnCornerBattery.fill),
     drawnCornerBattery.tone==ControlsUI::CornerBattery::Charging,
     s.resting?"idle_paused":LAUNCHLAB_MOTION_ADC_GATE?"motion_gated":"always");
-  soundPlayer.feedSong();
+  break;
+case 12:
   Serial.printf("PERF acquisition_core=0 ui_core=%d processing_pct=%.2f max_batch_us=%lu frame_budget_us=%lu max_read_gap_us=%lu stack_free=%lu invalid_frames=%lu lost_events=%lu adc_stalls=%lu max_draw_us=%lu max_effect_us=%lu ui_stalls=%lu stress=%d heap_free=%lu psram_free=%lu usb_drain_timeouts=%lu usb_rejected_commands=%lu usb_stuck_restarts=%lu frames=%lu whole_frames=%lu unchanged_frames=%lu pushed_rows=%lu row_hashes=%d adc_retimes=%lu\n",
     xPortGetCoreID(),s.processingPercent,(unsigned long)s.maxBatchUs,
     (unsigned long)(uint64_t(StickS3Acquisition::FRAME_BYTES/SOC_ADC_DIGI_RESULT_BYTES)*1000000/StickS3Acquisition::SAMPLE_HZ),(unsigned long)s.maxReadGapUs,
@@ -673,14 +709,19 @@ LOOP_HELPER static void status() {
     (unsigned long)ESP.getFreeHeap(),(unsigned long)ESP.getFreePsram(),(unsigned long)UsbTx::drainTimeouts,(unsigned long)usbCommands.rejected,(unsigned long)UsbTx::stuckRestarts,
     (unsigned long)frameRows.frames(),(unsigned long)frameRows.wholeFrames(),(unsigned long)frameRows.unchanged(),
     (unsigned long)frameRows.rows(),frameRows.ready(),(unsigned long)s.retimes);
+  break;
+case 13:
   heapStatus();nvsStatus();
+  break;
+case 14: {
   const auto tilt=level.reading(millis());const float *acc=level.lastAccel();
-  soundPlayer.feedSong();
   Serial.printf("LEVEL_STATUS imu_ready=%d imu_type=%d state=%s degrees=%.2f accel_g=%.3f,%.3f,%.3f samples=%lu rejected=%lu max_poll_us=%lu draw_buffer=%d\n",
     M5.Imu.isEnabled(),int(M5.Imu.getType()),tilt.name(),tilt.degrees,acc[0],acc[1],acc[2],
     (unsigned long)level.samples(),(unsigned long)level.rejected(),(unsigned long)maxImuPollUs,screenReady);
+  break;
+}
+case 15: {
   const auto *session=practice.session();
-  const uint32_t now=millis();
   Serial.printf("HISTORY_STATUS records=%u sessions=%u session=%lu session_pulls=%lu session_avg=%.1f generation=%lu pending=%d store_ready=%d save_errors=%lu saves=%lu max_save_us=%lu page=%s view=%u offset=%u demo=%d ui_stack_free=%lu\n",
     practice.size(),practice.sessions(),session?(unsigned long)session->number:0ul,
     session?(unsigned long)session->count:0ul,session?session->mean():0,
@@ -688,13 +729,15 @@ LOOP_HELPER static void status() {
     (unsigned long)saveErrors,(unsigned long)saveCount,(unsigned long)maxSaveUs,
     diagnostics?"signal":historyPage?"history":"live",unsigned(historyView),historyOffset,demo,
     (unsigned long)uxTaskGetStackHighWaterMark(nullptr));
+  break;
+}
+case 16: {
   const bool pendingHistory=historyUnsaved();
   const uint32_t pendingMs=pendingHistory && historyPendingSince?now-historyPendingSince:0;
   const uint32_t quietMs=now-lastAcceptedAt;
   const uint32_t coalesceMs=HistoryCheckpoint::automaticQuietMs(now,imuStill,pendingMs,HISTORY_COALESCE_MS);
   const uint32_t flushDue=quietMs>=coalesceMs?0u:coalesceMs-quietMs;
   const uint32_t retryRemaining=saveError && now-lastSaveTry<HISTORY_SAVE_RETRY_MS?HISTORY_SAVE_RETRY_MS-(now-lastSaveTry):0;
-  soundPlayer.feedSong();
   Serial.printf("HISTORY_PENDING unsaved_pulls=%lu pending_ms=%lu flush_due_ms=%lu coalesce_ms=%lu max_pending_ms=%lu retry_remaining_ms=%lu\n",
     (unsigned long)(historyLog.isOpen()?practice.generation()-loggedHistory:practiceStore.pendingCount(practice)),(unsigned long)pendingMs,
     (unsigned long)(pendingHistory?flushDue:0),(unsigned long)coalesceMs,(unsigned long)HistoryCheckpoint::MAX_PENDING_MS,(unsigned long)retryRemaining);
@@ -702,14 +745,17 @@ LOOP_HELPER static void status() {
     (unsigned long)(inactivity.timeout()/1000),shakeToWake,shakeToWake?"shake":"side_key",shakeToWake?"imu_only":"power_off",(unsigned long)(inactivity.elapsed(now)/1000),(unsigned long)((inactivity.remaining(now)+999)/1000),
     battery.valid(now),unsigned(battery.millivolts),battery.valid(now)?battery.percent:-1,
     battery.chargeName(),(unsigned long)maxBatteryPollUs,usbAwake.inhibited(now));
-  soundPlayer.feedSong();
+  break;
+}
+case 17:
   Serial.printf("USB_POWER host_sof=%d host_seen=%d auto_off_inhibited=%d reason=%s power_known=%d last_power_read_ok=%d source=0x%02x host_poll_ms=%lu power_poll_ms=%lu\n",
     usbAwake.sof(),usbAwake.remembered(),usbAwake.inhibited(now),usbAwake.reason(now),usbAwake.powerKnown(now),usbAwake.lastPowerReadOk(),usbAwake.powerBits(),
     (unsigned long)UsbHostAwake::HOST_POLL_MS,(unsigned long)UsbHostAwake::POWER_POLL_MS);
   Serial.printf("POWER_DETAIL uptime_s=%lu cpu_mhz=%lu backlight=%u pm1_cfg_valid=%d pm1_cfg=0x%02x led_enabled=%d current_measurement=unavailable\n",
     (unsigned long)(now/1000),(unsigned long)ESP.getCpuFreqMHz(),unsigned(M5.Display.getBrightness()),
     powerConfigValid,powerConfig,powerConfigValid?int(bool(powerConfig&0x10)):-1);
-  soundPlayer.feedSong();
+  break;
+case 18: {
   Serial.printf("POWER_KEY single_click=%s pending=%d clear_failures=%lu\n",
     powerKey().configured()?"firmware_power_off":"pm1_reset",powerKeyRequested,(unsigned long)powerKey().clearFailures());
   Serial.printf("CPU_PM requested=%d enabled=%d min_mhz=%u max_mhz=%d light_sleep=0 error=%s\n",
@@ -720,6 +766,9 @@ LOOP_HELPER static void status() {
     (unsigned long)savers.dimMs,savers.dimIgnoresMotion,unsigned(savers.dimBacklight),(unsigned long)savers.restMs,
     savers.changedRowsOnly,(unsigned long)imuAcquisition.pollMs(),(unsigned long)IdlePowerPolicy::LEVEL_POLL_MS,
     (unsigned long)IdlePowerPolicy::UI_POLL_MS,unsigned(battery.estimateMillivolts));
+  break;
+}
+case 19:
   // PM1 statistics are written under the shared gate. Do not block status
   // waiting on the IMU owner or sample them concurrently with a PM1 operation.
   if(imuAcquisition.lock()) {
@@ -729,9 +778,9 @@ LOOP_HELPER static void status() {
       (unsigned long)pm.recoveredReads,(unsigned long)pm.readFailures,(unsigned long)pm.writeFailures,
       (unsigned long)pm.operationFailures,(unsigned long)pm.configFailures);
   }
-  const auto imu=imuAcquisition.snapshot();
-  const auto &activity=imu.activity;
-  soundPlayer.feedSong();
+  break;
+case 20: {
+  imu=imuAcquisition.snapshot();const auto &activity=imu.activity;
   Serial.printf("SENSOR_IDLE enabled=%d resting=%d sensor_power=on_shared_rail adc_pause_after_ms=%lu pauses=%lu resumes=%lu experimental=1\n",
     LAUNCHLAB_MOTION_ADC_GATE,s.resting,(unsigned long)SensorIdle::IDLE_MS,
     (unsigned long)sensorIdle.pauses(),(unsigned long)sensorIdle.resumes());
@@ -739,14 +788,17 @@ LOOP_HELPER static void status() {
     activity.valid,activity.fresh(esp_timer_get_time()),activity.moving,activity.gyroDps,activity.accelChangeG,
     MotionActivity::GYRO_ON,MotionActivity::ACCEL_ON,(unsigned long)(MotionActivity::CONFIRM_US/1000),
     (unsigned long)inactivity.elapsed(now),inactivity.unusedShake(),(unsigned long)((inactivity.remaining(now)+999)/1000));
-  soundPlayer.feedSong();
+  break;
+}
+case 21:
   Serial.printf("MOUNT_STATUS selected=%s imu_frame=%s accel_gyro_frame=launcher raw_imu_frame=device display_flip=%d\n",
     MountOrientation::label(mountMode),MountOrientation::label(imu.mount),displayFlipped);
   Serial.printf("IMU_RESTORE_STATUS needed=%d failures=%lu capture_retries=%lu\n",motionRestoreNeeded,(unsigned long)motionRestoreFailures,(unsigned long)motionCaptureRetries);
   Serial.printf("IMU_STARTUP_STATUS attempts=%lu last_try_ms=%lu last_paired=%d last_success=%d retry_ms=%lu\n",
     (unsigned long)motionInitAttempts,(unsigned long)lastMotionInit,motionInitPaired,motionInitSuccess,
     (unsigned long)MOTION_INIT_RETRY_MS);
-  soundPlayer.feedSong();
+  break;
+case 22:
   Serial.printf("MOTION_STATUS imu_core=0 imu_task=%d paired_samples=%lu accel_samples=%lu max_gap_us=%lu gaps=%lu max_poll_us=%lu stack_free=%lu gate_misses=%lu late_polls=%lu missed_polls=%lu latest=%lu quality=%s pending=%d ref=%lu ref_rpm=%.1f ref_store_ready=%d ref_load_error=%d dropped=%lu demo=%d feedback=%d\n",
     imuAcquisition.running(),(unsigned long)imu.pairedSamples,(unsigned long)imu.accelSamples,
     (unsigned long)imu.maxGapUs,(unsigned long)imu.gaps,(unsigned long)imu.maxPollUs,(unsigned long)imu.stackFree,(unsigned long)imu.gateMisses,(unsigned long)imu.latePolls,(unsigned long)imu.missedPolls,
@@ -756,7 +808,8 @@ LOOP_HELPER static void status() {
   Serial.printf("ORIENTATION_STATUS algorithm=VQF6D position=disabled absolute_heading=disabled ready=%d rest=%d updates=%lu resets=%lu max_fusion_us=%lu bias_dps=%.4f,%.4f,%.4f bias_sigma_dps=%.4f\n",
     imu.orientationReady,imu.rest,(unsigned long)imu.fusionSamples,(unsigned long)imu.fusionResets,
     (unsigned long)imu.maxFusionUs,imu.bias[0],imu.bias[1],imu.bias[2],imu.biasSigma);
-  soundPlayer.feedSong();
+  break;
+case 23:
   Serial.printf("I2C_RECOVERY bus=internal result=%s pulses=%u sda_was=%d scl_was=%d\n",I2cBusRecovery::name(i2cRecovery),i2cRecoveryPulses,i2cSdaWas,i2cSclWas);
   Serial.printf("IMU_FIFO_STATUS reads=%lu errors=%lu skipped_frames=%lu anchors=%lu max_bytes=%lu period_us=%.1f gyro_samples=%lu accel_samples=%lu flash_quiet_polls=%lu length_errors=%lu data_errors=%lu parse_errors=%lu oversize=%lu overflows=%lu stalls=%lu last_stall_us=%lu last_stall_ms=%lu last_error_bytes=%lu last_error_offset=%lu last_error_ms=%lu last_quiet_ms=%lu..%lu\n",
     (unsigned long)imu.fifoReads,(unsigned long)imu.fifoErrors,(unsigned long)imu.fifoSkipped,(unsigned long)imu.fifoAnchors,
@@ -765,7 +818,8 @@ LOOP_HELPER static void status() {
     (unsigned long)imu.fifoStalls,(unsigned long)imu.lastStallUs,(unsigned long)imu.lastStallMs,
     (unsigned long)imu.lastErrorBytes,(unsigned long)imu.lastErrorOffset,(unsigned long)imu.lastErrorMs,
     (unsigned long)imuAcquisition.quietBeganMs(),(unsigned long)imuAcquisition.quietEndedMs());
-  soundPlayer.feedSong();
+  break;
+case 24:
   Serial.printf("MOTION_CLIP accel_range_g=%.0f gyro_range_dps=%.0f samples=%lu max_run=%lu last_run=%lu last_ms=%lu last_axes=0x%02lx\n",
     accelRange().fullScaleG(),StickS3AccelRange::GYRO_FULL_SCALE_DPS,(unsigned long)imu.clipSamples,(unsigned long)imu.maxClipRun,
     (unsigned long)imu.lastClipRun,(unsigned long)imu.lastClipMs,(unsigned long)imu.lastClipAxes);
@@ -775,6 +829,26 @@ LOOP_HELPER static void status() {
       i+1,(unsigned long)g.atMs,(unsigned long)g.gapUs,(unsigned long)g.polls,(unsigned long)g.emptyPolls,
       (unsigned long)g.periodUs,(unsigned long)g.lockUs,(unsigned long)g.pollUs,(unsigned long)g.ringUs);
   }
+  return false;
+  default:return false;
+  }
+  return true;
+}
+LOOP_HELPER static void status() {
+  periodicGroup=0;lastStatus=millis();
+  const Snapshot s=acquisition.snapshot();
+  for(unsigned group=1;statusGroup(group,s);++group)soundPlayer.feedSong();
+}
+static void periodicStatus(uint32_t now,const Snapshot &s) {
+  if(!Serial){periodicGroup=0;return;}
+  if(!periodicGroup) {
+    if(now-lastStatus<2000)return;
+    lastStatus=now;periodicGroup=1;
+  }
+  if(restoreRx.active() || themeRx.active() || milestoneRx.active() || effectRx.active())return;
+  // Leave the loop free while a slow reader drains the TX ring.
+  if(Serial.availableForWrite()<2048)return;
+  if(!statusGroup(periodicGroup++,s))periodicGroup=0;
 }
 
 // No serial reader is needed: isPlugged() uses IDF's SOF monitor, not CDC I/O.
@@ -871,6 +945,7 @@ LOOP_HELPER static void tickDisplayPower(uint32_t now,const Snapshot &s) {
   // A fixed lab backlight, never dimmed; 0 puts the panel to sleep.
   if(Lab::running && Lab::knobs.backlight>=0) {
     const uint8_t target=(unsigned(Lab::knobs.backlight)*255+50)/100;
+    if(darkDisplay.panelAsleep){Lab::displayAsleep=true;darkDisplay.panelAsleep=false;}
     if(M5.Display.getBrightness()==target && Lab::displayAsleep==!target)return;
     acquisition.displayBoundary(true);
     if(!target){M5.Display.setBrightness(0);M5.Display.sleep();Lab::displayAsleep=true;}
@@ -885,12 +960,18 @@ LOOP_HELPER static void tickDisplayPower(uint32_t now,const Snapshot &s) {
   const uint8_t selected=controls.page==Controls::Page::Edit && controls.setting==2?
     controls.draft:brightnessPercent;
   const uint32_t idle=savers.dimIgnoresMotion?inactivity.sinceUse(now):inactivity.elapsed(now);
-  const uint8_t percent=displayDark(now)?0:IdlePowerPolicy::brightness(selected,idle,usbAwake.inhibited(now),launchFeedback.shown(),savers.dimMs);
+  const bool dark=displayDark(now);
+  const uint8_t percent=dark?0:IdlePowerPolicy::brightness(selected,idle,usbAwake.inhibited(now),launchFeedback.shown(),savers.dimMs);
   const uint8_t target=percent && percent<selected && savers.dimBacklight?savers.dimBacklight:(unsigned(percent)*255+50)/100;
-  if(M5.Display.getBrightness()==target)return;
-  acquisition.displayBoundary(true);M5.Display.setBrightness(target);acquisition.displayBoundary(false);
-  Serial.printf("DISPLAY_POWER selected_pct=%u actual_pct=%u backlight=%u idle_ms=%lu dimmed=%d\n",
-    selected,percent,unsigned(target),(unsigned long)idle,percent<selected);
+  if(M5.Display.getBrightness()==target && darkDisplay.panelAsleep==dark)return;
+  acquisition.displayBoundary(true);
+  if(!dark && darkDisplay.panelAsleep){M5.Display.wakeup();frameRows.invalidate();dirty=true;}
+  M5.Display.setBrightness(target);
+  if(dark && !darkDisplay.panelAsleep)M5.Display.sleep();
+  darkDisplay.panelAsleep=dark;
+  acquisition.displayBoundary(false);
+  Serial.printf("DISPLAY_POWER selected_pct=%u actual_pct=%u backlight=%u idle_ms=%lu dimmed=%d asleep=%d\n",
+    selected,percent,unsigned(target),(unsigned long)idle,percent<selected,dark);
 }
 
 // Cache flash metadata once before acquisition starts; never scan flash while drawing.
@@ -901,7 +982,7 @@ static void readDeviceFlash() {
   deviceFlash.slot=running->size;
   const esp_partition_pos_t position{running->address,running->size};
   esp_image_metadata_t metadata={};
-  if(esp_image_verify(ESP_IMAGE_VERIFY_SILENT,&position,&metadata)==ESP_OK)deviceFlash.app=metadata.image_len;
+  if(esp_image_get_metadata(&position,&metadata)==ESP_OK)deviceFlash.app=metadata.image_len;
 }
 static void drawDevice(lgfx::LGFXBase &g,uint32_t now) {
   ControlsUI::device(g,battery.valid(now),battery.percent,battery.millivolts,battery.chargeKnown,battery.charging,deviceFlash);
@@ -1003,7 +1084,7 @@ static const char *celebrationBadge() {
 }
 // The Beyblade X page's view, from the Battle Pass feed further down.
 namespace BattlePassFeed {LOOP_HELPER static ControlsUI::PassView view();}
-LOOP_HELPER static void draw(const Snapshot &s) {
+LOOP_HELPER static bool draw(const Snapshot &s) {
   const int64_t started=esp_timer_get_time();
   const Palette::Colors colors=ui();
   ControlsUI::colors=colors;ControlsUI::themeLabel=[](Appearance::Theme t){return themeLibrary.label(t);};ControlsUI::milestones=&milestones;
@@ -1011,9 +1092,14 @@ LOOP_HELPER static void draw(const Snapshot &s) {
   const uint32_t replayFrameElapsed=launchFeedback.replayElapsed(millis());
   const bool replayWasStarted=launchFeedback.replayStarted();
   auto &view=screenReady?static_cast<lgfx::LGFXBase &>(screen):static_cast<lgfx::LGFXBase &>(M5.Display);
-  if(!screenReady){acquisition.displayBoundary(true);M5.Display.startWrite();}
+  auto beginPush=[]{
+    if(!stress && acquisition.snapshot().phase==AnalogTachometer::Phase::Launch)return false;
+    acquisition.displayBoundary(true);M5.Display.startWrite();return true;
+  };
+  if(!screenReady && !beginPush())return false;
   const bool cacheAnalysis=screenReady && controls.page==Controls::Page::Analysis && !analysis.replay() && !analysis.results() && !diagnostics && !tournamentMode;
   if(!cacheAnalysis || analysisCacheRotation!=M5.Display.getRotation())analysisCache.invalidate();
+  if(!cacheAnalysis && analysisCache.plot){heap_caps_free(analysisCache.plot);analysisCache.plot=nullptr;}
   analysisCacheRotation=M5.Display.getRotation();
   if(!cacheAnalysis)view.fillScreen(colors.background);
   const int cx=view.width()/2;
@@ -1031,7 +1117,6 @@ LOOP_HELPER static void draw(const Snapshot &s) {
   } else if(diagnostics) {
     ScreensUI::diagnostics(view,s.pin,s.last,s.minimum,s.maximum,s.rate);
   } else if(historyPage) {
-    if(!cacheAnalysis)view.fillScreen(colors.background);
     switch(controls.page) {
       case Controls::Page::Menu:ControlsUI::list(view,"Menu",ControlsUI::MENU,Controls::MENU_COUNT,controls.menu,Controls::MENU_GROUPS);break;
       case Controls::Page::HistoryMenu:ControlsUI::list(view,"History",ControlsUI::HISTORY,4,controls.history);break;
@@ -1041,9 +1126,10 @@ LOOP_HELPER static void draw(const Snapshot &s) {
         (controls.setting==4 && controls.draft!=uint8_t(sensorProfile)));
         // The previewed effect frames the value text inside its card.
         if(screenReady && controls.setting==unsigned(Controls::Setting::BestEffect) && editorEffect.badge()) {
+          const auto effect=prepareEffect(editorEffect.effect());
           const int64_t effectStarted=esp_timer_get_time();effectReadUs=effectStarted;BestEffectUI::Renderer::Anchor card;
           card.top=72;card.bottom=128;card.left=8;card.right=view.width()-9;
-          drawEffect(editorEffect.effect(),editorEffect.elapsed(millis()),card,colors);
+          drawEffect(effect,editorEffect.elapsed(millis()),card,colors);
           maxEffectUs=std::max(maxEffectUs,uint32_t(esp_timer_get_time()-effectStarted));
         }
         break;
@@ -1053,10 +1139,14 @@ LOOP_HELPER static void draw(const Snapshot &s) {
       case Controls::Page::Wipe:ControlsUI::wipe(view,wipeConfirmation,millis(),wipeFailed,wipeBlocked,wipeComplete);break;
       case Controls::Page::Analysis: {
         const auto plot=analysisResults.plot(analysis);
+        if(cacheAnalysis && plot.input && !analysisCache.plot) {
+          auto *memory=heap_caps_malloc(sizeof(AnalysisUI::FittedCache),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+          if(memory)analysisCache.plot=new(memory) AnalysisUI::FittedCache;
+        }
         if(analysis.results())AnalysisResultUI::draw(view,analysis,analysisResults.details(),analysisResults.busy(),analysisResults.failed(),colors);
         else AnalysisUI::draw(view,analysis,esp_timer_get_time(),micListener.trace(),micPageState(),latestMotion,
           motionPending,visibleDisplayFlipped(),colors,latestCurve,s.statusName(),s.ready && !s.signalFault && !s.tooSlow(),cacheAnalysis?&analysisCache:nullptr,
-          plot.fit,plot.input,plot.curve,analysisResults.busy(),analysisResults.forecast(analysis.number()).seconds,analysisCapturePending());
+          plot.fit,plot.input,plot.curve,analysisResults.busy(),analysisResults.forecast(analysis.number()).seconds,analysisCapturePending(),plot.revision);
         break;
       }
       case Controls::Page::WearCheck: {
@@ -1098,10 +1188,9 @@ LOOP_HELPER static void draw(const Snapshot &s) {
         }
         else ControlsUI::beybladeX(view,BattlePassFeed::view());
         break;
-      default:PracticeUI::draw(view,demo?demoPractice:practice,historyView,historyOffset,demo,colors);break;
+      default:PracticeUI::draw(view,demo?*demoPractice:practice,historyView,historyOffset,demo,colors);break;
     }
   } else if(launchFeedback.shown()) {
-    view.fillScreen(colors.background);
     MotionUI::feedback(view,motionDemo?demoMotion:latestMotion,
       motionPending && !motionDemo,motionDemo,MotionReplay::playbackProgress(motionDemo?demoMotion:latestMotion,
         launchFeedback.position(replayFrameElapsed)),visibleDisplayFlipped(),colors,celebrationBadge(),
@@ -1109,15 +1198,17 @@ LOOP_HELPER static void draw(const Snapshot &s) {
     ControlsUI::footer(view,"A Main  B Menu");
     // Direct-draw fallback stays functional without reading the hardware LCD.
     if(screenReady && !motionDemo && !motionPending && bestEffect.badge()) {
+      const auto effect=prepareEffect(bestEffect.effect());
       const int64_t effectStarted=esp_timer_get_time();effectReadUs=effectStarted;
+      const uint32_t elapsed=bestEffect.elapsed(millis());
 #if LAUNCHLAB_HIL
-      if(!hilFxDraw(static_cast<uint16_t *>(screen.getBuffer()),screen.width(),screen.height(),bestEffect.elapsed(millis()),colors.accent,colors.background))
+      if(!hilFxDraw(static_cast<uint16_t *>(screen.getBuffer()),screen.width(),screen.height(),elapsed,colors.accent,colors.background))
 #endif
-      drawEffect(bestEffect.effect(),bestEffect.elapsed(millis()),BestEffectUI::Renderer::Anchor(),colors);
+      drawEffect(effect,elapsed,BestEffectUI::Renderer::Anchor(),colors);
       maxEffectUs=std::max(maxEffectUs,uint32_t(esp_timer_get_time()-effectStarted));
 #if LAUNCHLAB_HIL
-      if(effectFrames.count<128 && bestEffect.moving(millis())){
-        effectFrames.elapsed[effectFrames.count]=uint16_t(bestEffect.elapsed(millis()));
+      if(effectFrames.count<128 && (!bestEffect.started() || bestEffect.moving(millis()))){
+        effectFrames.elapsed[effectFrames.count]=uint16_t(elapsed);
         effectFrames.us[effectFrames.count++]=uint16_t(std::min<int64_t>(65535,esp_timer_get_time()-effectStarted));}
 #ifdef BEST_EFFECT_PROFILE
       if(effectStages.count<64 && bestEffect.moving(millis())) {
@@ -1165,26 +1256,29 @@ LOOP_HELPER static void draw(const Snapshot &s) {
   // Wait so the transfer stays inside the boundary marks and the next frame
   // cannot overwrite pixels still being sent.
   if(screenReady) {
-    acquisition.displayBoundary(true);M5.Display.startWrite();
-    // Only the rows that changed since the panel's last frame, nothing when
-    // none did (frame_rows.h); whole after a rotation.
     if(M5.Display.getRotation()!=frameRotation){frameRotation=M5.Display.getRotation();frameRows.invalidate();}
-    FrameRows::Span rows;rows.count=screen.height();rows.whole=true;
-    if(PowerSavers::settings.changedRowsOnly)rows=frameRows.changed(screen.getBuffer(),screen.width(),screen.height(),millis());
-    else frameRows.invalidate();
-    if(rows.whole)screen.pushSprite(0,0);
-    else if(rows.any()){M5.Display.setClipRect(0,rows.first,screen.width(),rows.count);screen.pushSprite(0,0);M5.Display.clearClipRect();}
-    M5.Display.waitDMA();
+    auto push=[&](int first,int count){
+      if(!beginPush())return false;
+      if(count!=screen.height())M5.Display.setClipRect(0,first,screen.width(),count);
+      screen.pushSprite(0,0);M5.Display.waitDMA();
+      if(count!=screen.height())M5.Display.clearClipRect();
+      M5.Display.endWrite();acquisition.displayBoundary(false);
 #if LAUNCHLAB_POWER_LAB
-    Lab::rows+=uint32_t(rows.count);
+      Lab::rows+=uint32_t(count);
 #endif
-  }
+      return true;
+    };
+    if(PowerSavers::settings.changedRowsOnly) {
+      if(!frameRows.present(screen.getBuffer(),screen.width(),screen.height(),millis(),push)){effectReadUs=0;return false;}
+    } else {
+      frameRows.invalidate();
+      if(!push(0,screen.height())){effectReadUs=0;return false;}
+    }
+  } else {M5.Display.endWrite();acquisition.displayBoundary(false);}
 #if LAUNCHLAB_POWER_LAB
   ++Lab::frames;
 #endif
-  M5.Display.endWrite();
   if(effectReadUs){presentLagUs=uint32_t(esp_timer_get_time()-effectReadUs);effectReadUs=0;}
-  acquisition.displayBoundary(false);
   if(!tournamentMode && !diagnostics && !historyPage && launchFeedback.shown() && !motionDemo && !motionPending)
     bestEffect.presented(millis());
   // The sound starts with the effect's first presented frame. The editor's
@@ -1209,7 +1303,7 @@ LOOP_HELPER static void draw(const Snapshot &s) {
   if(!motionDemo && !replayWasStarted && launchFeedback.replayStarted())
     Serial.printf("RECAP_PRESENT launch=%lu after_end_ms=%lu draw_us=%lu\n",(unsigned long)latestMotion.number,
       (unsigned long)((esp_timer_get_time()-motionEnd)/1000),(unsigned long)(esp_timer_get_time()-started));
-  maxDrawUs=std::max(maxDrawUs,uint32_t(esp_timer_get_time()-started));
+  maxDrawUs=std::max(maxDrawUs,uint32_t(esp_timer_get_time()-started));return true;
 }
 
 LOOP_HELPER static void pollLevel(uint32_t now) {
@@ -1458,6 +1552,7 @@ LOOP_HELPER static void requestSound(Appearance::Effect effect,Appearance::Sound
   soundRequest={};
   if(soundPlayer.muted)return;
   if(level==Appearance::Sound::Off){soundPlayer.stop();celebrationSound=soundPreview=false;return;}
+  if(effect==Appearance::Effect::Off)return;
   soundRequest.active=true;soundRequest.celebration=celebration;soundRequest.effect=effect;soundRequest.level=level;
   if(soundPlayer.prepared(effect))startSound(false);
 }
@@ -1573,7 +1668,11 @@ LOOP_HELPER static bool captureStoppedCalibration(){
   if(trace && trace->launch()!=launch)trace=nullptr;
   const unsigned count=trace?trace->rawCount():0;
   const size_t room=sizeof(CalibrationPacket)+Calibration::rawCapacity(count)+Calibration::fitBytes(count)+AudioMetadata::packedBytes(elapsed);
-  auto *memory=heap_caps_malloc(room,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  auto *memory=
+#if LAUNCHLAB_HIL
+    Hil::refuseCapture?nullptr:
+#endif
+    heap_caps_malloc(room,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!memory){settingsSave.mark(SettingsSave::AnalysisResult);saveError=dirty=true;Serial.println("CAL_ERROR stop_capture_no_memory");return false;}
   auto *packet=new(memory) CalibrationPacket;
   packet->count=count;
@@ -2113,9 +2212,23 @@ LOOP_HELPER static void leaveMicPage() {
     analysis.clear();controls.page=Controls::Page::Main;syncNavigation();dirty=true;
   }
 }
+// Keep the frozen trace through transient allocation failures. Only a power-off
+// may abandon it, after a grace period measured from the first request.
+static bool analysisHoldsShutdown(uint32_t now,uint32_t requestedAt) {
+  static uint32_t launch=0,since=0;
+  if(controls.page!=Controls::Page::Analysis){launch=0;return false;}
+  if(launch!=analysis.number()){launch=analysis.number();since=requestedAt;}
+  if(!calibrationCapturePending || now-lastCaptureTry>=1000)leaveMicPage();
+  if(controls.page!=Controls::Page::Analysis){launch=0;return false;}
+  if(now-since<sleepLimit(MicSession::STOP_LIMIT_MS))return true;
+  shutdownSaves.captureLost=true;calibrationCapturePending=false;launch=0;
+  analysis.clear();controls.page=Controls::Page::Main;syncNavigation();dirty=true;
+  Serial.println("POWER_OFF_NOTICE calibration_capture_timeout");
+  return false;
+}
 static void browseOlder() {
   if(tournamentMode || !historyPage)return;
-  const auto &h=demo?demoPractice:practice;
+  const auto &h=demo?*demoPractice:practice;
   const unsigned total=PracticeUI::count(h,historyView),step=PracticeUI::window(historyView);
   historyOffset=historyOffset+step<total?historyOffset+step:0;dirty=true;
 }
@@ -2268,14 +2381,16 @@ LOOP_HELPER static bool recoverWipe() {
 LOOP_HELPER static void previewHistory() {
   if(controls.page==Controls::Page::Analysis){leaveMicPage();if(controls.page==Controls::Page::Analysis)return;}
   bestEffect.clear();
+  if(!demoPractice)demoPractice=HistoryLog::scratch<PracticeHistory>();
+  if(!demoPractice){Serial.println("HISTORY_DEMO error=out_of_memory");return;}
   demo=!demo;diagnostics=false;historyPage=demo;historyView=PracticeUI::View::Recent;historyOffset=0;
-  if(demo && !demoPractice.size()) {
+  if(demo && !demoPractice->size()) {
     uint32_t count=0;
     for(unsigned session=0;session<18;++session) {
-      demoPractice.newSession();
+      demoPractice->newSession();
       for(unsigned i=0;i<12;++i) {
         const float rpm=4200+session*130+float(int(i%5)-2)*260+i*35;
-        demoPractice.accept(++count,true,rpm,session*900000+i*20000);
+        demoPractice->accept(++count,true,rpm,session*900000+i*20000);
       }
     }
   }
@@ -2399,10 +2514,11 @@ static void musicTask(void *) {
   for(;;) {
     const uint32_t ms=music->step([]{return uint32_t(esp_timer_get_time());});
     if(ms)vTaskDelay(pdMS_TO_TICKS(ms));
-    else ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(250));
+    else ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
   }
 }
 LOOP_HELPER static void startMusic() {
+  if(music)return;
   void *space=heap_caps_malloc(sizeof(Music::Space),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   void *memory=heap_caps_malloc(sizeof(Music),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
   TaskHandle_t task=nullptr;
@@ -2411,6 +2527,7 @@ LOOP_HELPER static void startMusic() {
     // Internal RAM: 2,016 bytes at its deepest over the three example songs
     // (every voice type; HIL songs run, 2026-10-23), plus a 1.5 KB margin.
     if(xTaskCreatePinnedToCore(musicTask,"music",MUSIC_STACK,nullptr,1,&task,0)==pdPASS){soundPlayer.attachMusic(music,task);return;}
+    music->~Music();
   }
   heap_caps_free(space);heap_caps_free(memory);music=nullptr;
   Serial.println("MUSIC_BOOT state=no_memory");
@@ -2435,12 +2552,14 @@ static void openLoadedEffects() {
   const Loaded::HotMemory hot=[]{return static_cast<uint8_t *>(heap_caps_malloc(LoadableFx::HOT_BYTES,MALLOC_CAP_INTERNAL|MALLOC_CAP_32BIT));};
   loadedEffects=new(memory) Loaded(bestEffectRenderer,file,Loaded::Store::MAX_PAYLOAD,hot,soundFile,sound);
   soundPlayer.attach(&loadedSounds);
-  startMusic();
   const int64_t started=esp_timer_get_time();
   using Open=Loaded::Store::Open;
-  const auto opened=loadedEffects->begin(spiffsFlash);
+  const auto opened=loadedEffects->begin(spiffsFlash,startMusic);
   Serial.printf("FX_STORE_BOOT state=%s installed=%u us=%lld\n",opened==Open::Ready?"ready":opened==Open::Unformatted?"unformatted":
     opened==Open::Unsupported?"unsupported_layout":"failed",loadedEffects->store().installed(),(long long)(esp_timer_get_time()-started));
+}
+static Appearance::Effect prepareEffect(Appearance::Effect e) {
+  return Appearance::loaded(unsigned(e)) && (!loadedEffects || !loadedEffects->prepare(unsigned(e)))?Appearance::stockFallback(e):e;
 }
 // The 9 ms guard of a loaded effect's pass, timed from effectGuardStart.
 static bool effectOverBudget(void *){return esp_timer_get_time()-effectGuardStart>9000;}
@@ -2640,7 +2759,7 @@ LOOP_HELPER static ShutdownFlush flushForShutdown(uint32_t now,const Snapshot &s
       historyFailed=bestFailed=false;
     } else {historyFailed=!historyLogged;bestFailed=!bestLogged;}
   }
-  const bool calibrationFailed=calibrationNeedsSave();
+  const bool calibrationFailed=calibrationNeedsSave() || (powerOff && shutdownSaves.captureLost);
   if(historyFailed || bestFailed || calibrationFailed) {
     saveError=true;++saveErrors;dirty=true;lastSaveTry=millis();
     // No store takes it (the log closed, NVS refusing): through 0.20.10 every
@@ -2649,6 +2768,7 @@ LOOP_HELPER static ShutdownFlush flushForShutdown(uint32_t now,const Snapshot &s
     if(powerOff && shutdownSaves.refused()) {
       Serial.printf("POWER_OFF_NOTICE %s_unsaved history=%d best=%d calibration=%d refusals=%u store=none\n",calibrationFailed?"calibration":historyFailed?"history":"best",
         historyFailed,bestFailed,calibrationFailed,unsigned(shutdownSaves.refusals()));
+      shutdownSaves.captureLost=false;
       return ShutdownFlush::Ready;
     }
     Serial.printf("POWER_OFF_DEFERRED %s_save_failed refusals=%u limit=%u\n",calibrationFailed?"calibration":historyFailed?"history":"best",
@@ -2678,6 +2798,8 @@ static uint64_t standbyRecheckUs() {
 // GPIO4 = the IMU's interrupt), its hold (0x07, bit 5 holds the IMU supply)
 // and the IMU's power control (bit 2 accelerometer, bit 1 gyroscope).
 static void hilSleepDryReport(const SleepPlan &plan) {
+  const auto recheckUs=shakeWake.vinRemovalRecheck(standbyRecheckUs());
+  Serial.printf("SLEEP_DRY_VIN recheck_us=%llu\n",(unsigned long long)recheckUs);
   uint8_t wake=0xff,hold=0xff,imu=0xff,cfg=0xff;
   const bool ok=pm1Idle().read(0x18,&wake,1) && pm1Idle().read(0x07,&hold,1) && M5.In_I2C.readRegister(0x68,0x7D,&imu,1,400000) &&
     pm1Idle().read(0x06,&cfg,1);
@@ -2707,6 +2829,7 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
   // leave a just-attached computer unnoticed for up to 250ms.
   pollUsbAwake(now,s,true);
   if((usbAwake.inhibited(now) && !dry) || !inactivity.due(now,measuring))return;
+  if(analysisHoldsShutdown(now,now))return;
   if(micListener.holdsSleep(now)){leaveMicPage();return;}
   if(!micListener.off())Serial.println("POWER_OFF_NOTICE mic_stop_timeout");
   lastShutdownTry=now;
@@ -2736,13 +2859,13 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
     bool usbCancelled=false;
     // A carried unit is shaken awake again as soon as it sleeps: after
     // UnusedWakes::LIMIT shake wakes in a row that nobody used, this sleep is
-    // for the side key alone. A count NVS refuses is only not kept.
+    // for the side key alone. A refused count must not re-arm the same wake next boot.
     const uint8_t wakes=UnusedWakes::next(unusedWakes,inactivity.unusedShake());
     if(wakes!=unusedWakes) {
       if(prefs.putUChar(UnusedWakes::KEY,wakes)==1)unusedWakes=wakes;
       else Serial.println("POWER_OFF_NOTICE unused_wakes_save_failed");
     }
-    const bool carried=shakeToWake && !UnusedWakes::armsShake(wakes);
+    const bool carried=shakeToWake && (wakes!=unusedWakes || !UnusedWakes::armsShake(wakes));
     Serial.printf("UNUSED_WAKES count=%u limit=%u saved=%u shake_armed=%d\n",unsigned(wakes),unsigned(UnusedWakes::LIMIT),unsigned(unusedWakes),shakeToWake && !carried);
     // Shake to wake Off sleeps as the side key's power-off does: no IMU arm.
     auto plan=sleepPlan(shakeToWake && !carried);
@@ -2762,8 +2885,7 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
       const bool marked=prefs.putUInt("wake_ui",WakeUi::encode(state))==sizeof(uint32_t) && saveWakeNavigation();
       if(!marked){prefs.remove("wake_ui");prefs.remove("wake_nav");Serial.println("POWER_OFF_NOTICE wake_mode_save_failed");}
       {
-        // Keep the overwritten ring entry so a USB-cancelled attempt is not
-        // counted or exported as an actual standby.
+        // Roll back the ring entry if shutdown returns awake.
         const uint32_t previousPowerNext=powerLog.next,previousPowerCount=powerLog.count;
         const auto previousPowerRecord=powerLog.records[previousPowerNext];
         ++powerLog.sleeps;powerLog.pendingSleep=1;powerRecord(PowerDiagnostics::Sleep);
@@ -2777,16 +2899,16 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
         if(dry || HWCDC::isPlugged()) {
           usbCancelled=true;inactivity.touch(millis());lastShutdownTry=0;
           if(!dry){usbAwake.sampleHost(millis(),true);usbAutoOffInhibited=true;}
-          --powerLog.sleeps;powerLog.next=previousPowerNext;powerLog.count=previousPowerCount;
-          powerLog.records[previousPowerNext]=previousPowerRecord;powerLogDirty=true;
 #if LAUNCHLAB_HIL
           if(dry)hilSleepDryReport(plan);
 #endif
           Serial.println(dry?"POWER_OFF_DEFERRED sleep_dry_run":"POWER_OFF_DEFERRED usb_host_attached_before_sleep");
         } else {usbStandby={UsbStandby::MAGIC,!plan.armImu};shakeWake.sleep(standbyRecheckUs());usbStandby.magic=0;}
+        --powerLog.sleeps;powerLog.next=previousPowerNext;powerLog.count=previousPowerCount;
+        powerLog.records[previousPowerNext]=previousPowerRecord;powerLogDirty=true;
         sleepReceipt.magic=0;powerLog.pendingSleep=0;
         savePowerLog();
-        M5.Display.wakeup();frameRows.invalidate();M5.Display.setBrightness(backlightValue());
+        if(!darkDisplay.panelAsleep){M5.Display.wakeup();frameRows.invalidate();M5.Display.setBrightness(backlightValue());}
         if(marked && !prefs.remove("wake_ui"))Serial.println("WAKE_UI_NOTICE failed_sleep_marker_clear");
         prefs.remove("wake_nav");
       }
@@ -2834,7 +2956,7 @@ LOOP_HELPER static void powerKeyOff(uint32_t now,const Snapshot &s) {
     if(late){powerKeyRequested=false;Serial.println("POWER_KEY_OFF_DEFERRED motion_capture_busy");}
     return;
   }
-  if(controls.page==Controls::Page::Analysis){leaveMicPage();if(controls.page==Controls::Page::Analysis)return;}
+  if(analysisHoldsShutdown(now,powerKeyRequestedAt))return;
   if(micListener.holdsSleep(now)){leaveMicPage();return;}
   if(!micListener.off())Serial.println("POWER_OFF_NOTICE mic_stop_timeout");
   const auto flushed=flushForShutdown(now,s,ShutdownWhy::SideKey,late);
@@ -2842,11 +2964,15 @@ LOOP_HELPER static void powerKeyOff(uint32_t now,const Snapshot &s) {
     if(late){powerKeyRequested=false;Serial.println("POWER_KEY_OFF_DEFERRED acquisition_busy");}
     return;
   }
+  // A discarded capture cannot be saved by a later click. Finish the bounded save policy.
+  if(flushed==ShutdownFlush::SaveFailed && shutdownSaves.captureLost)return;
   powerKeyRequested=false;
   if(flushed==ShutdownFlush::SaveFailed)return; // Stay on; the save error is shown.
   if(controls.page==Controls::Page::Wipe)cancelWipe();
   cancelSettingEdit();
   Serial.printf("POWER_OFF reason=power_key records=%u saved=%d forced=%d\n",practice.size(),!saveError,late);
+  const uint32_t previousPowerNext=powerLog.next,previousPowerCount=powerLog.count;
+  const auto previousPowerRecord=powerLog.records[previousPowerNext];
   ++powerLog.sleeps;powerLog.pendingSleep=1;powerRecord(PowerDiagnostics::Sleep);
   if(!savePowerLog())Serial.println("POWER_LOG_NOTICE sleep_checkpoint_failed");
   sleepReceipt={PowerDiagnostics::MAGIC,wallUs()};
@@ -2855,8 +2981,11 @@ LOOP_HELPER static void powerKeyOff(uint32_t now,const Snapshot &s) {
   // PM1 removes battery power. USB can keep the ESP32 powered, so it deep
   // sleeps until the next click asserts the IRQ line; the IMU is not armed.
   if(imuAcquisition.lock()){usbStandby={UsbStandby::MAGIC,true};shakeWake.sleep(standbyRecheckUs());usbStandby.magic=0;imuAcquisition.unlock();}
+  --powerLog.sleeps;powerLog.next=previousPowerNext;powerLog.count=previousPowerCount;
+  powerLog.records[previousPowerNext]=previousPowerRecord;powerLogDirty=true;
   sleepReceipt.magic=0;powerLog.pendingSleep=0;savePowerLog();
-  M5.Display.wakeup();frameRows.invalidate();M5.Display.setBrightness(backlightValue());dirty=true;
+  if(!darkDisplay.panelAsleep){M5.Display.wakeup();frameRows.invalidate();M5.Display.setBrightness(backlightValue());}
+  dirty=true;
   Serial.println("POWER_KEY_OFF_FAILED pm1_power_off_refused");
   if(!acquisition.request(Action::CheckpointEnd))acquisition.request(Action::Pin,s.pin);
 }
@@ -2885,7 +3014,8 @@ LOOP_HELPER static void wipeBlockedPowerOff(uint32_t now) {
   // As the side key's own off: PM1 removes battery power; on USB the ESP32
   // deep sleeps until the key (or the re-check). The IMU is not armed.
   if(imuAcquisition.lock()){usbStandby={UsbStandby::MAGIC,true};shakeWake.sleep(standbyRecheckUs());usbStandby.magic=0;imuAcquisition.unlock();}
-  M5.Display.wakeup();frameRows.invalidate();M5.Display.setBrightness(backlightValue());dirty=true;
+  if(!darkDisplay.panelAsleep){M5.Display.wakeup();frameRows.invalidate();M5.Display.setBrightness(backlightValue());}
+  dirty=true;
   Serial.println("POWER_OFF_DEFERRED reason=pm1_power_off_refused wipe_blocked=1 retry_s=60");
 }
 
@@ -2914,24 +3044,6 @@ LOOP_HELPER static void restartForBluetooth(uint32_t now,const Snapshot &s) {
 // USB backup: everything a player would miss, read from RAM so pulls not yet
 // flushed are included. Lines are BACKUP_DATA base64; the host checks the
 // checksum inside the container.
-// The installed loaded effects' files and sources, read into one PSRAM block
-// the backup points at (format 7); the block is the caller's to free.
-static uint8_t *readLoadedForBackup(DeviceBackup::Contents &c) {
-  c.loadedCount=0;
-  if(!loadedEffects || !loadedEffects->store().installed())return nullptr;
-  const auto &store=loadedEffects->store();size_t total=0;
-  for(unsigned slot=0;slot<Appearance::LOADED;++slot)if(loadedEffects->info(slot).playable)total+=store.entry(slot).fileBytes+store.entry(slot).sourceBytes;
-  auto *block=static_cast<uint8_t *>(heap_caps_malloc(std::max<size_t>(total,1),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-  if(!block)return nullptr;
-  size_t at=0;
-  for(unsigned slot=0;slot<Appearance::LOADED;++slot) {
-    if(!loadedEffects->info(slot).playable)continue;  // a damaged file stays behind
-    const auto &e=store.entry(slot);size_t file=0,source=0;
-    if(!store.readFile(slot,block+at,e.fileBytes,file) || !store.readSource(slot,block+at+file,e.sourceBytes,source))continue;
-    c.loaded[c.loadedCount++]={uint8_t(slot),block+at,source?block+at+file:nullptr,uint16_t(file),uint16_t(source)};at+=file+source;
-  }
-  return block;
-}
 LOOP_HELPER static void exportBackup() {
   auto contents=std::unique_ptr<DeviceBackup::Contents>(new(std::nothrow) DeviceBackup::Contents);
   if(!contents){Serial.println("BACKUP_ERROR out_of_memory");return;}
@@ -2943,21 +3055,39 @@ LOOP_HELPER static void exportBackup() {
   contents->hasEffectSet=!effectSet.isDefault();contents->effectSet=effectSet;
   // Training's record only once a drill was played (format 8): every other backup stays as 0.21 wrote it.
   contents->hasTraining=!(trainingProgress==Training::Progress{});contents->training=trainingProgress;
-  uint8_t *files=readLoadedForBackup(*contents);
+  using Open=LoadedEffects<SpiffsFlash>::Store::Open;
+  if(!loadedEffects || (loadedEffects->store().state()!=Open::Ready && loadedEffects->store().state()!=Open::Unformatted)){
+    Serial.println("BACKUP_ERROR effects_unavailable");return;
+  }
+  const auto &store=loadedEffects->store();
+  for(unsigned slot=0;slot<Appearance::LOADED;++slot) {
+    const auto &info=loadedEffects->info(slot);
+    if(info.readFailed){Serial.println("BACKUP_ERROR effect_read_failed");return;}
+    if(!info.playable)continue;  // a damaged file stays behind
+    const auto &e=store.entry(slot);
+    contents->loaded[contents->loadedCount++]={uint8_t(slot),nullptr,nullptr,e.fileBytes,e.sourceBytes};
+  }
   const size_t capacity=DeviceBackup::encodedBound(*contents);
   auto *buffer=static_cast<uint8_t *>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-  const size_t n=buffer?DeviceBackup::encode(*contents,VERSION,buffer,capacity):0;
-  if(!n){heap_caps_free(buffer);heap_caps_free(files);Serial.println("BACKUP_ERROR out_of_memory");return;}
+  bool readFailed=false;
+  const size_t n=buffer?DeviceBackup::encode(*contents,VERSION,buffer,capacity,[&](const DeviceBackup::Contents::Loaded &e,uint8_t *out){
+    size_t bytes=0;
+    readFailed=!store.readFile(e.slot,out,e.fileBytes,bytes) || bytes!=e.fileBytes ||
+      (e.sourceBytes && (!store.readSource(e.slot,out+e.fileBytes,e.sourceBytes,bytes) || bytes!=e.sourceBytes));
+    return !readFailed;
+  }):0;
+  if(!n){heap_caps_free(buffer);Serial.println(readFailed?"BACKUP_ERROR effect_read_failed":"BACKUP_ERROR out_of_memory");return;}
   Serial.printf("BACKUP_BEGIN format=%lu bytes=%u records=%u sessions=%u motion=%d themes=%d milestones=%d effect_set=%d effects=%u training=%d runtime=%s\n",
     (unsigned long)contents->format(),unsigned(n),practice.size(),practice.sessions(),contents->hasMotion,contents->hasThemes,contents->hasMilestones,
     contents->hasEffectSet,contents->loadedCount,contents->hasTraining,VERSION);
   DeviceBackup::base64Lines(buffer,n,96,[](const char *line){Serial.print("BACKUP_DATA ");Serial.println(line);});
   Serial.println("BACKUP_END");
-  heap_caps_free(buffer);heap_caps_free(files);
+  heap_caps_free(buffer);
 }
 LOOP_HELPER static void startRestore() {
   if(analysis.running() || calibrationNeedsSave()){Serial.println("RESTORE_ERROR reason=analysis_pending written=0");return;}
-  if(!restoreText)restoreText=static_cast<char *>(heap_caps_malloc(DeviceBackup::LOADED_TEXT_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+  restoreRx.cancel();
+  auto *restoreText=static_cast<char *>(heap_caps_malloc(DeviceBackup::LOADED_TEXT_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
   if(!restoreText){Serial.println("RESTORE_ERROR reason=out_of_memory written=0");return;}
   restoreRx.start(restoreText,DeviceBackup::LOADED_TEXT_BYTES,millis());
   Serial.printf("RESTORE_READY max_chars=%u\n",unsigned(DeviceBackup::LOADED_TEXT_BYTES));
@@ -2977,12 +3107,7 @@ struct RestoreEffects {
   }
   bool replace(const DeviceBackup::Contents &c) {
     if(!c.loadedCount)return true;
-    if(loadedEffects->clear()!=Result::Ok)return false;
-    for(unsigned i=0;i<c.loadedCount;++i) {
-      const auto &e=c.loaded[i];
-      if(loadedEffects->restore(e.slot,e.file,e.fileBytes,e.source,e.sourceBytes)!=Result::Ok)return false;
-    }
-    return true;
+    return loadedEffects->restore(c.loaded,c.loadedCount)==Result::Ok;
   }
 };
 // Validate the whole backup first, then write it inside one ADC-owned idle
@@ -2994,7 +3119,7 @@ LOOP_HELPER static void finishRestore(const Snapshot &s) {
   auto contents=std::unique_ptr<DeviceBackup::Contents>(new(std::nothrow) DeviceBackup::Contents);
   if(!contents){Serial.println("RESTORE_ERROR reason=out_of_memory written=0");return;}
   // Decoded in place: base64's bytes never overtake its text.
-  size_t n=0;uint8_t *bytes=reinterpret_cast<uint8_t *>(restoreText);
+  size_t n=0;uint8_t *bytes=reinterpret_cast<uint8_t *>(restoreRx.buffer());
   if(!restoreRx.take(bytes,DeviceBackup::LOADED_TEXT_BYTES,n) || !DeviceBackup::decode(bytes,n,*contents)) {
     Serial.println("RESTORE_ERROR reason=invalid_backup written=0");return;
   }
@@ -3015,7 +3140,7 @@ LOOP_HELPER static void finishRestore(const Snapshot &s) {
       // A full NVS refused the mirror; the log holds the records (history_log.h).
       if(!r.historyMirrored || !r.bestsMirrored)
         Serial.printf("RESTORE_NOTICE nvs_copy_failed history=%d best=%d store=log\n",!r.historyMirrored,!r.bestsMirrored);
-      heapStatus();Serial.println("RESTORE_OK restarting=1");
+      restoreRx.cancel();heapStatus();Serial.println("RESTORE_OK restarting=1");
     } else Serial.printf("RESTORE_ERROR reason=write_failed record=%s written=partial restarting=1\n",DeviceRestore::name(r.failed));
     UsbTx::drain(200);delay(200);ESP.restart();return;
   }
@@ -3035,8 +3160,8 @@ LOOP_HELPER static void pollRestore(const Snapshot &s) {
     inactivity.touch(now);
     switch(restoreRx.feed(Serial.read(),now)) {
       case DeviceBackup::TransferEvent::Chunk:Serial.printf("RESTORE_CHUNK chars=%u\n",unsigned(restoreRx.received()));break;
-      case DeviceBackup::TransferEvent::Complete:finishRestore(s);break;
-      case DeviceBackup::TransferEvent::Error:usbCommands.refused(now,true);Serial.printf("RESTORE_ERROR reason=%s written=0\n",restoreRx.error());break;
+      case DeviceBackup::TransferEvent::Complete:finishRestore(s);restoreRx.cancel();break;
+      case DeviceBackup::TransferEvent::Error:restoreRx.cancel();usbCommands.refused(now,true);Serial.printf("RESTORE_ERROR reason=%s written=0\n",restoreRx.error());break;
       case DeviceBackup::TransferEvent::None:break;
     }
   }
@@ -3522,13 +3647,18 @@ static void recheckUsbStandby(esp_sleep_wakeup_cause_t cause) {
   M5.In_I2C.begin(I2C_NUM_1,GPIO_NUM_47,GPIO_NUM_48);
   // An idle PM1 fails its first transaction by design (pm1_idle.h).
   for(unsigned attempt=0;attempt<3 && !read;++attempt){read=M5.In_I2C.readRegister(0x6E,0x04,&source,1,100000);if(!read)delay(1);}
-  if(read)M5.In_I2C.readRegister(0x6E,StickS3ShakeWake::SYSTEM_IRQ_MASK,&mask,1,100000);
+  if(read && !M5.In_I2C.readRegister(0x6E,StickS3ShakeWake::SYSTEM_IRQ_MASK,&mask,1,100000))mask=0xff;
   M5.In_I2C.release();
   standbyRecheck={true,read,source,mask};
 #if LAUNCHLAB_HIL
   if(hilStandbyRecheckS){hilStandbyRecheckS=0;return;}  // boot, still in standby: the rig checks the re-check
 #endif
-  if(read && (source&UsbHostAwake::VIN_MASK) && StickS3ShakeWake::deepSleepWakes(standbyRecheckUs()))esp_deep_sleep_start();
+  if(read && (source&UsbHostAwake::VIN_MASK)) {
+    pinMode(POWER_KEY_IRQ_PIN,INPUT_PULLUP);
+    const bool irq=digitalRead(POWER_KEY_IRQ_PIN);
+    const uint64_t timer=standbyRecheckUs();
+    if(StickS3ShakeWake::deepSleepWakes(!timer && (!irq || (mask&PM1_VIN_REMOVED_IRQ))?StickS3ShakeWake::USB_RECHECK_US:timer,irq))esp_deep_sleep_start();
+  }
   finishStandby=true;
 }
 
@@ -3545,6 +3675,9 @@ void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(10);
   UsbTx::calibrate(); // The TX ring is empty: its free size marks "drained".
+  if(esp_ptr_internal(&rivals))Serial.println("PSRAM_NOTICE battle_records_in_internal_ram");
+  if(esp_ptr_internal(&micListener))Serial.println("PSRAM_NOTICE mic_listener_in_internal_ram");
+  if(esp_ptr_internal(&imuStatus))Serial.println("PSRAM_NOTICE imu_status_in_internal_ram");
   // Set once before either acquisition task starts. Keep ADC, USB and SPI
   // peripheral clocks unchanged; do not switch frequency during a launch.
   const bool clockSet=setCpuFrequencyMhz(LAUNCHLAB_CPU_MHZ);
@@ -3810,27 +3943,34 @@ LOOP_HELPER static void tickSound(const Snapshot &s) {
   hilFeedProbe(soundPlayer.streaming(),hilStatusRuns,saveCount,lastDraw);
 #endif
   updateStartFloor();updateLaunchFloor();
-  if(measuring || motionPending || soundPlayer.muted)return;
-  // Render a slice per idle pass (1/64 s of audio, a few ms): a waiting
-  // request first, else the chosen effect, ready before the next best or the
-  // first preview while the Sound editor is open, then every effect the
-  // milestone table can play, since a milestone is known only once its pull ends.
+  if(measuring || motionPending)return;
+  // Warm a known selection while idle. A new milestone or editor pick wins
+  // over the saved Best until its own frames finish.
+  if(dirty && screenReady && loadedEffects) {
+    const auto e=editorEffect.badge()?editorEffect.effect():bestEffect.badge()?bestEffect.effect():
+      milestones.mode()==Milestones::Mode::Milestones?Appearance::Effect::Off:
+      appearance.effect==Appearance::Effect::Random?upcomingEffect:appearance.effect;
+    if(Appearance::loaded(unsigned(e)))loadedEffects->prepare(unsigned(e));
+  }
+  if(soundPlayer.muted || (!soundRequest.active && appearance.sound==Appearance::Sound::Off))return;
   constexpr size_t SLICE=BestEffectSound::RATE/64;
+  Appearance::Effect wanted[Milestones::MAX_ROWS+1];unsigned count=0;
+  static_assert(Milestones::MAX_ROWS+1<=BestEffectSpeaker::MAX_BUFFERS);
+  const bool waiting=editorEffect.badge() && !editorEffect.started();
+  if(soundRequest.active)wanted[count++]=soundRequest.effect;
+  else if(waiting || (bestEffect.badge() && !bestEffect.started()) || milestones.mode()!=Milestones::Mode::Milestones) {
+    const auto e=soundTarget();if(e!=Appearance::Effect::Off)wanted[count++]=e;
+  }
+  if(appearance.sound!=Appearance::Sound::Off && Milestones::milestones(milestones.mode())) {
+    const auto *picks=milestonePicks();
+    for(unsigned i=0;i<milestones.count();++i)if(picks[i]!=Appearance::Effect::Off)wanted[count++]=picks[i];
+  }
   if(soundRequest.active) {
-    if(soundPlayer.prepare(soundRequest.effect,SLICE))startSound(true);
+    if(soundPlayer.prepare(soundRequest.effect,SLICE,wanted,count))startSound(true);
     return;
   }
-  const bool wanted=appearance.sound!=Appearance::Sound::Off || editing;
-  if(!wanted)return;
-  // The editor's preview holds its first frame for its sound: render all of
-  // it now (about 0.3 s on the device) rather than a slice per pass.
-  const bool waiting=editorEffect.badge() && !editorEffect.started();
-  if(!soundPlayer.prepared(soundTarget())){soundPlayer.prepare(soundTarget(),waiting?SIZE_MAX:SLICE);return;}
-  if(appearance.sound==Appearance::Sound::Off || !Milestones::milestones(milestones.mode()))return;
-  const auto *picks=milestonePicks();
-  for(unsigned i=0;i<milestones.count();++i) {
-    const auto effect=picks[i];
-    if(!soundPlayer.prepared(effect)){soundPlayer.prepare(effect,SLICE);return;}
+  for(unsigned i=0;i<count;++i)if(!soundPlayer.prepared(wanted[i])) {
+    soundPlayer.prepare(wanted[i],waiting && !i?SIZE_MAX:SLICE,wanted,count);return;
   }
 }
 
@@ -4037,7 +4177,6 @@ LOOP_HELPER static void pollCommands(const Snapshot &s) {
 static uint32_t labPauseTryMs=0;
 #endif
 LOOP_HELPER static void tickSensorIdle(uint32_t now,Snapshot &s) {
-  const auto imu=imuAcquisition.snapshot();
 #if LAUNCHLAB_HIL
   const bool usbBlocks=usbAwake.inhibited(now) && !Hil::usbIdle; // Rest with the rig attached.
 #else
@@ -4063,7 +4202,9 @@ LOOP_HELPER static void tickSensorIdle(uint32_t now,Snapshot &s) {
     bestsUnsaved() || settingsSave.pending() || !imuAcquisition.running() || Serial.available();
   const bool opticalIdle=s.ready && !s.suspended && !s.signalFault && s.opticalIdle &&
     s.phase==AnalogTachometer::Phase::Ready;
-  const auto action=sensorIdle.decide(now,esp_timer_get_time(),imu.activity,inactivity.elapsed(now),
+  const bool needMotion=!blocked && (s.resting || opticalIdle) && inactivity.elapsed(now)>=PowerSavers::settings.restMs;
+  const auto activity=needMotion?imuAcquisition.activity():MotionActivity::State{};
+  const auto action=sensorIdle.decide(now,esp_timer_get_time(),activity,inactivity.elapsed(now),
     s.resting,opticalIdle,blocked,PowerSavers::settings.restMs);
   if(action==SensorIdle::Action::None)return;
   const bool pause=action==SensorIdle::Action::Pause;
@@ -4266,7 +4407,9 @@ void loop() {
   CpuPower::Guard clock(CpuPower::Ui);
   UsbTx::keepMoving();  // a line written last pass never waits for the next one (usb_tx.h)
   bool buttonsFresh=false;
-  if(imuAcquisition.lock()){M5.update();imuAcquisition.unlock();buttonsFresh=true;}
+  // StickS3 with PMIC polling disabled reads A/B directly from GPIO 11/12.
+  if(M5.getBoard()==m5::board_t::board_M5StickS3){M5.update();buttonsFresh=true;}
+  else if(imuAcquisition.lock()){M5.update();imuAcquisition.unlock();buttonsFresh=true;}
   Snapshot s=acquisition.snapshot();
   BleLink::handler=BleCommands::run;controls.bluetoothOn=bluetoothOn;
   BleLink::setPromptBusy(s.phase==AnalogTachometer::Phase::Launch || motionPending || tournamentMode || wipeBlocked ||
@@ -4282,6 +4425,7 @@ void loop() {
   if(buttonsFresh && heldButtons.use(millis(),M5.BtnA.isPressed() || M5.BtnB.isPressed(),M5.BtnA.wasReleased() || M5.BtnB.wasReleased()))
     inactivity.touch(millis());
 #if LAUNCHLAB_HIL
+  if(buttonsFresh && Hil::gateActive.load())++Hil::gateButtonPolls;
   // Nothing presses the rig's buttons: every physical edge is worth a line
   // (a Wear check reset with no USB key behind it, 2026-10-27).
   if(buttonsFresh && (M5.BtnA.wasPressed() || M5.BtnA.wasReleased() || M5.BtnB.wasPressed() || M5.BtnB.wasReleased()))
@@ -4299,7 +4443,7 @@ void loop() {
     for(unsigned n=0;n<32 && Serial.available();++n)hilFeed(char(Serial.read()));
 #endif
     tickDisplayPower(millis(),s);
-    if(dirty){draw(s);lastDraw=millis();dirty=false;}
+    if(dirty && draw(s)){lastDraw=millis();dirty=false;}
     clock.release();delay(IdlePowerPolicy::UI_POLL_MS);return;
   }
   pollLevel(millis());
@@ -4415,13 +4559,14 @@ void loop() {
   if(diagnostics && now-lastDraw>=500)dirty=true;
   if(historyPage && historyView==PracticeUI::View::Battery && now-lastDraw>=1000)dirty=true;
   const bool effectMoving=bestEffect.moving(now) || editorEffect.moving(now);
-  if((effectMoving || effectWasMoving) && now-lastDraw>=50)dirty=true;
-  // One final clean frame removes the decoration; the NEW BEST label stays.
-  if(dirty && (stress || s.phase!=AnalogTachometer::Phase::Launch))effectWasMoving=effectMoving;
+  static uint32_t lastEffectFrame=0;
+  if((effectMoving || effectWasMoving) && CelebrationPacing::due(millis(),lastEffectFrame,lastDraw,soundPlayer.streaming()))dirty=true;
   if(!tournamentMode && !diagnostics && !historyPage && launchFeedback.shown() && !motionPending &&
      MotionReplay::playbackNeedsFrame(motionDemo?demoMotion:latestMotion,
        launchFeedback.position(launchFeedback.replayElapsed(now)),launchFeedback.position(launchFeedback.lastReplayElapsed())) && now-lastDraw>=50)dirty=true;
-  if(!tournamentMode && !diagnostics && !historyPage && !launchFeedback.shown() && now-lastDraw>=100) {
+  uint32_t pairingNumber=0;bool pairingAutomatic=false;
+  if(!tournamentMode && !diagnostics && !historyPage && !launchFeedback.shown() && now-lastDraw>=100 &&
+     (!BattleFeed::cardShown() || battle.view()==Battle::Session::View::Versus) && !BleLink::comparison(pairingNumber,pairingAutomatic)) {
     const auto tilt=StickS3Level::forDisplay(level.reading(now),visibleDisplayFlipped());
     if(tilt.state!=drawnLevel.state || (tilt.valid() &&
       (std::fabs(tilt.degrees-drawnLevel.degrees)>=0.15f ||
@@ -4437,10 +4582,11 @@ void loop() {
   // Avoid electrical display changes through an ordinary measured burst.
   // Stress mode intentionally exercises the screen even during a burst.
   // A dark screen stays due for its frame, so a press shows the latest at once.
-  if(dirty && labDraw && (stress || s.phase!=AnalogTachometer::Phase::Launch) && !displayDark(now)) {
-    draw(s);lastDraw=millis();dirty=false;
+  if(dirty && labDraw && (stress || s.phase!=AnalogTachometer::Phase::Launch) && !displayDark(now) && !darkDisplay.panelAsleep) {
+    const uint32_t frameStart=millis();
+    if(draw(s)){lastEffectFrame=frameStart;effectWasMoving=effectMoving;lastDraw=millis();dirty=false;}
   }
-  if(Serial && now-lastStatus>=2000){lastStatus=now;status();}
+  periodicStatus(now,s);
   // ADC and IMU owners retain their own clocks and priorities. Avoid waking
   // this UI task 1,000 times/second merely to inspect unchanged snapshots.
   clock.release();delay(IdlePowerPolicy::UI_POLL_MS);

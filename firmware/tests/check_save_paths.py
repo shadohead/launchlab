@@ -123,7 +123,7 @@ struct Imu {
 }imuAcquisition;
 static unsigned guardedWrites=0;static bool directWrites=false;
 static void writeGuard() {
-  assert(directWrites || (acquisition.checkpoint_ && acquisition.suspended_ && !acquisition.ready_ && imuAcquisition.active));
+  assert(directWrites || (imuAcquisition.active && !acquisition.ready_ && (!acquisition.task_ || (acquisition.checkpoint_ && acquisition.suspended_))));
   ++guardedWrites;
 }
 static uint32_t millis(){return uint32_t(clockUs/1000);}
@@ -188,7 +188,7 @@ static void optical(unsigned us,int value=1000) {
   unsigned remaining=us/20;
   while(remaining) {
     const auto n=std::min(remaining,unsigned(batch.size()));clockUs+=n*20;acquisition.lastRead_=clockUs;
-    acquisition.process(reinterpret_cast<const uint8_t*>(batch.data()),n*SOC_ADC_DIGI_RESULT_BYTES);remaining-=n;
+    acquisition.process(reinterpret_cast<const uint8_t*>(batch.data()),n*SOC_ADC_DIGI_RESULT_BYTES,clockUs);remaining-=n;
   }
   acquisition.publish(true);
 }
@@ -349,6 +349,11 @@ static void usbDeviceSettings() {
 }
 
 static void shutdownFlush() {
+  boot();acquisition.closeAdc();acquisition.task_=nullptr;
+  settingsSave.mark(SettingsSave::Brightness);imuAcquisition.veto=true;
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::Sleep)==ShutdownFlush::Busy && !guardedWrites);
+  imuAcquisition.veto=false;
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && guardedWrites && !settingsSave.pending());
   boot();calibrationWritable=false;settingsSave.mark(SettingsSave::AnalysisResult);
   passes(1700);assert(settingsSave.failed() && settingsSave.pending()==SettingsSave::AnalysisResult);
   assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::SaveFailed && running());

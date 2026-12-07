@@ -35,6 +35,7 @@ prefix = r'''
 #include "power_status.h"
 #include "power_savers.h"
 #include "usb_awake.h"
+#include "dark_display.h"
 #include "analog_tachometer.h"
 #include <cassert>
 #include <iostream>
@@ -79,7 +80,9 @@ struct Acquisition {
 } acquisition;
 struct M5Fake {
   struct DisplayFake {
-    uint8_t brightness=102;unsigned writes=0;
+    uint8_t brightness=102;unsigned writes=0,sleeps=0,wakes=0;
+    void sleep(){assert(boundary && !brightness);++sleeps;}
+    void wakeup(){assert(boundary && !brightness);++wakes;}
     uint8_t getBrightness(){return brightness;}
     void setBrightness(uint8_t value){assert(boundary);brightness=value;++writes;}
   } Display;
@@ -103,6 +106,10 @@ struct Snapshot {AnalogTachometer::Phase phase=AnalogTachometer::Phase::Ready;bo
 struct Corner {int fill=0;bool operator!=(const Corner &o)const{return fill!=o.fill;}};
 static bool cornerShown=false;static Corner drawnCornerBattery;
 static Corner cornerBattery(uint32_t now){Corner c;if(cornerShown && battery.valid(now))c.fill=battery.percent;return c;}
+static DarkDisplay darkDisplay;
+static bool wipeBlocked=false,diagnostics=false,stress=false;
+namespace BleLink {static bool pairing=false;static bool comparison(uint32_t&,bool&){return pairing;}}
+static struct {unsigned invalidations=0;void invalidate(){++invalidations;}} frameRows;
 '''
 tests = r'''
 static void at(uint32_t ms){clockUs=uint64_t(ms)*1000;}
@@ -177,6 +184,15 @@ int main(){
   state.opticalIdle=true;display(30001);assert(M5.Display.brightness==102 && M5.Display.writes==2);
   std::cout<<"PASS: launch and active Ready optical input defer all brightness boundaries/writes\n";
 
+  reset();darkDisplay.set(true);state.phase=AnalogTachometer::Phase::Launch;display(100);
+  assert(!M5.Display.sleeps && !M5.Display.writes);
+  state={};display(101);display(102);assert(M5.Display.sleeps==1 && !M5.Display.brightness && M5.Display.writes==1);
+  assert(darkDisplay.press(103));state.opticalIdle=false;display(104);assert(!M5.Display.wakes);
+  state.opticalIdle=true;display(105);assert(M5.Display.wakes==1 && frameRows.invalidations==1 && dirty);
+  display(10102);assert(M5.Display.sleeps==1);display(10103);assert(M5.Display.sleeps==2);
+  BleLink::pairing=true;display(10104);assert(M5.Display.wakes==2 && M5.Display.brightness);
+  BleLink::pairing=false;display(10105);assert(M5.Display.sleeps==3);
+  darkDisplay.set(false);display(10106);assert(M5.Display.wakes==3 && M5.Display.brightness);
   reset();state={};historyPage=true;historyView=PracticeUI::View::Battery;bus.asleep=true;poll(0);
   assert(batteryPolled && lastBatteryPoll==0 && battery.valid(0) && battery.percent==75);
   assert(locks==1 && unlocks==1 && bus.pauses==1);
@@ -222,7 +238,7 @@ int main(){
 with tempfile.TemporaryDirectory(prefix="idle-power-pipeline-") as tmp:
     path = Path(tmp)
     cpp = path / "pipeline.cpp"
-    cpp.write_text(prefix + "static bool displayDark(uint32_t){return false;}\n" + function("pollBattery") + "\n" + function("tickDisplayPower") + tests)
+    cpp.write_text(prefix + function("displayDark") + function("pollBattery") + "\n" + function("tickDisplayPower") + tests)
     exe = path / "pipeline"
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I" + str(root / "firmware/LaunchLabMini"), "-I" + str(root / "firmware/LaunchLabRpm"), str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

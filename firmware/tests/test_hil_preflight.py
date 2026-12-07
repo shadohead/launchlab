@@ -116,5 +116,52 @@ class Preflight(unittest.TestCase):
         self.assertLess(source.index('rig.require_hil_build()'), source.index('scenarios.preflight(rig)'))
 
 
+
+def reachable(names):
+    """Every scenarios.py function the named scenarios call, directly or through helpers."""
+    seen, todo = set(), [scenarios.SCENARIOS[n].__name__ for n in names]
+    while todo:
+        name = todo.pop()
+        fn = getattr(scenarios, name, None)
+        if name in seen or not inspect.isfunction(fn) or fn.__module__ != scenarios.__name__:
+            continue
+        seen.add(name)
+        todo.extend(fn.__code__.co_names)
+        for const in fn.__code__.co_consts:
+            if inspect.iscode(const):
+                todo.extend(const.co_names)
+    return seen
+
+
+class StaysOnUsb(unittest.TestCase):
+    """A real USB-retained standby never came back on the owner's Mac (2026-11-17,
+    and 2026-12-07, when sleep_blockers' side-key cases took one inside `all` and
+    left rig 70:04 off USB until its side key was pressed). Scenarios in `all` take
+    the side key's off only with PM1 refusing it; the real standbys run by name."""
+
+    def test_no_real_standby_in_all(self):
+        for name in sorted(reachable(run_hil.DEFAULT)):
+            source = inspect.getsource(getattr(scenarios, name))
+            self.assertFalse('usbstandby' in source and 'cut_boot(' in source,
+                             f'{name} waits for a boot after a real USB standby inside `all`')
+
+    def test_real_standbys_run_by_name(self):
+        for name in ('usb_standby', 'shutdown_pull', 'wipe_blocked', 'pm1_refusal_standby'):
+            self.assertIn(name, scenarios.SCENARIOS)
+            self.assertNotIn(name, run_hil.DEFAULT)
+
+
+class SignalStops(unittest.TestCase):
+    """A SIGTERM inside a scenario whose finally: then fails (the unit off USB) left
+    DeviceError in place of Stopped, and the run went on through every scenario
+    (2026-12-07): run_hil keeps the signal and stops after that scenario."""
+
+    def test_signal_checked_after_each_scenario(self):
+        source = inspect.getsource(run_hil.main)
+        loop = source[source.index('for name in names:'):source.index('except Stopped')]
+        self.assertIn('signalled.append(signum)', source)
+        self.assertIn("if signalled:\n                raise Stopped(", loop)
+
+
 if __name__ == '__main__':
     unittest.main()

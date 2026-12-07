@@ -29,6 +29,12 @@ root = Path(__file__).resolve().parents[2]
 source = (options.sketch or root / "firmware/LaunchLabMini/LaunchLabMini.ino").read_text()
 speaker = (root / "firmware/LaunchLabMini/best_effect_speaker.h").read_text()
 speaker = speaker[speaker.index("class BestEffectSpeaker {"):]
+# While a song streams a celebration's frames keep 0.22.0's pacing, FRAME_MS
+# after the last one ended (celebration_pacing.h): at 20 fps the worst song's
+# music task measured 21.5% of core 0 on a rig, over its 21% limit.
+if not options.sketch:
+    assert ("CelebrationPacing::due(millis(),lastEffectFrame,lastDraw,soundPlayer.streaming())" in source), \
+        "celebration frames must be paced from the last draw's end while a song streams"
 cue_start = source.index("  if(!tournamentMode && !diagnostics && !historyPage && launchFeedback.shown() && !motionDemo && !motionPending)")
 cue_end = source.index("  launchFeedback.replayPresented(", cue_start)
 cue = source[cue_start:cue_end]
@@ -40,7 +46,9 @@ song_cue = song_cue[0] if song_cue else ""
 # only its confirmation/recovery screen and returns before this path.
 loop = source[source.index("void loop() {"):]
 capture_at=loop.index("finishMotion();")
-assert capture_at < loop.index("tickSound(s);") < loop.index("draw(s);",capture_at)
+assert "ulTaskNotifyTake(pdTRUE,portMAX_DELAY)" in function(source,"musicTask")
+assert "loadedEffects->begin(spiffsFlash,startMusic)" in function(source,"openLoadedEffects")
+assert capture_at < loop.index("tickSound(s);") < loop.index("draw(s)",capture_at)
 
 prefix = r'''
 #include "appearance_store.h"
@@ -67,9 +75,10 @@ static int64_t esp_timer_get_time(){return hostUs;}
 // Orbit -> Flames -> Orbit if a non-PB consumes the middle pick.
 static unsigned randomCalls=0;
 static uint32_t esp_random(){++randomCalls;return 0;}
-static constexpr unsigned MALLOC_CAP_SPIRAM=1;
+static constexpr unsigned MALLOC_CAP_SPIRAM=1,MALLOC_CAP_INTERNAL=2,MALLOC_CAP_8BIT=4;
+static unsigned failAllocation=0;
 static std::vector<void *> allocations;
-static void *heap_caps_malloc(size_t bytes,unsigned){auto p=std::malloc(bytes);allocations.push_back(p);return p;}
+static void *heap_caps_malloc(size_t bytes,unsigned){if(failAllocation && !--failAllocation)return nullptr;auto p=std::malloc(bytes);allocations.push_back(p);return p;}
 static void heap_caps_free(void *p){for(auto &a:allocations)if(a==p)a=nullptr;std::free(p);}
 static unsigned liveAllocations(){unsigned n=0;for(auto *a:allocations)n+=a!=nullptr;return n;}
 struct StickS3MotionAcquisition {
@@ -120,7 +129,15 @@ static bool codecDown() {
 struct HostLock {std::mutex m;struct Hold {std::mutex &m;explicit Hold(HostLock &l):m(l.m){m.lock();}~Hold(){m.unlock();}};};
 using Music=MusicStream<HostLock>;
 using TaskHandle_t=void *;
-static void xTaskNotifyGive(TaskHandle_t){}
+static unsigned notifications=0,taskCreates=0;static bool taskOk=false;
+static void xTaskNotifyGive(TaskHandle_t){++notifications;}
+static constexpr int pdPASS=1,MUSIC_STACK=3584;
+static Music *music=nullptr;
+static void musicTask(void *){assert(false);}
+static int xTaskCreatePinnedToCore(void (*entry)(void *),const char *,int stack,void *,int,TaskHandle_t *task,int core){
+  ++taskCreates;assert(entry==musicTask && stack==MUSIC_STACK && core==0);
+  if(taskOk)*task=&taskCreates;return taskOk?pdPASS:0;
+}
 static void updateStartFloor(){}static void updateLaunchFloor(){}
 // The speaker's music channel: holds up to two blocks until the test plays them.
 struct MusicChannel:MusicOutput {
@@ -155,6 +172,7 @@ static PracticeHistory practice;
 static LaunchMotion::Trace latestMotion;
 static LaunchFeedback launchFeedback;
 namespace MotionReplay {template<typename T>static uint32_t playbackDurationMs(const T &){return 0;}}
+static struct {bool prepare(unsigned){return true;}} *loadedEffects=nullptr;static bool screenReady=true;
 static bool dirty=false,motionPending=false,celebrationSound=false,soundPreview=false;
 static constexpr uint64_t MOTION_CAPTURE_RETRY_US=3000000;static uint32_t motionCaptureRetries=0;
 static bool tournamentMode=false,historyPage=false,diagnostics=false,motionDemo=false,demo=false;
@@ -219,6 +237,12 @@ static void checkClip(Appearance::Effect effect) {
   assert(M5.Speaker.clip==expected);
 }
 int main() {
+  // A failed first-song allocation or task creation releases its storage;
+  // another discovery can retry. A successful start is idempotent.
+  const unsigned empty=liveAllocations();
+  for(unsigned fail:{1u,2u}){failAllocation=fail;startMusic();assert(!music && !taskCreates && liveAllocations()==empty);}
+  startMusic();assert(!music && taskCreates==1 && liveAllocations()==empty);
+  taskOk=true;startMusic();startMusic();assert(music && taskCreates==2 && liveAllocations()==empty+2);
   // The speaker task runs on the UI core and mixes mono: stereo mixed two
   // identical channels during effect frames (0.18.1).
   reset();assert(M5.Speaker.settings.task_pinned_core==1 && !M5.Speaker.settings.stereo);
@@ -279,6 +303,13 @@ int main() {
   assert(editorEffect.effect()!=editorPick);
   controls.draft=unsigned(Appearance::Effect::Off);previewEffect();presentFrame();
   assert(!editorEffect.badge() && !soundRequest.active && M5.Speaker.plays==0);
+  reset(Appearance::Effect::Orbit);appearance.sound=Appearance::Sound::Off;
+  controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::BestEffect);
+  const auto beforeSilent=liveAllocations();
+  for(auto e:{Appearance::Effect::Sparkles,Appearance::Effect::Flames}){
+    controls.draft=unsigned(e);previewEffect();tickSound(Snapshot{});presentFrame();tickSound(Snapshot{});
+    assert(editorEffect.started() && !soundPlayer.prepared(e) && M5.Speaker.plays==0 && liveAllocations()==beforeSilent);
+  }
   // Deferred editor requests render in idle slices, survive the celebration
   // deadline, and stop when the editor closes.
   reset(Appearance::Effect::Orbit);controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::Sound);
@@ -292,7 +323,7 @@ int main() {
   assert(!soundPlayer.playing() && !soundPlayer.powered());
   // The actual Sound editor helper uses the draft level and saved effect.
   reset(Appearance::Effect::Lightning);controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::Sound);
-  controls.draft=unsigned(Appearance::Sound::High);previewSound();
+  appearance.sound=Appearance::Sound::Off;controls.draft=unsigned(Appearance::Sound::High);previewSound();
   assert(soundRequest.active && soundRequest.level==Appearance::Sound::High);
   for(unsigned i=0;soundRequest.active && i<200;++i){hostUs+=10000;tickSound(Snapshot{});}
   assert(M5.Speaker.plays==1);checkClip(Appearance::Effect::Lightning);
@@ -334,6 +365,26 @@ int main() {
     for(unsigned i=0;i<2000;++i)tickSound(Snapshot{});
     assert(soundPlayer.prepared(Effect::Orbit) && !soundPlayer.prepared(Effect::Slash) && !soundPlayer.prepared(Effect::Sparkles));
   }
+  // A full table and independent Best converge, including on a full cache
+  // where the oldest clip is still wanted and a newer one can go.
+  for(auto mode:{Milestones::Mode::Both,Milestones::Mode::Milestones})
+    for(bool bestOff:{false,true}){
+      using Appearance::drawnEffect;using Appearance::Effect;
+      reset(bestOff?Effect::Off:drawnEffect(12));
+      Milestones::Row rows[Milestones::MAX_ROWS];
+      for(unsigned i=0;i<Milestones::MAX_ROWS;++i)rows[i]={uint16_t(2000+i*1000),drawnEffect(i)};
+      assert(milestones.set(mode,rows,Milestones::MAX_ROWS)==Milestones::Problem::None);
+      assert(soundPlayer.prepare(drawnEffect(0)));
+      for(unsigned i=20;i<20+BestEffectSpeaker::MAX_BUFFERS-1;++i)assert(soundPlayer.prepare(drawnEffect(i)));
+      const auto allocationsBefore=allocations.size();
+      for(unsigned n=0;n<5000;++n){tickSound(Snapshot{});assert(soundPlayer.prepared(drawnEffect(0)));}
+      const bool wantBest=!bestOff && mode==Milestones::Mode::Both;
+      assert(soundPlayer.prepared(drawnEffect(12))==wantBest);
+      for(unsigned i=0;i<Milestones::MAX_ROWS;++i)assert(soundPlayer.prepared(drawnEffect(i)));
+      assert(allocations.size()==allocationsBefore+Milestones::MAX_ROWS-1+wantBest);
+      for(unsigned n=0;n<500;++n)tickSound(Snapshot{});
+      assert(allocations.size()==allocationsBefore+Milestones::MAX_ROWS-1+wantBest);
+    }
   // The effect set: Random's picks, the first one, each next pick after a
   // presented best and the editor's Random preview stay inside it, never
   // repeating while another is offered; one offered effect always plays.
@@ -486,7 +537,8 @@ int main() {
     const Effect mine=Effect(96);
     reset(Effect::Orbit);soundPlayer.attach(&songs);soundPlayer.attachMusic(&stream,nullptr);
     assert(soundPlayer.prepared(mine) && soundPlayer.prepare(mine));
-    assert(soundPlayer.play(mine,Appearance::Sound::Low) && soundPlayer.streaming() && soundPlayer.playing());
+    const auto wakes=notifications;
+    assert(soundPlayer.play(mine,Appearance::Sound::Low) && soundPlayer.streaming() && soundPlayer.playing() && notifications==wakes+1);
     // Play it a while: the music task renders, the loop feeds and the channel plays.
     auto run=[&](unsigned passes,Snapshot s){for(unsigned i=0;i<passes;++i){stream.step([]{return 0u;});hostUs+=4000;if(MusicChannel::held && i%8==7)--MusicChannel::held;tickSound(s);}};
     run(50,Snapshot{});
@@ -534,7 +586,7 @@ int main() {
   std::cout<<"PASS: every effect's sound within "<<int(std::ceil(worstOffsetMs))<<" ms of its frames (celebration, USB preview, editor preview after another, celebration into a playing sound, late start); production Random/PB/hidden/cancel selection, first-frame cues, six USB preview sounds, milestone sounds rendered ahead, a bounded least-recently-used sound cache, actual Best effect/Sound editor helpers, real sliced synth/speaker buffer, pull/close cancellation, late deadline and timer wrap, a streamed song outliving its frames and fading on a pull, a song's effect held until its first block and lined up there\n";
 }
 '''
-names = ["milestonePicks", "nextMilestonePick", "upcoming", "celebrationEffect", "soundTarget", "requestSound", "startSound", "tickSound", "prepareMotion", "previewBestEffect", "previewEffect", "previewSound"]
+names = ["startMusic", "milestonePicks", "nextMilestonePick", "upcoming", "celebrationEffect", "soundTarget", "requestSound", "startSound", "tickSound", "prepareMotion", "previewBestEffect", "previewEffect", "previewSound"]
 code = prefix + speaker + state + deadline + "\n" + song_cue + "\n" + "\n".join(function(source, name) for name in names)
 code += "\nstatic void presentFrame(){\n" + cue + "}\n" + tests
 with tempfile.TemporaryDirectory(prefix="launchlab-best-sound-") as temporary:

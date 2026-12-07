@@ -35,15 +35,18 @@ backup and firmware afterwards as the README says.
 """
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hil_device import Device, DeviceError  # noqa: E402
+from flash import APP_OFFSET, VERIFIED, esptool as run_esptool  # noqa: E402
 import port_guard  # noqa: E402
 from port_guard import require_free  # noqa: E402
 import milestones  # noqa: E402
@@ -120,14 +123,18 @@ def reboot(dev, wait_s=30):
         reopened = dev.reopen()
         after = boot_id(dev) if reopened else None
         print(f'NOTE reboot: no HIL_BOOT in {wait_s} s, port reopened={reopened} boot_id={after}')
-        time.sleep(1.5)
         return None if after not in (None, before) else []
-    time.sleep(1.5)
     return [l.text for l in dev.since(start)]
 
 
-def flash(esptool, port, image):
+def flash(esptool, port, image, verify_first=False):
     """Application only, the image header as built (keep), so a readback is the file byte for byte."""
+    if verify_first:
+        status, text = run_esptool(esptool, port, 'verify-flash', '--flash-mode', 'keep', '--flash-size', 'keep',
+                                   APP_OFFSET, str(image))
+        if not status and VERIFIED in text:
+            print(f'already installed (digest matched): {image}')
+            return
     IMAGES.append((str(image), hashlib.sha256(Path(image).read_bytes()).hexdigest()))
     require_free(port)
     out = subprocess.run([esptool, '--chip', 'esp32s3', '--port', port, '--after', 'watchdog_reset',
@@ -136,6 +143,54 @@ def flash(esptool, port, image):
     text = out.stdout.replace('\r', '\n')
     if out.returncode or 'Hash of data verified' not in text:
         raise SystemExit(f'flash failed:\n{text[-2000:]}\n{out.stderr[-2000:]}')
+
+
+def image_runtime(image, hil):
+    versions = set(re.findall(rb'\d+\.\d+\.\d+-sticks3[\w-]*(?=\x00)', Path(image).read_bytes()))
+    if len(versions) != 1 or (b'-hil' in next(iter(versions))) != hil:
+        raise DeviceError(f'{image}: expected one {"HIL" if hil else "production"} runtime, found {versions}')
+    return versions.pop().decode()
+
+
+def wait_status_line(dev, matches, timeout):
+    """Ask with plain p, safe even on production. A request during boot can be lost."""
+    start = dev.mark()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        dev.write('p')
+        line = dev.wait(matches, min(0.5, max(0, deadline - time.monotonic())), since=start)
+        if line is not None:
+            return line
+    return None
+
+
+def wait_runtime(dev, runtime, timeout):
+    start = dev.mark()
+    matches = lambda l: l.tag == 'STATUS' and l.f.get('v') == runtime
+    if wait_status_line(dev, matches, timeout):
+        return
+    # A silent USB link after restart needs the same recovery as plain_status.
+    if not dev.since(start) and dev.reenumerate('p') and wait_status_line(dev, matches, timeout):
+        return
+    last = dev.latest('STATUS', since=start)
+    raise DeviceError(f'expected {runtime}, last STATUS: {last.text if last else "none"}')
+
+
+def wait_for_save(dev, before):
+    if 'saves' not in before:
+        raise DeviceError(f'missing save counter before pull: {before}')
+    return wait_status_line(dev, lambda l: l.tag == 'HISTORY_STATUS' and
+                            int(l.f.get('saves', 0)) > int(before['saves']), 1.5)
+
+
+def connect(port, log, runtime):
+    dev = Device(port, log)
+    try:
+        wait_runtime(dev, runtime, 4)
+    except DeviceError:
+        dev.close()
+        raise
+    return dev
 
 
 def backup_lines(path):
@@ -201,32 +256,53 @@ def main():
     a = p.parse_args()
     port_guard.apply(a, a.port)
     a.out.mkdir(parents=True, exist_ok=True)
+    checks, nvs = [], []
+    with ExitStack() as ports:
+        try:
+            run(a, checks, nvs, ports)
+        except DeviceError as e:
+            if not checks or checks[-1]['ok']:
+                checks.append({'name': 'rollback device', 'ok': False, 'detail': str(e)})
+                print(f'FAIL {e}')
+        return write_results(a.out, checks, nvs)
+
+
+def run(a, checks, nvs, ports):
     log = a.out / 'serial.log'
-    checks = []
+    candidate = image_runtime(a.hil_image, True)
+    frozen_015 = image_runtime(a.frozen, False)
+
+    def connect_to(runtime):
+        dev = connect(a.port, log, runtime)
+        ports.callback(dev.close)
+        return dev
 
     def check(name, ok, detail=''):
         checks.append({'name': name, 'ok': bool(ok), 'detail': str(detail)})
         print(('PASS ' if ok else 'FAIL ') + name + (f': {detail}' if detail and not ok else ''))
+        if not ok:
+            raise DeviceError(name)
 
-    def connect():
-        dev = Device(a.port, log)
-        time.sleep(4)  # boot
-        return dev
+    class RollbackRig(PullRig):
+        def check(self, name, ok, detail='', severity='fail'):
+            if not ok and severity == 'fail':
+                check(f'{version}: {name}', ok, detail)
+            return super().check(name, ok, detail, severity)
 
     from scenarios import milestone_list, milestone_request  # noqa: E402
 
     # 1. On the HIL build: forget 0.16+ records.
-    dev = connect()
+    dev = connect_to(candidate)
     line = dev.hil('newerforget', expect='HIL_OK newerforget')
     check('0.16+ records removed', line is not None and line.f.get('ok') == '1', line.text if line else 'none')
-    dev.close()
+    ports.close()
 
     # 2. Frozen 0.15, a full history and a 0.15 table.
     flash(a.esptool, a.port, a.frozen)
-    dev = connect()
+    dev = connect_to(frozen_015)
     reply = dev.restore(backup_lines(a.backup))
     check('0.15 restores the full-history backup', reply is not None, reply.text if reply else '')
-    time.sleep(2)
+    wait_runtime(dev, frozen_015, 2)
     text = dev.backup()
     begin = next((l for l in text.splitlines() if l.startswith('BACKUP_BEGIN')), '')
     check('0.15 holds a full history', 'records=128' in begin and 'runtime=0.15.0' in begin, begin)
@@ -235,11 +311,11 @@ def main():
     check('0.15 takes its own (v1) milestone request', text.startswith('MILESTONE_OK'), text)
     header, rows = milestone_list(rig)
     check('0.15 lists the table', rows == V015_TABLE, rows)
-    dev.close()
+    ports.close()
 
     # 3. 0.18 (HIL build) over it: the table carries over.
     flash(a.esptool, a.port, a.hil_image)
-    dev = connect()
+    dev = connect_to(candidate)
     rig = Rig(dev)
     # Until a table is saved, every boot carries 0.15's table over; a reboot shows the notice.
     boot = reboot(dev)
@@ -250,7 +326,7 @@ def main():
         check('0.18 carries 0.15\'s table over', any('imported_v1_table' in n for n in notices), notices)
     header, rows = milestone_list(rig)
     check('0.18 lists 0.15\'s table', rows == V015_TABLE and header.get('version') == '3', (header.get('version'), rows))
-    nvs = [('0.18 first boot', header.get('nvs_available'), header.get('nvs_needed'), None)]
+    nvs.append(('0.18 first boot', header.get('nvs_available'), header.get('nvs_needed'), None))
 
     # 4. Every save succeeds on the full history.
     def save(label, rows_in, version=3, reset=False):
@@ -292,7 +368,7 @@ def main():
     text = dev.backup()
     begin = next((l for l in text.splitlines() if l.startswith('BACKUP_BEGIN')), '')
     check('the history is intact (128 records), and the backup is format 6', 'records=128' in begin and 'format=6' in begin, begin)
-    dev.close()
+    ports.close()
 
     # 5. Roll back to each older release over 0.18's wide table, and up again.
     last = WIDE_A
@@ -301,10 +377,10 @@ def main():
         # later 0.18) and 0.19 v3 and read the wide table themselves.
         request_version = 1 if version.startswith('0.15') else 2 if version.startswith(('0.16', '0.17')) else 3
         flash(a.esptool, a.port, frozen)
-        dev = connect()
+        dev = connect_to(image_runtime(frozen, False))
         status = plain_status(dev)
         runtime = status.get('STATUS', {}).get('v', '')
-        check(f'{version}: the frozen application runs', runtime.startswith(version) and '-hil' not in runtime, runtime)
+        check(f'{version}: the frozen application runs', runtime.split('-', 1)[0] == version and '-hil' not in runtime, runtime)
         rig = Rig(dev)
         header, rows = milestone_list(rig)
         want = V015_TABLE if request_version == 1 else last if request_version == 3 else for_v016(last)
@@ -323,15 +399,16 @@ def main():
         text = dev.backup()
         begin = next((l for l in text.splitlines() if l.startswith('BACKUP_BEGIN')), '')
         check(f'{version}: the history is full (128 records)', 'records=128' in begin, begin)
-        dev.close()
+        ports.close()
 
         # The same storage code, with scripted pulls.
         flash(a.esptool, a.port, hil_image)
-        dev = connect()
-        pulls = PullRig(dev, a.out)
+        runtime = image_runtime(hil_image, True)
+        dev = connect_to(runtime)
+        pulls = RollbackRig(dev, a.out)
         pulls.begin(f'{version} pulls')
-        runtime = pulls.require_hil_build()
-        check(f'{version}: its HIL build runs', runtime.startswith(version), runtime)
+        check(f'{version}: its HIL build runs', runtime.split('-', 1)[0] == version, runtime)
+        pulls.boot_id = pulls.hil_boot().get('boot_id')
 
         def history():
             return pulls.dev.status().get('HISTORY_STATUS', {})
@@ -340,11 +417,11 @@ def main():
             before = history()
             r = pulls.pull(signals.standard_pull(rpm), signals.launch_motion(seed=seed))
             pulls.check_pull(r, tolerance=0.03, saturated=False)
-            time.sleep(1.5)
+            wait_for_save(dev, before)
             drained = drain(pulls)
             after = history()
             ok = (bool(r.added) and drained and after.get('records') == '128' and
-                  int(after.get('saves', 0)) > int(before.get('saves', 0)) and after.get('save_errors') == before.get('save_errors'))
+                  int(after.get('saves', 0)) > int(before['saves']) and after.get('save_errors') == before.get('save_errors'))
             check(f'{version}: {label} saves on the full history', ok,
                   f"added={bool(r.added)} drained={drained} records={after.get('records')} saves={before.get('saves')}->{after.get('saves')} "
                   f"errors={before.get('save_errors')}->{after.get('save_errors')}")
@@ -364,14 +441,14 @@ def main():
         check(f'{version}: its newest record is its own last pull', older_newest is not None and abs(older_newest[1] - 10500) <= 315,
               older_newest)
         pulls.end()
-        dev.close()
+        ports.close()
         if request_version >= 2:
             last = older
 
         # Up to 0.18 again: the older build saved pulls into NVS after 0.18's
         # last mirror, so newest wins takes NVS, with those pulls.
         flash(a.esptool, a.port, a.hil_image)
-        dev = connect()
+        dev = connect_to(candidate)
         rig = Rig(dev)
         # (A stale log copy would show 0.18's own last pull instead.)
         shown = newest_launch(dev)
@@ -382,10 +459,12 @@ def main():
         check(f'0.18 after {version}: loads the table', rows == listed(last) and header.get('store') == 'ok', (header.get('store'), rows))
         save(f'a wide table after {version}', WIDE_A)
         last = WIDE_A
-        dev.close()
+        ports.close()
 
+
+def write_results(out, checks, nvs):
     failed = [c for c in checks if not c['ok']]
-    (a.out / 'results.json').write_text(json.dumps({'checks': checks, 'nvs': nvs, 'images': IMAGES}, indent=1) + '\n')
+    (out / 'results.json').write_text(json.dumps({'checks': checks, 'nvs': nvs, 'images': IMAGES}, indent=1) + '\n')
     lines = ['# Upgrade from 0.15 with a full history, and rollback', '', f'{len(checks)} checks, {len(failed)} failed.', '',
              '| Step | NVS available | Table save needs | History headroom |', '|---|---|---|---|']
     lines += [f'| {step} | {x} | {y} | {"" if h is None else h} |' for step, x, y, h in nvs]
@@ -393,7 +472,7 @@ def main():
     lines += [f'- `{image}` sha256 `{sha}`' for image, sha in IMAGES]
     lines += ['']
     lines += [('- PASS ' if c['ok'] else '- FAIL ') + c['name'] + ('' if c['ok'] else f': {c["detail"]}') for c in checks]
-    (a.out / 'summary.md').write_text('\n'.join(lines) + '\n')
+    (out / 'summary.md').write_text('\n'.join(lines) + '\n')
     return 1 if failed else 0
 
 

@@ -3,7 +3,12 @@
 // 50 kS/s (6000 RPM). A subsidiary dip is shorter and smaller than its full
 // 1000-count stripe mark; the Standard profile's 0.7 swing hysteresis should
 // suppress it. Prior completed-ring position must not alter these same inputs.
+#include <algorithm>
+#include <cmath>
+#include <cassert>
+#define private public
 #include "../LaunchLabMini/sensor_profile.h"
+#undef private
 #include "../LaunchLabMini/history_checkpoint.h"
 #include "../LaunchLabMini/rpm_estimator.h"
 #include <cmath>
@@ -79,6 +84,14 @@ static void report(const char *kind,unsigned prefix,bool checkpoint,unsigned tur
     <<",\"pass\":"<<(o.pass && repeat.pass?"true":"false")<<"}\n";
 }
 int main() {
+  AnalogTachometer d;d.nowUs=1000;
+  for(float v:{100.f,0.f,90.f,0.f}){d.trackSwing(v);d.nowUs+=100;}
+  const float rank=d.pulseSwing();assert(rank==90 && d.swingThrough==1001000);
+  // A repeated read up to and including the first expiry uses the saved rank.
+  d.nowUs=d.swingThrough;assert(d.pulseSwing()==rank);
+  ++d.nowUs;assert(d.pulseSwing()==rank && d.swingThrough==1001100);
+  d.nowUs=d.swingThrough+1;assert(d.pulseSwing()==0);
+  d.dataLoss();assert(!d.rankedSwing && d.swingThrough==UINT64_MAX);
   unsigned failed=0;
   for(unsigned prefix:{5u,6u,7u,8u})for(bool checkpoint:{false,true})for(unsigned tail:{5u,20u}) {
     Trace t;if(!t.prefix(prefix,checkpoint))return 2;

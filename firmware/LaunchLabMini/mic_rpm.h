@@ -135,6 +135,8 @@ public:
       s_->twiddle[2*i]=std::cos(angle);s_->twiddle[2*i+1]=std::sin(angle);
     }
     for(unsigned i=0;i<CANDIDATES;++i)s_->logHz[i]=std::log2(hzOf(i));
+    // The space may be uninitialized (PSRAM): no stale tag may match a frame.
+    std::fill(s_->worked,s_->worked+MAX_FFT/2+1,uint16_t(0));
 #ifdef ESP_PLATFORM
     // As dsps_fft2r_init_fc32 would, without the internal heap its reversal table takes.
     dsps_gen_w_r2_fc32(s_->dspTwiddle,fft_/2);
@@ -152,7 +154,6 @@ public:
   Reading analyze(const float *samples,float seconds=0) {
     Space &s=*s_;
     float sum=0;unsigned clipped=0;
-    std::fill(s.work,s.work+fft_,0.f);
     for(unsigned i=0;i<window_;++i) {
       const float v=std::isnan(samples[i])?0.f:samples[i];
       sum+=v*v;clipped+=std::fabs(v)>=CLIP;s.work[i]=v*s.hann[i];
@@ -161,9 +162,16 @@ public:
     out.level=20.f*std::log10(std::sqrt(sum/float(window_))+1e-12f);
     if(out.level<QUIET_DB)return withhold(out,Reason::Quiet);
     if(float(clipped)/float(window_)>0.01f)return withhold(out,Reason::Clipping);
+    std::fill(s.work+window_,s.work+fft_,0.f);
     transform();
     const float norm=float(window_)*float(window_);
-    for(unsigned i=0;i<bins_;++i){s.power[i]=(s.power[i])/norm;s.db[i]=DB_PER_OCTAVE*log2Fast(s.power[i]+1e-18f);}
+    const unsigned firstFlat=unsigned(std::ceil(FLAT_LOW_HZ/df_)),endFlat=unsigned(std::floor(FLAT_HIGH_HZ/df_));
+    float logSum=0,powerSum=0;
+    for(unsigned i=0;i<bins_;++i) {
+      s.power[i]/=norm;const float logPower=log2Fast(s.power[i]+1e-18f);
+      s.db[i]=DB_PER_OCTAVE*logPower;
+      if(i>=firstFlat && i<endFlat){logSum+=logPower;powerSum+=s.power[i];}
+    }
     if(relativeEnabled_) {
       for(unsigned band=0;band<AudioMetadata::BANDS;++band){
         float energy=0;
@@ -174,10 +182,7 @@ public:
       }
     }
     if(++frame_==0){std::fill(s.worked,s.worked+bins_,uint16_t(0));frame_=1;}
-    float logSum=0,powerSum=0;unsigned count=0;
-    for(unsigned i=unsigned(std::ceil(FLAT_LOW_HZ/df_));i<unsigned(std::floor(FLAT_HIGH_HZ/df_));++i) {
-      logSum+=log2Fast(s.power[i]+1e-18f);powerSum+=s.power[i];++count;
-    }
+    const unsigned count=endFlat>firstFlat?endFlat-firstFlat:0;
     out.flatness=std::exp(logSum/float(count)*float(M_LN2))/(powerSum/float(count)+1e-18f);
     if(out.flatness>MAX_FLATNESS)return withhold(out,Reason::BroadbandNoise);
 

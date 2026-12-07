@@ -1,12 +1,12 @@
 #pragma once
 #include <cstdint>
 
-// Op 15: the phone reads the numbers, so the stick's screen can stay dark. Only
-// the backlight and the drawing stop; the measurement runs as ever. A button
-// lights it for a while, and it ends with the link, so it never looks dead.
+// Op 15: the phone reads the numbers, so the stick's screen can stay dark. The
+// panel sleeps while measurement continues. A press lights it for a while,
+// and ending the link lights it again.
 struct DarkDisplay {
   static constexpr uint32_t WAKE_MS=10000;
-  bool requested=false,woken=false;
+  bool requested=false,woken=false,panelAsleep=false;
   uint32_t wokenAt=0;
   void set(bool dark){requested=dark;woken=false;}
   // True when this press only woke the screen, and must do nothing else.

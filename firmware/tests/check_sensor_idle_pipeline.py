@@ -62,7 +62,7 @@ struct Fixture {
     assert(us%20==0 && o.ready_ && o.adc_->active);std::array<adc_digi_output_data_t,256> batch{};
     for(auto &sample:batch)sample.type2={uint16_t(value),o.channel_,0};
     unsigned remaining=us/20;while(remaining){const auto n=std::min(remaining,unsigned(batch.size()));
-      clockUs+=n*20;o.lastRead_=clockUs;o.process(reinterpret_cast<const uint8_t*>(batch.data()),n*SOC_ADC_DIGI_RESULT_BYTES);remaining-=n;}
+      clockUs+=n*20;o.lastRead_=clockUs;o.process(reinterpret_cast<const uint8_t*>(batch.data()),n*SOC_ADC_DIGI_RESULT_BYTES,clockUs);remaining-=n;}
     s();
   }
   void square(unsigned period=10000,unsigned turns=12,int amplitude=100){for(unsigned j=0;j<turns;++j){level(period/2,1000+amplitude);level(period-period/2);}}
@@ -83,7 +83,7 @@ struct Feedback {bool visible=false;bool shown()const{return visible;}} launchFe
 struct PendingStore {bool unsaved=false;bool pending(int)const{return unsaved;}} practiceStore,bestStore;
 struct PendingSettings {bool unsaved=false;bool pending()const{return unsaved;}} settingsSave;
 static int practice=0,personalBests=0;
-struct Imu {struct State {MotionActivity::State activity;} state;bool available=true;State snapshot()const{return state;}bool running()const{return available;}} imuAcquisition;
+struct Imu {struct State {MotionActivity::State activity;} state;bool available=true;unsigned reads=0;MotionActivity::State activity(){++reads;return state.activity;}bool running()const{return available;}} imuAcquisition;
 struct SerialFake {bool input=false;int available()const{return input;}template<class... T>void printf(const char*,T...){}} Serial;
 static void resetPolicy(Fixture &f){acquisition={&f,0,nullptr};sensorIdle={};inactivity={};inactivity.begin(uint32_t(clockUs/1000)-30000);
   controls={};wipeBlocked=historyPage=diagnostics=tournamentMode=motionPending=dirty=false;usbAwake={};launchFeedback={};practiceStore={};bestStore={};settingsSave={};imuAcquisition={};Serial={};}
@@ -170,9 +170,9 @@ int main(){
       case 4:historyPage=on;break;case 5:diagnostics=on;break;case 6:tournamentMode=on;break;
       case 7:motionPending=on;break;case 8:launchFeedback.visible=on;break;case 9:practiceStore.unsaved=on;break;
       case 10:bestStore.unsaved=on;break;case 11:Serial.input=on;break;case 12:settingsSave.unsaved=on;break;}};
-    block(true);assert(!tick().resting && !acquisition.requests && !dirty);
+    block(true);assert(!tick().resting && !acquisition.requests && !dirty && !imuAcquisition.reads);
     block(false);assert(tick().resting && acquisition.requests==1 && dirty);
-    block(true);assert(!tick().resting && acquisition.requests==2 && sensorIdle.resumes()==1);
+    block(true);assert(!tick().resting && acquisition.requests==2 && sensorIdle.resumes()==1 && imuAcquisition.reads==1);
   }
   {
     Fixture f;resetPolicy(f);imuAcquisition.available=false;assert(!tick().resting && !acquisition.requests);

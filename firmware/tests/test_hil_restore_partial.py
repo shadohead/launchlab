@@ -180,6 +180,9 @@ class Unit:
 class Rig:
     def __init__(self, unit):
         self.dev, self.checks, self.notes, self.scenario, self.boot_id = unit, [], [], {}, None
+        # A pull played while the last one still rearms is taken as its rearm (rig 70:04,
+        # 2026-12-07: "no LAUNCH_RESULT for B pull 2"); only a wait for READY ends it here.
+        self.rearming, self.pulls_in_rearm = False, []
 
     def check(self, name, ok, detail='', severity='fail'):
         self.checks.append((name, bool(ok), detail))
@@ -191,6 +194,7 @@ class Rig:
         pass
 
     def wait_ready(self, timeout=20, fusion=True):
+        self.rearming = False
         return {}
 
     def hil_boot(self):
@@ -200,10 +204,14 @@ class Rig:
 
     def pull(self, optical, motion=None):
         u = self.dev
+        # Back to back: nothing reached the unit since the last pull's result.
+        if self.rearming and u.mark() == self.rearming:
+            self.pulls_in_rearm.append(optical.rpm)
         number, _ = u.ram['newest']
         b = list(u.ram['bests'])
         b[0] = max(b[0], float(optical.rpm))
         u.ram = {'newest': (number + 1, optical.rpm), 'records': u.ram['records'] + 1, 'bests': tuple(b)}
+        self.rearming = u.mark()
         return optical
 
     def check_pull(self, r, tolerance=0.03, **kw):
@@ -232,6 +240,7 @@ class RestorePartial(unittest.TestCase):
         rig = self.run_on(Unit())
         self.assertEqual(rig.failed(), [])
         self.assertGreater(len(rig.checks), 15)
+        self.assertEqual(rig.pulls_in_rearm, [])
         # Each history fault met the restore's own write, not the unit's pending save.
         names = [name for name, _, _ in rig.checks]
         self.assertIn('history unread: the readback of the restored history failed', names)

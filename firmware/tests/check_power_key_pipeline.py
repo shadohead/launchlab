@@ -49,6 +49,9 @@ static struct {bool running=false,stuck=false;uint32_t stopAt=0;bool off()const{
   void dump(){}void askBench(){}void armTape(){}void sendTape(){}unsigned heard=0;void launch(uint32_t,bool,float,uint64_t,uint64_t){++heard;}}micListener;
 template<class E> static void followAnalysisLaunch(const E &e){micListener.launch(e.launches,e.valid,e.resultRpm,e.burstStartHostUs,e.burstEndHostUs);}  // Analysis closed
 static uint32_t millis();
+#include "dark_display.h"
+static DarkDisplay darkDisplay;
+static bool analysisHoldsShutdown(uint32_t,uint32_t){return false;}
 static unsigned micPageLeaves=0;static void leaveMicPage(){++micPageLeaves;if(!micListener.stuck)micListener.running=false;else if(!micListener.stopAt)micListener.stopAt=millis();}
 static uint64_t clockUs=1000000;
 static uint32_t millis(){return uint32_t(clockUs/1000);}
@@ -219,9 +222,14 @@ int main(){
   unsavedOff=false;Preferences::failWrite=false;
   std::cout<<"PASS: with NVS the only store and refusing, the third click in a row powers off anyway, unsaved\n";
 
+  reset();shutdownSaves.captureLost=true;click();
+  for(unsigned attempt=1;attempt<ShutdownSaveGuard::LIMIT;++attempt)assert(!step() && powerKeyRequested && saveError);
+  assert(step() && Serial.has("POWER_OFF_NOTICE calibration_unsaved") && Serial.has("saved=0"));
+
   reset();shakeWake.off=false;click();
   assert(!step() && shakeWake.sleeps==1 && !acquisition.suspended && M5.Display.brightness==100 && !M5.Display.asleep);
   assert(!powerLog.pendingSleep && !sleepReceipt.magic && dirty && locks==unlocks);
+  assert(!powerLog.sleeps && !powerLog.count && !powerLog.next && !usbStandby.magic);
   std::cout<<"PASS: PM1 refusing power-off restores display and sampling\n";
 
   reset();wipeBlocked=true;click();assert(!step() && !powerKeyRequested && !acquisition.begins);

@@ -100,6 +100,9 @@ public:
     replies_=xQueueCreate(4,sizeof(Reply));
     events_=xQueueCreate(16,sizeof(Snapshot));
     if(!commands_ || !replies_ || !events_)return false;
+#if LAUNCHLAB_HIL
+    if(Hil::skipOwner==Hil::SKIP_OWNER){Hil::skipOwner=0;return false;}
+#endif
     return xTaskCreatePinnedToCore(taskEntry,"optical",8192,this,3,&task_,0)==pdPASS;
   }
   // Called before each request is sent (returning false vetoes it: nothing is
@@ -146,7 +149,8 @@ public:
 private:
   RequestHook hook_=nullptr;
   bool send(Action action,uint32_t value) {
-    if(!task_)return false;
+    // Only this task can start DMA. Its absence already satisfies a shutdown stop.
+    if(!task_)return action==Action::ShutdownBegin || action==Action::ShutdownForce;
     const Command command{action,value,++requestId_};
     if(xQueueSend(commands_,&command,pdMS_TO_TICKS(100))!=pdTRUE)return false;
     const TickType_t started=xTaskGetTickCount(),timeout=pdMS_TO_TICKS(2000);
@@ -226,6 +230,9 @@ private:
   uint32_t burstEndRevision_=0;
   uint32_t count_=0,minimum_=4095,maximum_=0,last_=0,maxBatchUs_=0,maxReadGapUs_=0;
   int64_t windowStart_=0,lastRead_=0,lastPublish_=0,retryAt_=0,checkpointAt_=0;
+  int64_t dmaEndUs_=0,nextStackScan_=0;
+  uint32_t unreadBytes_=0;
+  uint32_t stackFree_=0;
   uint64_t processingUs_=0;
   float mean_=0,rate_=0,processingPercent_=0;
   uint32_t displayMin_=0,displayMax_=0,previousRevision_=0;
@@ -257,6 +264,23 @@ private:
     std::copy(held_+drop+1,held_+HELD_EVENTS,held_+drop);held_[HELD_EVENTS-1]=s;
   }
   static void taskEntry(void *self){static_cast<StickS3Acquisition *>(self)->run();}
+  static bool IRAM_ATTR frameDone(adc_continuous_handle_t,const adc_continuous_evt_data_t *frame,void *self) {
+    auto &owner=*static_cast<StickS3Acquisition *>(self);
+    portENTER_CRITICAL_ISR(&owner.overflowMux_);
+    owner.dmaEndUs_=esp_timer_get_time();owner.unreadBytes_+=frame->size;
+    portEXIT_CRITICAL_ISR(&owner.overflowMux_);return false;
+  }
+  int64_t readEnd(uint32_t bytes) {
+    // Subtract the conversions still queued behind this read from the DMA clock.
+    portENTER_CRITICAL(&overflowMux_);
+    unreadBytes_-=bytes;const auto us=dmaEndUs_;const auto queued=unreadBytes_;
+    portEXIT_CRITICAL(&overflowMux_);
+    return us-int64_t(queued/SOC_ADC_DIGI_RESULT_BYTES)*(1000000/SAMPLE_HZ);
+  }
+  esp_err_t startAdc() {
+    unreadBytes_=0; // stopped and flushed, before the first completion interrupt
+    return adc_continuous_start(adc_);
+  }
   static bool IRAM_ATTR overflow(adc_continuous_handle_t,const adc_continuous_evt_data_t *,void *self) {
     auto &owner=*static_cast<StickS3Acquisition *>(self);
     portENTER_CRITICAL_ISR(&owner.overflowMux_);++owner.overflows_;portEXIT_CRITICAL_ISR(&owner.overflowMux_);
@@ -323,9 +347,9 @@ private:
     config.sample_freq_hz=SAMPLE_HZ;config.conv_mode=ADC_CONV_SINGLE_UNIT_1;
     config.format=ADC_DIGI_OUTPUT_FORMAT_TYPE2;config.pattern_num=1;config.adc_pattern=&pattern;
     if(error_==ESP_OK)error_=adc_continuous_config(adc_,&config);
-    adc_continuous_evt_cbs_t callbacks={};callbacks.on_pool_ovf=overflow;
+    adc_continuous_evt_cbs_t callbacks={};callbacks.on_pool_ovf=overflow;callbacks.on_conv_done=frameDone;
     if(error_==ESP_OK)error_=adc_continuous_register_event_callbacks(adc_,&callbacks,this);
-    if(error_==ESP_OK)error_=adc_continuous_start(adc_);
+    if(error_==ESP_OK)error_=startAdc();
     ready_=error_==ESP_OK;
     if(ready_)retime();
     if(!ready_)closeAdc();
@@ -335,7 +359,7 @@ private:
     discontinuity(true);closeAdc();
     const bool ok=initAdc();retryAt_=esp_timer_get_time()+1000000;return ok;
   }
-  void process(const uint8_t *buffer,uint32_t bytes) {
+  void process(const uint8_t *buffer,uint32_t bytes,int64_t frameEndUs) {
     {const uint32_t bits=startFloor_.load(std::memory_order_relaxed);std::memcpy(&detector_.startFloor,&bits,4);}
     // Reject malformed/foreign frames as sample loss, rather than silently
     // compressing timestamps by skipping samples and inventing faster RPM.
@@ -353,7 +377,7 @@ private:
     // Test builds may replace the values of this real DMA frame (cadence kept).
     auto &hilValues=hilValues_;
     const bool hil=bytes<=sizeof(hilValues)/sizeof(hilValues[0])*SOC_ADC_DIGI_RESULT_BYTES &&
-      Hil::optical().fill(hilValues,bytes/SOC_ADC_DIGI_RESULT_BYTES,lastRead_);
+      Hil::optical().fill(hilValues,bytes/SOC_ADC_DIGI_RESULT_BYTES,frameEndUs);
 #endif
     for(uint32_t i=0;i<bytes;i+=SOC_ADC_DIGI_RESULT_BYTES) {
       const uint16_t value=
@@ -371,10 +395,10 @@ private:
     // preserving event times across later flash/export gaps. Alignment is
     // approximate at DMA-frame/IMU-poll resolution, not a hardware sync pulse.
     if(detector_.attempts!=attempts && detector_.nowUs>=detector_.burstStartUs)
-      burstStartHostUs_=uint64_t(lastRead_)-(detector_.nowUs-detector_.burstStartUs);
+      burstStartHostUs_=uint64_t(frameEndUs)-(detector_.nowUs-detector_.burstStartUs);
     if(detector_.resultRevision!=revision && (detector_.ended==AnalogTachometer::End::Slowdown || detector_.ended==AnalogTachometer::End::Gap) &&
        detector_.nowUs>=detector_.burstEndUs) {
-      burstEndHostUs_=uint64_t(lastRead_)-(detector_.nowUs-detector_.burstEndUs);burstEndRevision_=detector_.resultRevision;
+      burstEndHostUs_=uint64_t(frameEndUs)-(detector_.nowUs-detector_.burstEndUs);burstEndRevision_=detector_.resultRevision;
     }
     if(detector_.resultRevision!=revision && detector_.resultValid && !hidingLatest_) {
       portENTER_CRITICAL(&curveMux_);curve_=detector_.curve;curveRevision_=detector_.resultRevision-hidden_;portEXIT_CRITICAL(&curveMux_);
@@ -445,7 +469,7 @@ private:
         if(!suspended_ || !adc_){ok=false;break;}
         suspended_=idlePaused_=checkpoint_=false;discontinuity();
         error_=adc_continuous_flush_pool(adc_);
-        if(error_==ESP_OK)error_=adc_continuous_start(adc_);
+        if(error_==ESP_OK)error_=startAdc();
         ready_=error_==ESP_OK;ok=ready_;seenOverflows_=overflowCount();
         if(ready_)retime();
         break;
@@ -466,7 +490,7 @@ private:
         ring_.discontinuity();checkpointResult_.restore(detector_,uint64_t(esp_timer_get_time()-checkpointAt_));
         takeMarks();resetWindow();
         error_=adc_continuous_flush_pool(adc_);
-        if(error_==ESP_OK)error_=adc_continuous_start(adc_);
+        if(error_==ESP_OK)error_=startAdc();
         ready_=error_==ESP_OK;ok=ready_;seenOverflows_=overflowCount();
         if(ready_)retime();
         break;
@@ -500,7 +524,8 @@ private:
     s.last=last_;s.mean=mean_;s.rate=idlePaused_?0:rate_;s.minimum=displayMin_;s.maximum=displayMax_;
     s.processingPercent=idlePaused_?0:processingPercent_;s.overflows=overflowCount();s.readErrors=readErrors_;s.stalls=stalls_;s.retimes=retimes_;
     s.invalidFrames=invalidFrames_;s.lostEvents=lostEvents_;s.maxBatchUs=maxBatchUs_;
-    s.maxReadGapUs=maxReadGapUs_;s.stackFree=uxTaskGetStackHighWaterMark(nullptr);
+    s.maxReadGapUs=maxReadGapUs_;s.stackFree=stackFree_;
+    if(now>=nextStackScan_){s.stackFree=stackFree_=uxTaskGetStackHighWaterMark(nullptr);nextStackScan_=now+1000000;}
     s.estimator=estimator_;s.sensorProfile=sensorProfile_;
     s.resultRpm=detector_.resultValid?RpmEstimator::select(estimator_,detector_.sustainedPeakRpm,detector_.singlePeakRpm):0;
     s.valid=detector_.resultValid && s.resultRpm>0;
@@ -527,16 +552,28 @@ private:
     for(;;) {
       Command c;
       bool commanded=false;
-      while(xQueueReceive(commands_,&c,0)==pdTRUE){command(c);commanded=true;}
+      // A stopped owner wakes only for commands or to retry a queued result.
+      const TickType_t wait=!suspended_?0:heldCount_?pdMS_TO_TICKS(10):portMAX_DELAY;
+      if(xQueueReceive(commands_,&c,wait)==pdTRUE) {
+        do {command(c);commanded=true;} while(xQueueReceive(commands_,&c,0)==pdTRUE);
+      }
       // Silence counts from the latest start or command, not from before a stop.
       if(commanded)lastFrame=esp_timer_get_time();
       if(!ready_) {
         if(!suspended_ && esp_timer_get_time()>=retryAt_)recover();
-        publish();vTaskDelay(pdMS_TO_TICKS(10));lastFrame=esp_timer_get_time();continue;
+        publish();if(!suspended_)vTaskDelay(pdMS_TO_TICKS(10));
+        lastFrame=esp_timer_get_time();continue;
       }
       if(overflowCount()!=seenOverflows_){recover();publish(true);continue;}
       uint32_t bytes=0;
+#if LAUNCHLAB_HIL
+      const auto backlog=Hil::adcBacklogAt.load();
+      if(backlog && esp_timer_get_time()>=backlog && Hil::adcBacklogAt.exchange(0)){
+        vTaskDelay(pdMS_TO_TICKS(65));++Hil::adcBacklogs;
+      }
+#endif
       error_=adc_continuous_read(adc_,buffer,sizeof(buffer),&bytes,10);
+      const int64_t frameEndUs=error_==ESP_OK?readEnd(bytes):0;
 #if LAUNCHLAB_HIL
       if(error_==ESP_OK && esp_timer_get_time()<Hil::adcSilentUntil.load())error_=ESP_ERR_TIMEOUT;
 #endif
@@ -550,7 +587,7 @@ private:
       if(overflowCount()!=seenOverflows_){recover();publish(true);continue;}
       const int64_t now=esp_timer_get_time();
       if(lastRead_)maxReadGapUs_=std::max(maxReadGapUs_,uint32_t(now-lastRead_));
-      lastRead_=now;process(buffer,bytes);
+      lastRead_=now;process(buffer,bytes,frameEndUs);
       if(overflowCount()!=seenOverflows_){recover();publish(true);continue;}
       const int64_t elapsed=esp_timer_get_time()-windowStart_;
       if(elapsed>=500000) {

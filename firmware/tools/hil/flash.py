@@ -19,9 +19,12 @@ cannot identify (port_guard.py; --owner-ok MAC, --unknown-unit-ok).
   python3 firmware/tools/hil/flash.py --esptool ESPTOOL --port /dev/cu.usbmodemNNN [--readback] IMAGE
 """
 import argparse
+from functools import partial
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -42,6 +45,7 @@ class FlashError(RuntimeError):
 
 
 NO_DATA = 'No serial data received'
+CHIP_IDENTIFIED = re.compile(r'Connected to ESP|Chip is ESP|Chip type:\s+ESP')
 
 
 def esptool(tool, port, *args, run=subprocess.run, reenumerate=usb_reenumerate.reenumerate, after='watchdog_reset'):
@@ -64,7 +68,39 @@ def esptool(tool, port, *args, run=subprocess.run, reenumerate=usb_reenumerate.r
     return out.returncode, text
 
 
-def install(tool, port, image, offset=APP_OFFSET, run=subprocess.run, settle=6.0, readback=False):
+def readback_command(timing, command, capture_output, text):
+    # Time from invoking this attempt to chip identification. Buffered CLI output
+    # would make the connection look as long as the whole transfer.
+    start = time.monotonic()
+    timing['readback_connect_seconds'] = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=text,
+                          env=dict(os.environ, PYTHONUNBUFFERED='1')) as proc:
+        lines = []
+        for line in proc.stdout:
+            if timing['readback_connect_seconds'] is None and CHIP_IDENTIFIED.search(line):
+                timing['readback_connect_seconds'] = round(time.monotonic() - start, 3)
+            lines.append(line)
+        return subprocess.CompletedProcess(command, proc.wait(), ''.join(lines), '')
+
+
+def readback_details(text):
+    version = re.search(r'esptool(?:\.py)? v(\S+)', text)
+    loader = [line.strip() for line in text.splitlines() if re.search(r'\bstub\b|ROM (?:boot)?loader', line, re.I)]
+    stub = re.search(r'stub(?: flasher)? (?:is (?:already )?)?running', text, re.I)
+    payload = re.search(r'\bRead [\d,]+ bytes[^\n]*? in ([\d.]+) seconds?', text, re.I)
+    # A ROM read can have no loader banner. Only infer it from an identified
+    # chip and completed read, never from a missing or unrecognized transcript.
+    mode = 'unknown'
+    if stub:
+        mode = 'stub'
+    elif CHIP_IDENTIFIED.search(text) and payload and (not loader or re.search(r'using (?:the )?ROM', text, re.I)):
+        mode = 'ROM'
+    return {'esptool_version': version[1] if version else None, 'readback_loader': mode,
+            'readback_loader_output': loader,
+            'readback_payload_seconds': float(payload[1]) if payload else None}
+
+
+def install(tool, port, image, offset=APP_OFFSET, run=None, settle=6.0, readback=False):
     """write-flash then verify-flash `image` at `offset` (and read-flash it back if `readback`);
     the record of each, or FlashError."""
     image = Path(image)
@@ -73,14 +109,14 @@ def install(tool, port, image, offset=APP_OFFSET, run=subprocess.run, settle=6.0
               'md5': hashlib.md5(data).hexdigest(), 'offset': offset, 'port': port}
     start = time.monotonic()
     status, text = esptool(tool, port, 'write-flash', '--flash-mode', 'keep', '--flash-size', 'keep', offset,
-                           str(image), run=run)
+                           str(image), run=run or subprocess.run)
     if status or WRITTEN not in text:
         raise FlashError(f'write-flash of {image.name} on {port} failed:\n{text[-2000:]}')
     record['write_seconds'] = round(time.monotonic() - start, 1)
     record['write_hash_verified'] = True
     start = time.monotonic()
     status, text = esptool(tool, port, 'verify-flash', '--flash-mode', 'keep', '--flash-size', 'keep', offset,
-                           str(image), run=run)
+                           str(image), run=run or subprocess.run)
     if status or VERIFIED not in text:
         raise FlashError(f'verify-flash of {image.name} on {port} failed:\n{text[-2000:]}')
     record['verify_seconds'] = round(time.monotonic() - start, 1)
@@ -89,7 +125,9 @@ def install(tool, port, image, offset=APP_OFFSET, run=subprocess.run, settle=6.0
         start = time.monotonic()
         with tempfile.TemporaryDirectory(prefix='launchlab-readback-') as directory:
             copy = Path(directory) / 'readback.bin'
-            status, text = esptool(tool, port, 'read-flash', offset, str(len(data)), str(copy), run=run)
+            record['readback_connect_seconds'] = None
+            status, text = esptool(tool, port, 'read-flash', offset, str(len(data)), str(copy),
+                                   run=run or partial(readback_command, record))
             back = copy.read_bytes() if copy.exists() else b''
         if status:
             raise FlashError(f'read-flash of {image.name} on {port} failed:\n{text[-2000:]}')
@@ -98,6 +136,7 @@ def install(tool, port, image, offset=APP_OFFSET, run=subprocess.run, settle=6.0
             raise FlashError(f'read-flash of {image.name} on {port}: {len(back)} bytes read back, '
                              f'the first difference at byte {differ}')
         record['readback_seconds'] = round(time.monotonic() - start, 1)
+        record.update(readback_details(text))
         record['readback'] = 'exact'
     time.sleep(settle)  # the app boots after the watchdog reset
     return record

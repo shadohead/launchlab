@@ -4,6 +4,8 @@
 #include <cstdint>
 #include "mic_rpm.h"
 #include "early_spin.h"
+#include "audio_finish_features.h"
+#include "stamina_finish.h"
 
 // The spin heard since a launch, as the Mic RPM page plots it (mic_view_ui.h):
 // slots 0.1 s apart from the end of the pull, a locked spin filling every
@@ -66,9 +68,14 @@ private:
 // beside it in StoredTrace, so an empty one costs almost nothing.
 class Trace {
 public:
-  constexpr explicit Trace(uint16_t *slots=nullptr,unsigned capacity=MAX_READINGS,uint16_t *rejected=nullptr,uint8_t *recovery=nullptr,uint8_t *pitchConfidence=nullptr):recovery_(recovery),pitchConfidence_(pitchConfidence),rpm_(slots),rejected_(rejected),capacity_(capacity){}
+  // The live forecast's running sums over this trace (analysis_result_service.h),
+  // reset with it. Kept outside the Trace like the slots, so a Trace holds no
+  // mutable state: AnalysisUI's empty stand-in stays a constant in flash
+  // instead of 608 bytes of static internal RAM (0.22.1).
+  struct ForecastHistory {StaminaFinish::Counts stamina;AudioFinish::RpmHistory audio;};
+  constexpr explicit Trace(uint16_t *slots=nullptr,unsigned capacity=MAX_READINGS,uint16_t *rejected=nullptr,uint8_t *recovery=nullptr,uint8_t *pitchConfidence=nullptr,ForecastHistory *history=nullptr):history_(history),recovery_(recovery),pitchConfidence_(pitchConfidence),rpm_(slots),rejected_(rejected),capacity_(capacity){}
   unsigned capacity()const{return capacity_;}
-  void clear(){earlyReadings_=skippedMs_=lostFrames_=0;std::fill(std::begin(reasons_),std::end(reasons_),0);if(recovery_)std::memset(recovery_,0,(capacity_+7)/8);if(pitchConfidence_)std::memset(pitchConfidence_,0,capacity_);launch_=0;count_=heard_=first_=last_=rawCount_=0;peak_=optical_=rejectedPeak_=0;started_=ended_=frozen_=false;reason_=MicRpm::Reason::Quiet;}
+  void clear(){if(history_)*history_={};earlyReadings_=skippedMs_=lostFrames_=0;std::fill(std::begin(reasons_),std::end(reasons_),0);if(recovery_)std::memset(recovery_,0,(capacity_+7)/8);if(pitchConfidence_)std::memset(pitchConfidence_,0,capacity_);launch_=0;count_=heard_=first_=last_=rawCount_=0;peak_=optical_=rejectedPeak_=0;started_=ended_=frozen_=false;reason_=MicRpm::Reason::Quiet;}
   // `opticalRpm`: the launch's peak, 0 when the optical reading was invalid.
   void begin(uint32_t launch,float opticalRpm=0){clear();launch_=launch;optical_=uint16_t(std::lround(std::min(opticalRpm,65535.f)));started_=true;}
   // Steps of an older launch and repeats are ignored; a lost step reads as no reading.
@@ -99,6 +106,7 @@ public:
     // Endpoint samples cannot also serve as pre-stop RPM observations.
     while(count_ && uint32_t(std::lround(seconds(count_-1)*1000))>=endMs)--count_;
     if(count_==before)return;
+    if(history_)*history_={};
     heard_=rawCount_=earlyReadings_=first_=last_=0;peak_=rejectedPeak_=0;
     for(unsigned i=0;i<count_;++i){
       if(rawRpm(i)){
@@ -121,6 +129,8 @@ public:
   unsigned skippedMs()const{return skippedMs_;}
   unsigned lostFrames()const{return lostFrames_;}
   unsigned reasonCount(unsigned i)const{return reasons_[i];}
+  // Null when the owner gave none: the forecast then recomputes its sums.
+  ForecastHistory *forecastHistory()const{return history_;}
   unsigned rawCount()const{return rejected_?rawCount_:heard_;}
   unsigned heard()const{return heard_;}
   uint16_t rpm(unsigned i)const{return rpm_[i];}
@@ -139,6 +149,7 @@ public:
   // The change from the first reading to the latest, in percent.
   float changePercent()const{return heard_?100*(float(latestRpm())-float(firstRpm()))/float(firstRpm()):0;}
 private:
+  ForecastHistory *history_;
   uint8_t *recovery_;
   uint8_t *pitchConfidence_;
   unsigned earlyReadings_=0,skippedMs_=0,lostFrames_=0;uint16_t reasons_[MicRpm::REASONS]={};

@@ -20,6 +20,9 @@ namespace Hil {
 // frame it reads, as a DMA that stopped with its interrupt held off past the
 // ring delivers none: reads find nothing and nothing reports an overflow.
 inline std::atomic<int64_t> adcSilentUntil{0};
+// Optional !pull backlog: hold the reader once while DMA continues converting.
+inline std::atomic<int64_t> adcBacklogAt{0};
+inline std::atomic<uint32_t> adcBacklogs{0};
 // The inactivity power-off (standby) only when a scenario allows it (!sleepok
 // 1): a rig whose USB link dropped after a reboot would otherwise sleep after
 // the timeout and stay unreachable until someone shakes it.
@@ -29,6 +32,11 @@ inline std::atomic<bool> allowSleep{false};
 // before PM1's power-off and deep sleep, reporting the wake state it set up.
 // The unit never sleeps, so a rig is never left needing the side key.
 inline std::atomic<bool> sleepDry{false};
+inline bool refuseCapture=false,refuseVinUnmask=false;
+inline unsigned refuseOff=0;
+// Consume a one-shot marker at the next soft reboot, before creating the ADC task.
+RTC_NOINIT_ATTR inline uint32_t skipOwner;
+inline constexpr uint32_t SKIP_OWNER=0x4f464631;
 // Shared start of a scripted pull (host clock, us). 0 = no pull scheduled.
 inline std::atomic<int64_t> pullStartUs{0};
 inline std::atomic<uint32_t> pullCount{0};
@@ -102,7 +110,7 @@ public:
     if(start!=activeStart_){activeStart_=start;phase_=0;cursorValid_=false;}
     if(resync){cursorValid_=false;++resyncs_;}
     if(!cursorValid_ && start) {
-      // The batch's last sample was converted about when it was read.
+      // The owner's sample clock dates the end of this batch.
       cursor_=(readUs-start)*int64_t(SAMPLE_HZ)/1000000-int64_t(n);cursorValid_=true;
     }
     const int64_t first=start && cursorValid_?cursor_:-1;

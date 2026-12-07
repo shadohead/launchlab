@@ -23,6 +23,9 @@ def function(text, signature):
             return text[start:cursor + 1]
     raise RuntimeError("Unbalanced production function")
 
+draw = function(source, "static bool draw(const Snapshot &s)")
+assert draw.count("view.fillScreen(colors.background)") == 1
+assert "if(!cacheAnalysis)view.fillScreen(colors.background)" in draw
 start = source.index("    const bool sessionNotice=")
 end = source.index("\n  }\n  if(!tournamentMode", start)
 main = source[start:end]
@@ -90,8 +93,59 @@ prefix += function(acquisition, "bool tooSlow() const")
 prefix += function(acquisition, "const char *statusName() const") + "\n};\n"
 prefix += function(source, "static void drawLiveLevel(")
 prefix += "\nstatic void drawMain(lgfx::LGFXBase &view,const Snapshot &s){const int cx=67;const Palette::Colors colors=ui();" + main + "\n}\n"
+# Run both display paths with a pull arriving after composition. Every bus
+# transaction needs two recorder marks and must finish its DMA before closing.
+prefix += r'''
+#include "frame_rows.h"
+static int pushes=0,marks=0;
+static bool stress=false,writing=false,boundary=false,queued=false;
+static uint8_t frameRotation=0;
+static int64_t effectReadUs=0;
+static struct {
+  Snapshot state;
+  Snapshot snapshot(){return state;}
+  void displayBoundary(bool on){assert(on!=boundary && !writing);boundary=on;++marks;}
+} acquisition;
+static struct {
+  struct {
+    void startWrite(){assert(boundary && !writing);writing=true;}
+    void endWrite(){assert(boundary && writing && !queued);writing=false;}
+    int getRotation(){return 0;}
+    void setClipRect(int,int,int,int){assert(writing);}
+    void clearClipRect(){assert(writing && !queued);}
+    void waitDMA(){assert(writing && queued);queued=false;}
+  } Display;
+} M5;
+static struct {
+  uint32_t pixels[8]={};
+  void *getBuffer(){return pixels;}
+  int width(){return 4;}int height(){return 4;}
+  void pushSprite(int,int){assert(boundary && writing);queued=true;++pushes;}
+} screen;
+namespace PowerSavers {static struct {bool changedRowsOnly=true;}settings;}
+static FrameRows frameRows;
+static bool present(bool screenReady,bool launchAfterComposition=false){
+'''
+prefix += draw[draw.index("  auto beginPush="):draw.index("  const bool cacheAnalysis=")]
+prefix += 'if(launchAfterComposition)acquisition.state.phase=AnalogTachometer::Phase::Launch;\n'
+prefix += draw[draw.index("  if(screenReady) {", draw.index("// An internal canvas")):draw.index("  if(effectReadUs)")]
+prefix += 'return true;}\n'
+assert draw.index("frameRows.present(")<draw.index("bestEffect.presented(")<draw.index("bestEffect.takeCue()")
+for clock in ("editorEffect","bestEffect"):
+    prepared=draw.index(f"prepareEffect({clock}.effect())")
+    assert prepared<draw.index("effectStarted=esp_timer_get_time()",prepared)<draw.index("drawEffect(effect,",prepared)
 tests = r'''
 int main(){
+  uint32_t hashes[FrameRows::BYTES/sizeof(uint32_t)];frameRows.begin(hashes);
+  assert(!present(true,true) && !marks && !pushes && !present(false) && !marks);
+  acquisition.state.phase=AnalogTachometer::Phase::Ready;
+  assert(present(true) && marks==2 && pushes==1);
+  assert(present(true) && marks==2 && pushes==1);
+  screen.pixels[0]++;assert(!present(true,true) && marks==2 && pushes==1);
+  stress=true;assert(present(true) && marks==4 && pushes==2);
+  assert(present(false) && marks==6 && !boundary);
+  PowerSavers::settings.changedRowsOnly=false;stress=false;
+  assert(!present(true) && marks==6);
   unsigned cases=0;
   for(unsigned state=0;state<10;++state)for(unsigned rpm=0;rpm<3;++rpm)
   for(bool reversed:{false,true})for(unsigned palette=0;palette<Appearance::THEMES;++palette)

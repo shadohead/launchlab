@@ -37,7 +37,7 @@ navigation = navigation[:navigation.index("  if(previous==Controls::Page::Wipe")
 # Execute every production condition before the optical sleep guard. Reaching
 # the sentinel means Analysis no longer inhibits normal inactivity processing.
 auto_power = function("autoPowerOff")
-auto_power = auto_power[:auto_power.index("  const bool measuring=")] + "  ++sleepChecks;\n}\n"
+auto_power = auto_power[:auto_power.index("  if(micListener.holdsSleep")] + "  ++sleepChecks;\n}\n"
 
 # Side-key cleanup must run even when the microphone is already unavailable.
 # Its hardware shutdown tail is exercised by check_power_key_pipeline.py.
@@ -57,6 +57,7 @@ navigation_state += "\nstatic void syncNavigation(){++navigationSyncs;syncNaviga
 prefix = r'''
 #define LOOP_HELPER
 #include "analysis_mode.h"
+#include "mic_session.h"
 #include "audio_metadata_store.h"
 #include "mic_trace.h"
 #include "settings_save.h"
@@ -76,7 +77,7 @@ prefix = r'''
 constexpr unsigned MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
 static unsigned allocations=0,failAllocation=0;
 static void *heap_caps_malloc(size_t n,unsigned){
-  if(failAllocation && !--failAllocation)return nullptr;
+  if(failAllocation==UINT32_MAX || (failAllocation && !--failAllocation))return nullptr;
   void *p=std::malloc(n);if(p)++allocations;return p;
 }
 static void heap_caps_free(void *p){if(p){assert(allocations);--allocations;std::free(p);}}
@@ -90,7 +91,8 @@ static struct {std::string last;void println(const char *s){last=s;}template<cla
 static AnalysisMode::Session analysis;
 static SettingsSave settingsSave;
 static Controls::State controls;
-static InactivityTimer inactivity;
+static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static ShutdownSaveGuard shutdownSaves;
+static uint32_t lastShutdownTry=0;
 static bool dirty=false,saveError=false;
 static bool powerKeyRequested=true,wipeBlocked=false,motionPending=false;
 static uint32_t powerKeyRequestedAt=1000;
@@ -119,19 +121,26 @@ static struct Practice {
   void newSession(){++sessions;}
   unsigned size()const{return records;}
   bool accept(uint32_t,bool,float,uint32_t){++records;return true;}
-} practice,demoPractice;
+} practice;
+using PracticeHistory=Practice;
+namespace HistoryLog {template<class T> std::unique_ptr<T,decltype(&heap_caps_free)> scratch(){
+  void *p=heap_caps_malloc(sizeof(T),MALLOC_CAP_SPIRAM);return {p?new(p) T:nullptr,heap_caps_free};
+}}
+static std::unique_ptr<Practice,decltype(&heap_caps_free)> demoPractice(nullptr,heap_caps_free);
 static struct {void clear(){}} bestEffect;
 static struct {void clear(){}} launchFeedback;
 static struct {bool blocked=false;bool inhibited(uint32_t){return blocked;}} usbAwake;
 namespace DeviceBackup {constexpr unsigned LOADED_TEXT_BYTES=64;}
 static char *restoreText=nullptr;
 static unsigned restoreFinishes=0;
-static struct {unsigned starts=0;void start(char*,unsigned,unsigned){++starts;}} restoreRx;
+static struct {unsigned starts=0;void start(char *p,unsigned,unsigned){restoreText=p;++starts;}
+  void cancel(){heap_caps_free(restoreText);restoreText=nullptr;}} restoreRx;
 struct Snapshot {
   uint32_t launches=0;bool valid=true;float resultRpm=6000;
   uint64_t burstStartHostUs=0,burstEndHostUs=0;
   AnalogTachometer::Phase phase=AnalogTachometer::Phase::Ready;
 };
+static void pollUsbAwake(uint32_t,const Snapshot&,bool){}
 struct Microphone {
   uint16_t slots[3000]{},raw[3000]{};
   uint8_t recovery[375]{},confidence[3000]{};
@@ -175,16 +184,16 @@ static std::vector<uint8_t> bytes(const CalibrationPacket *p){
 static void reset(){
   while(firstCalibration){auto *p=firstCalibration;firstCalibration=p->next;p->~CalibrationPacket();heap_caps_free(p);}
   heap_caps_free(restoreText);restoreText=nullptr;restoreRx.starts=restoreFinishes=0;
-  latestCalibration=nullptr;assert(!allocations);failAllocation=0;
+  demoPractice.reset();latestCalibration=nullptr;assert(!allocations);failAllocation=0;
   analysis.clear();controls={};controls.page=Controls::Page::Analysis;
-  settingsSave={};inactivity={};inactivity.begin(1000);
+  settingsSave={};shutdownSaves={};inactivity={};inactivity.begin(1000);
   capturedAnalysisLaunch=lastCaptureTry=0;calibrationCapturePending=false;
   shadowLog.reset();micListener.reset();
   clockUs=1000000;dirty=saveError=false;navigationSyncs=sleepChecks=0;usbAwake.blocked=false;
   powerKeyRequested=true;wipeBlocked=motionPending=false;powerKeyRequestedAt=1000;
   demo=diagnostics=tournamentMode=false;historyPage=true;historyView=PracticeUI::View::Recent;
   restartChecks=0;BleLink::pending=false;BleLink::rejected=0;gestureA={};gestureB={};
-  practice={};demoPractice={};newSessionAt=historyOffset=0;Serial.last.clear();
+  practice={};newSessionAt=historyOffset=0;Serial.last.clear();
 }
 static Snapshot event(uint32_t number,bool valid=true,uint64_t release=1000000){
   return {number,valid,6000,release>=100000?release-100000:0,release};
@@ -286,12 +295,25 @@ int main(){
   assert(controls.page==Controls::Page::Main && !analysis.number() && packets()==1);
   reset();seed();failAllocation=1;powerKeyOff(millis(),event(1));
   assert(!sleepChecks && calibrationCapturePending && controls.page==Controls::Page::Analysis);
-  powerKeyOff(millis(),event(1));check(latestCalibration,1,20000,2);assert(sleepChecks==1);
+  clockUs+=1000000;powerKeyOff(millis(),event(1));check(latestCalibration,1,20000,2);assert(sleepChecks==1);
   reset();seed();failAllocation=1;auto previousPage=controls.page;
   navigate(controls.holdB(),previousPage);
   assert(controls.page==Controls::Page::Analysis && calibrationCapturePending && !packets());
   previousPage=controls.page;navigate(controls.holdB(),previousPage);
   check(latestCalibration,1,20000,2);assert(controls.page==Controls::Page::Main);
+
+  // Fail every allocation, starting well before shutdown. Only the request starts the grace period.
+  for(bool key:{false,true}){
+    reset();seed();assert(analysis.stop(clockUs));failAllocation=UINT32_MAX;assert(!captureStoppedCalibration());
+    const uint32_t first=UINT32_MAX-12000;
+    powerKeyRequestedAt=first;
+    for(uint32_t elapsed=0;elapsed<=MicSession::STOP_LIMIT_MS;elapsed+=1000){
+      const uint32_t now=first+elapsed;clockUs=uint64_t(now)*1000;inactivity.begin(now-60000);
+      if(key)powerKeyOff(now,event(1));else autoPowerOff(now,event(1));
+      if(elapsed<MicSession::STOP_LIMIT_MS)assert(!sleepChecks && controls.page==Controls::Page::Analysis && calibrationCapturePending);
+    }
+    assert(sleepChecks==1 && controls.page==Controls::Page::Main && shutdownSaves.captureLost && !calibrationCapturePending && !packets());
+  }
 
   // Delayed queue delivery cannot put readings at/after the endpoint into
   // the raw packet or the fit input it later supplies.
@@ -317,16 +339,20 @@ int main(){
   assert(analysis.running() && analysis.number()==1 && !packets() && navigationSyncs==1);
   assert(micListener.readings.rawCount()==3 && !demo && !diagnostics);
 
+  reset();failAllocation=1;previewHistory();
+  assert(!demo && !demoPractice && Serial.last=="HISTORY_DEMO error=out_of_memory");
+  previewHistory();assert(demo && demoPractice->size()==18*12);
+
   // USB t archives the active recording before showing synthetic history.
   // Failed capture must leave Analysis visible and must not create demo data.
   reset();seed();previewHistory();check(latestCalibration,1,20000,2);
   assert(!analysis.number() && controls.page==Controls::Page::Main && historyPage && demo);
-  assert(demoPractice.size()==18*12 && packets()==1);
+  assert(demoPractice->size()==18*12 && packets()==1);
   reset();seed();failAllocation=1;previewHistory();
   assert(calibrationCapturePending && controls.page==Controls::Page::Analysis && historyPage);
-  assert(!demo && !demoPractice.size() && !packets());
+  assert(!demo && !demoPractice && !packets());
   previewHistory();check(latestCalibration,1,20000,2);
-  assert(controls.page==Controls::Page::Main && demo && demoPractice.size()==18*12);
+  assert(controls.page==Controls::Page::Main && demo && demoPractice->size()==18*12);
 
   // Restore is refused both at receipt and immediately before application:
   // active recording, failed snapshot allocation, raw-only RAM packets, and
@@ -365,7 +391,7 @@ int main(){
 
 helpers = "\n".join(function(name) for name in (
     "observeForecastCheckpoint", "calibrationNeedsSave", "releaseSavedCalibrations", "captureStoppedCalibration",
-    "interruptAnalysis", "followAnalysisLaunch", "leaveMicPage", "newSession", "previewHistory", "startRestore"))
+    "interruptAnalysis", "followAnalysisLaunch", "leaveMicPage", "analysisHoldsShutdown", "newSession", "previewHistory", "startRestore"))
 
 with tempfile.TemporaryDirectory(prefix="analysis-lifecycle-") as directory:
     cpp = Path(directory) / "analysis_lifecycle.cpp"

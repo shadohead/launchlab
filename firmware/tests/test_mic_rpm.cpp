@@ -1,6 +1,7 @@
 #include "../LaunchLabMini/mic_rpm.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <vector>
 using namespace MicRpm;
@@ -13,7 +14,7 @@ static float noise() {
   return float(double(state)/4294967296.0*2-1);
 }
 struct Run {
-  std::unique_ptr<Space> space{new Space};
+  std::unique_ptr<Space> space{new Space{}};
   std::vector<Reading> readings;
   std::vector<float> times;
   void over(const std::vector<float> &samples) {
@@ -102,7 +103,7 @@ static void decimatorBands() {
 // forget a launch: the second run is the first run exactly.
 static void resetForgetsTheLast() {
   const auto data=spinDown();
-  std::unique_ptr<Space> space(new Space);
+  std::unique_ptr<Space> space(new Space{});
   Stream stream(space.get());
   const auto pass=[&]{std::vector<float> hz;Reading r;for(float v:data)if(stream.feed(v,r))hz.push_back(r.hz);return hz;};
   stream.reset();const auto first=pass();
@@ -123,7 +124,7 @@ static std::vector<float> heard(const Spin &spin) {
   return data;
 }
 struct Seeded {
-  std::unique_ptr<Space> space{new Space};
+  std::unique_ptr<Space> space{new Space{}};
   std::vector<Reading> readings;
   std::vector<float> times;
   unsigned valid=0;
@@ -299,7 +300,7 @@ static void fastLogIsCloseEnough() {
 static void pcmAndFloatMatch() {
   const auto data=heard({110,3,3});
   std::vector<int16_t> pcm;for(float v:data)pcm.push_back(int16_t(std::lround(std::min(std::max(v,-1.f),0.99f)*32768)));
-  std::unique_ptr<Space> a(new Space),b(new Space);
+  std::unique_ptr<Space> a(new Space{}),b(new Space{});
   Stream one(a.get()),many(b.get());one.reset(6900);many.reset(6900);
   std::vector<float> fed,block;Reading r;
   for(int16_t v:pcm)if(one.feed(float(v)*(1.f/32768),r))fed.push_back(r.hz);
@@ -313,7 +314,7 @@ static void aTapeReplaysTheReadings() {
   std::vector<int16_t> pcm;for(float v:data)pcm.push_back(int16_t(std::lround(std::min(std::max(v,-1.f),0.99f)*32768)));
   std::vector<int16_t> kept(TRACK_HZ*8);
   Tape tape;tape.samples=kept.data();tape.capacity=uint32_t(kept.size());
-  std::unique_ptr<Space> a(new Space),b(new Space);
+  std::unique_ptr<Space> a(new Space{}),b(new Space{});
   Stream live(a.get()),replay(b.get());live.reset(6900);replay.reset(6900);live.record(&tape);
   std::vector<Reading> heardLive,heardAgain;Reading r;
   for(int16_t v:pcm)if(live.feed(float(v)*(1.f/32768),r))heardLive.push_back(r);
@@ -330,6 +331,21 @@ static void aTapeReplaysTheReadings() {
   const uint64_t before=tape.written;live.skip(CAPTURE_HZ);
   assert(tape.written==before+TRACK_HZ && kept[before%tape.capacity]==0);
 }
+// The device's Space is uninitialized PSRAM: a stale contrast tag that equals
+// an early frame number must not hand back whatever that bin held.
+static void staleContrastTagsAreNotReused() {
+  const auto data=heard({110,3,6});
+  std::unique_ptr<Space> clean(new Space{}),stale(new Space);
+  std::memset(static_cast<void *>(stale.get()),0x7f,sizeof(Space));
+  for(unsigned i=0;i<MAX_FFT/2+1;++i)stale->worked[i]=uint16_t(1+i%8);
+  Stream a(clean.get()),b(stale.get());a.reset(6900);b.reset(6900);
+  Reading ra,rb;unsigned readings=0,valid=0;
+  for(float v:data) {
+    const bool fa=a.feed(v,ra),fb=b.feed(v,rb);assert(fa==fb);
+    if(fa){assert(ra.valid==rb.valid && ra.reason==rb.reason && ra.search==rb.search && ra.hz==rb.hz);++readings;valid+=ra.valid;}
+  }
+  assert(readings>20 && valid>10);
+}
 static void summaryKeepsTheFirstAccepted() {
   Summary s;
   Reading a;a.reason=Reason::BroadbandNoise;s.add(a);
@@ -342,12 +358,27 @@ static void summaryKeepsTheFirstAccepted() {
   assert(s.withheld[unsigned(Reason::BroadbandNoise)]==1 && s.withheld[unsigned(Reason::Acquiring)]==1);
   Summary none;assert(none.firstHz()==0 && none.settledHz()==0);
 }
+static void spectrumWork() {
+  auto space=std::make_unique<Space>();Tracker tracker(space.get());
+  float samples[WINDOW]={};
+  std::fill_n(space->work,MAX_FFT,17.f);
+  assert(tracker.analyze(samples).reason==Reason::Quiet && space->work[WINDOW]==17.f);
+  for(unsigned i=0;i<WINDOW;++i)samples[i]=float(.2*std::sin(2*M_PI*110*i/TRACK_HZ));
+  const auto r=tracker.analyze(samples);
+  const float df=float(TRACK_HZ)/MAX_FFT;
+  float logs=0,power=0;unsigned count=0;
+  for(unsigned i=unsigned(std::ceil(FLAT_LOW_HZ/df));i<unsigned(std::floor(FLAT_HIGH_HZ/df));++i){
+    logs+=log2Fast(space->power[i]+1e-18f);power+=space->power[i];++count;
+  }
+  assert(r.flatness==std::exp(logs/float(count)*float(M_LN2))/(power/float(count)+1e-18f));
+}
 int main() {
+  spectrumWork();
   trackedSpinDown();silenceAndToneAreNotMeasurements();clippingIsWithheld();dominantThirdHarmonic();
   decimatorBands();resetForgetsTheLast();summaryKeepsTheFirstAccepted();
   opticalSeedsTheSearch();readingsSpreadOutOnceLocked();cyclesPerTurnComeFromOptical();aSpinKeepsItsCycles();aToneAboveThePriorIsNotTheSpin();
   aWrongPriorFallsBackToTheFullSearch();anUpperHarmonicUnderThePriorIsNotTheSpin();noPriorSearchesEverything();noReadingBeatsTheOpticalPeak();
   aWindowWithNothingInItCostsNothing();aBurstDoesNotLoseTheSpin();
-  aQuietSpinIsNotNoise();aSpinIsTrustedAgainBetweenImpacts();aSpinNeverSpeedsUpToAToneAboveIt();fastLogIsCloseEnough();pcmAndFloatMatch();aTapeReplaysTheReadings();
+  aQuietSpinIsNotNoise();aSpinIsTrustedAgainBetweenImpacts();aSpinNeverSpeedsUpToAToneAboveIt();fastLogIsCloseEnough();pcmAndFloatMatch();aTapeReplaysTheReadings();staleContrastTagsAreNotReused();
   std::puts("mic_rpm tests passed");
 }

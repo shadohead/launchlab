@@ -66,6 +66,9 @@ static struct {bool running=false,stuck=false;uint32_t stopAt=0;bool off()const{
   void dump(){}void askBench(){}void armTape(){}void sendTape(){}void launch(uint32_t,bool,float,uint64_t,uint64_t){}}micListener;
 template<class E> static void followAnalysisLaunch(const E &e){micListener.launch(e.launches,e.valid,e.resultRpm,e.burstStartHostUs,e.burstEndHostUs);}  // Analysis closed
 static uint32_t millis();
+#include "dark_display.h"
+static DarkDisplay darkDisplay;
+static bool analysisHoldsShutdown(uint32_t,uint32_t){return false;}
 static unsigned micPageLeaves=0;static void leaveMicPage(){++micPageLeaves;if(!micListener.stuck)micListener.running=false;else if(!micListener.stopAt)micListener.stopAt=millis();}
 static uint64_t clockUs=1000000;
 static uint32_t millis(){return uint32_t(clockUs/1000);}
@@ -205,10 +208,15 @@ int main(){
   // Shake to wake Off: counted, never armed either way.
   reset();shakeToWake=false;inactivity.begin(1000,true);at(31000);off();
   assert(shakeWake.sleeps==1 && shakeWake.keyOnly && !shakeWake.arms && unusedWakes==1);shakeToWake=true;
-  // An NVS that refuses the count never holds the sleep.
-  reset();unusedWakes=1;prefs.full=true;inactivity.begin(1000,true);at(31000);off();
-  assert(shakeWake.sleeps==1 && !shakeWake.keyOnly && unusedWakes==1);
-  assert(Serial.lines.find("POWER_OFF_NOTICE unused_wakes_save_failed\n")!=std::string::npos);
+  // A refused advance reappears unchanged at every boot. Only a key-only sleep breaks that cycle.
+  for(unsigned stored:{0u,1u})for(unsigned boot=0;boot<4;++boot) {
+    reset();unusedWakes=prefs.values["idle_wakes"]=stored;prefs.full=true;inactivity.begin(1000,true);at(31000);off();
+    assert(shakeWake.sleeps==1 && shakeWake.keyOnly && !shakeWake.arms);
+    assert(unusedWakes==stored && prefs.values["idle_wakes"]==stored);
+    assert(Serial.lines.find("POWER_OFF_NOTICE unused_wakes_save_failed\n")!=std::string::npos);
+  }
+  reset();unusedWakes=2;prefs.full=true;inactivity.begin(1000,false);at(61000);off();
+  assert(shakeWake.sleeps==1 && shakeWake.keyOnly && !shakeWake.arms && unusedWakes==2);
   unusedWakes=0;
   std::cout<<"PASS: three unused shake wakes in a row sleep for the side key alone; use starts the count again; a refused count never holds the sleep\n";
   // A timeout on the Mic RPM page leaves it and sleeps once the mic has stopped.

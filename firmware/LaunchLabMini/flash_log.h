@@ -72,6 +72,17 @@ struct Superblock {
   const Region *find(uint16_t kind)const{for(unsigned i=0;i<count;++i)if(regions[i].kind==kind)return &regions[i];return nullptr;}
 };
 
+// copy==2 means both reads succeeded but neither copy decoded.
+template<class Flash> bool readSuperblock(Flash &flash,Superblock &best,unsigned &copy) {
+  copy=2;
+  for(unsigned i=0;i<2;++i) {
+    Superblock::Image b;Superblock s;
+    if(!flash.read(SUPER_OFFSET[i],b.data(),b.size()))return false;
+    if(s.decode(b.data()) && (copy==2 || int32_t(s.sequence-best.sequence)>0)){best=s;copy=i;}
+  }
+  return true;
+}
+
 // The 0.18 table: the history log only; the rest reads as free.
 inline Superblock historyLayout(uint32_t sequence) {
   Superblock s;s.sequence=sequence;s.count=1;s.regions[0]={History,0,HISTORY_OFFSET,HISTORY_BYTES};return s;
@@ -111,15 +122,10 @@ public:
   // alone and the log stays closed (Unsupported).
   Open open(Flash &flash) {
     flash_=&flash;open_=false;
-    FlashLayout::Superblock best;bool found=false;unsigned bestCopy=0;
-    for(unsigned i=0;i<2;++i) {
-      typename FlashLayout::Superblock::Image b;FlashLayout::Superblock s;
-      if(!flash.read(FlashLayout::SUPER_OFFSET[i],b.data(),b.size()) || !s.decode(b.data()))continue;
-      if(!found || int32_t(s.sequence-best.sequence)>0){best=s;found=true;bestCopy=i;}
-    }
-    (void)bestCopy;
+    FlashLayout::Superblock best;unsigned copy;
+    if(!FlashLayout::readSuperblock(flash,best,copy))return Open::Failed;
     Open result=Open::Ready;
-    if(!found) {
+    if(copy==2) {
       for(uint32_t at:FlashLayout::SUPER_OFFSET)if(!flash.erase(at,SECTOR))return Open::Failed;
       if(!flash.erase(FlashLayout::HISTORY_OFFSET,FlashLayout::HISTORY_BYTES))return Open::Failed;
       for(uint32_t at=FlashLayout::HISTORY_OFFSET;at<FlashLayout::HISTORY_OFFSET+FlashLayout::HISTORY_BYTES;at+=SECTOR)

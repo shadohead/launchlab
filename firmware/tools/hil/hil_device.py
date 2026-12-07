@@ -108,6 +108,7 @@ class Device:
         self.log = open(log_path, 'a', buffering=1) if log_path else None
         self.echo = echo  # optional callable(line) for live output
         self.port = None
+        self.read_delay = 0.0
         self.disconnects = 0
         self.usb_location = None
         self.reenumerations = 0
@@ -208,7 +209,9 @@ class Device:
         binary = None  # (width, height, remaining bytes, collected)
         while not self._stop:
             try:
-                chunk = self.port.read(65536)
+                if self.read_delay:
+                    time.sleep(self.read_delay)
+                chunk = self.port.read(min(512 if self.read_delay else 65536, self.port.in_waiting or 1))
             except (serial.SerialException, OSError, TypeError, AttributeError):
                 self.disconnects += 1
                 self._record(f'HOST_DISCONNECT n={self.disconnects}')

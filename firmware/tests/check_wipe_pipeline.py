@@ -44,6 +44,7 @@ static AnalysisMode::Session analysis;
 #include "usb_command_guard.h"
 #include "accel_range.h"
 #include "wipe_confirmation.h"
+#include "celebration_pacing.h"
 #include "device_wipe.h"
 #include "analog_tachometer.h"
 #include "display_orientation.h"
@@ -67,6 +68,8 @@ static bool battlesOn=true;static uint8_t battleMatchTo=4;
 static Training::Progress trainingProgress;static Training::Window trainingWindow;static uint32_t trainingBelowMin=0;static bool drawnDrillReady=false;
 static Appearance::Bests personalBests;static uint8_t minRpmSteps=MinRpm::DEFAULT_STEPS;static uint64_t motionEnd=0;
 namespace Battle {enum class Button:uint8_t {A,B,HoldB};static constexpr uint8_t MATCH_SHORT=4,MATCH_LONG=7;}
+namespace Battle {struct Session {enum class View {None,Versus};};}
+static struct {Battle::Session::View view(){return Battle::Session::View::None;}}battle;
 namespace BattleFeed {static bool cardShown(){return false;}static bool press(Battle::Button){return false;}
 template<class S>static void tick(uint32_t,const S &){}}
 #include "Button_Class.hpp"
@@ -102,14 +105,17 @@ struct SerialFake {
 // USB output is drained (never Serial.flush(), which discards it): usb_tx.h.
 namespace UsbTx {inline unsigned drains=0,keeps=0;inline bool drain(uint32_t){++drains;return true;}inline void keepMoving(){++keeps;}}
 struct {void restart(){++restarts;}}ESP;
+struct FaultPM1 {bool powerOff();};
+namespace m5 {enum class board_t {board_M5StickS3,other};}
 struct M5Fake {
+  m5::board_t board=m5::board_t::other;auto getBoard()const{return board;}
   m5::Button_Class BtnA,BtnB;bool rawA=false,rawB=false;unsigned updates=0;
   void update(){++updates;BtnA.setRawState(millis(),rawA);BtnB.setRawState(millis(),rawB);}
   struct {unsigned rotation=0,brightness=0;bool asleep=false;void setRotation(unsigned n){rotation=n;}void setBrightness(unsigned n){brightness=n;}
     unsigned getBrightness()const{return brightness;}void setTextSize(unsigned){}void sleep(){asleep=true;}void wakeup(){asleep=false;} }Display;
-  struct {void setExtOutput(bool){normal();}}Power;
+  struct {FaultPM1 M5pm1;void setExtOutput(bool){normal();}}Power;
 }M5;
-struct IdleFake {template<class F>bool run(F fn){return fn();}};
+struct IdleFake {bool masked(unsigned,unsigned,unsigned){return true;}template<class F>bool run(F fn){return fn();}};
 static IdleFake &pm1Idle(){static IdleFake idle;return idle;}
 struct {bool available=true;bool lock(){return available;}void unlock(){}bool quiet(uint32_t){return true;}}imuAcquisition;
 static Controls::State controls;static Controls::Gesture gestureA,gestureB;
@@ -117,6 +123,8 @@ static Controls::State controls;static Controls::Gesture gestureA,gestureB;
 static struct {void freezeTrace(){} const void *trace()const{return nullptr;}
   const void *audioMetadata(uint32_t)const{return nullptr;}
   bool running=false;bool off()const{return !running;}bool holdsSleep(uint32_t)const{return running;}void dump(){}void askBench(){}void armTape(){}void sendTape(){}void launch(uint32_t,bool,float,uint64_t,uint64_t){}}micListener;
+#include "dark_display.h"
+static DarkDisplay darkDisplay;
 static unsigned micPageLeaves=0;static void leaveMicPage(){++micPageLeaves;micListener.running=false;}
 static void tickMicPage(){}
 static struct {
@@ -158,7 +166,7 @@ static Appearance::Config appearance;static Appearance::Celebration bestEffect,e
 static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static HeldButtonUse heldButtons;static StickS3Level level;static StickS3Level::Reading drawnLevel;
 static UsbHostAwake usbAwake;
 struct {uint32_t magic=123;}sleepReceipt;
-struct Sound {unsigned stops=0,shutdowns=0;void stop(){++stops;}void shutdown(){++shutdowns;}}soundPlayer;
+struct Sound {unsigned stops=0,shutdowns=0;void stop(){++stops;}void shutdown(){++shutdowns;}bool streaming()const{return false;}}soundPlayer;
 static struct {bool active=false;}soundRequest;
 @CELEBRATION_HOLD@
 struct LaunchFeedback {enum class Replay {Twice,Loop};};
@@ -219,23 +227,37 @@ static bool visibleDisplayFlipped(){return false;}
 struct Prefs {unsigned writes=0;size_t putUChar(const char *,uint8_t){++writes;normal();return 1;}
   bool putBool(const char *,bool){++writes;normal();return true;}}prefs;
 // The blocked wipe page's power-off (wipeBlockedPowerOff): PM1 powers off from
-// sleep(); this fake returns, as when PM1 refuses, so the loop goes on.
+// sleep(); the PM1 fake refuses every attempt.
 static UsbStandby usbStandby{};static uint64_t standbyRecheckUs(){return 900000000;}
 struct HWCDC {inline static bool plugged=false;static bool isPlugged(){return plugged;}};
 struct {void invalidate(){}}frameRows;static uint8_t backlightValue(){return 255;}
-struct {
-  unsigned sleeps=0;
+struct Asleep {};
+static constexpr unsigned GPIO_NUM_13=13;
+static bool digitalRead(unsigned){return true;}
+static void esp_deep_sleep_start(){assert(false);}
+static void esp_deep_sleep(uint64_t us){assert(us==900000000);throw Asleep{};}
+static constexpr unsigned ESP_SLEEP_WAKEUP_ALL=0;
+static void esp_sleep_disable_wakeup_source(unsigned){}
+static void esp_sleep_enable_ext0_wakeup(unsigned,unsigned){}
+struct ShakeWake {
+  static constexpr uint8_t SYSTEM_IRQ_MASK=0x44,VIN_REMOVED=PM1_VIN_REMOVED_IRQ;
+  unsigned sleeps=0,refusals_=0;
+  static constexpr uint64_t USB_RECHECK_US=900000000;
+  @REFUSAL_LIMIT@
   bool arm(){normal();return true;}bool restore(){normal();return true;}
-  bool sleep(uint64_t recheckUs) {
-    // Dark, silent, the side key's own standby (no IMU armed), nothing written.
-    assert(recheckUs==900000000 && !M5.Display.brightness && M5.Display.asleep && soundPlayer.shutdowns);
-    assert(usbStandby.magic==UsbStandby::MAGIC && usbStandby.keyOnly && wipeBlocked);
-    ++sleeps;return false;
-  }
+  uint64_t vinRemovalRecheck(uint64_t us){assert(us==USB_RECHECK_US);return us;}
+  bool deepSleepWakes(uint64_t,bool){return true;}
+  @PM1_SLEEP@
 }shakeWake;
+bool FaultPM1::powerOff(){
+  assert(!M5.Display.brightness && M5.Display.asleep && soundPlayer.shutdowns);
+  assert(usbStandby.magic==UsbStandby::MAGIC && usbStandby.keyOnly && wipeBlocked);
+  ++shakeWake.sleeps;return false;
+}
 static unsigned restoreFailureNotes=0;static void noteMotionRestoreFailure(){++restoreFailureNotes;}
 static void status(){++statusReads;}
-static void draw(const Snapshot &){++draws;}
+static void periodicStatus(uint32_t,const Snapshot &){}
+static bool draw(const Snapshot &){++draws;return true;}
 static void pollLevel(uint32_t){++levelPolls;}
 static void previewSetting(){normal();}static void previewSound(){normal();}static void previewEffect(){normal();}
 static void commitSetting(){normal();}static void cancelSettingEdit(){normal();}
@@ -320,7 +342,7 @@ static void reset() {
   launchFeedback={};inactivity={};level={};usbAwake={};appearance={};bestEffect={};editorEffect={};sleepReceipt.magic=123;
   prefs={};Store::seed();
   keyPolls=0;clickPending=powerKeyRequested=false;powerKeyRequestedAt=0;HWCDC::plugged=false;
-  shakeWake.sleeps=0;usbStandby={};
+  shakeWake={};usbStandby={};
 @RESET_POWER@}
 static void stepAt(uint32_t now,bool a=false,bool b=false,bool fresh=true) {
   clockMs=now;M5.rawA=a;M5.rawB=b;imuAcquisition.available=fresh;loop();
@@ -538,13 +560,13 @@ static void blockedPowerOff() {
     // A refused power-off is retried a minute later, not every pass.
     for(unsigned i=0;i<100;++i)step();
     assert(shakeWake.sleeps==2);
-    stepAt(used+P::IDLE_MS+P::RETRY_MS);assert(shakeWake.sleeps==3);
-    // A computer attached keeps it on (USB power), the side key still powers off.
-    HWCDC::plugged=true;inactivity.touch(clockMs);const uint32_t host=clockMs;
-    while(clockMs-host<600000)stepAt(clockMs+1000);
-    assert(shakeWake.sleeps==3);
-    clickPending=true;step();assert(shakeWake.sleeps==4);
-    HWCDC::plugged=false;stepAt(clockMs+P::RETRY_MS);assert(shakeWake.sleeps==5);
+    uint32_t third=used+P::IDLE_MS+P::RETRY_MS;
+    if(kind==1){
+      // On a computer only the key may start the third attempt.
+      HWCDC::plugged=true;stepAt(third);assert(shakeWake.sleeps==2);clickPending=true;++third;
+    }
+    try{stepAt(third);assert(false);}catch(Asleep&){}
+    assert(shakeWake.sleeps==3 && M5.Display.asleep && !M5.Display.brightness);
     nothingWritten();
   }
 }
@@ -556,6 +578,8 @@ static void standbyGuard() {
   assert(normalWrites==writes && !acquisition.begins);
 }
 int main() {
+  reset();M5.board=m5::board_t::board_M5StickS3;
+  step(true,false,false);assert(M5.updates && M5.BtnA.isPressed());
   physicalAndUsb();pendingUsbPrefix();interruptedHold();busyDoesNotWrite();unseenWarningsDuringLaunch();
   partialFailureBlocksOldRam();bootRecovery();standbyGuard();blockedPowerOff();
   std::cout<<"PASS: actual wipe sketch/loop/USB flow; physical3s, fresh observations, release restart, "
@@ -617,7 +641,10 @@ def run(tests, args=(), source=SOURCE):
         build = Path(temp)
         cpp = build / "test.cpp"
         common = COMMON.replace('@RESET_POWER@', '  wipePower={};\n' if power else '')
-        cpp.write_text(PREFIX.replace('@CELEBRATION_HOLD@', hold[0] if hold else '') + bodies + common + tests)
+        shake = (ROOT / "LaunchLabMini/shake_wake.h").read_text()
+        prefix = PREFIX.replace('@REFUSAL_LIMIT@', next(l for l in shake.splitlines() if 'unsigned REFUSAL_LIMIT=' in l))
+        prefix = prefix.replace('@PM1_SLEEP@', function(shake, "sleep", result="bool", static=False))
+        cpp.write_text(prefix.replace('@CELEBRATION_HOLD@', hold[0] if hold else '') + bodies + common + tests)
         executable = build / "test"
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O1", "-g",
                         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",

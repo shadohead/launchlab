@@ -66,12 +66,14 @@ inline void timeMarkers(lgfx::LGFXBase &g, const Palette::Colors &c, int left, i
   // Full-contrast 2x2 dots remain distinct from the faint horizontal grid.
   timeMarker(g, c.text, left, right, top, bottom, elapsed, span);
 }
-// Reuse the existing screen sprite: no additional framebuffer or heap allocation.
+// Reuse the existing screen sprite for the heading and clock.
 // This cache is never used when drawing directly to the display or during replay.
 // It keeps the heading and the Launch row; the clock redraws once a second and
 // everything from the RPM row down every frame. It also remembers the shown
 // finish estimate so a new value can decode into place.
+struct FittedCache;
 struct Cache {
+  FittedCache *plot = nullptr;
   bool valid = false, ready = false, running = false;
   uint32_t launch = 0;
   float rpm = 0;
@@ -222,23 +224,66 @@ inline void progress(lgfx::LGFXBase &g, const Palette::Colors &c, float elapsed,
   g.drawFastHLine(left, PROGRESS_Y, x - left, c.accent);
   g.fillRect(right - 2, PROGRESS_Y - 1, 2, 3, c.warning);
 }
+// Only the model layer is stable. Axes, rain and time markers are painted
+// first on every frame, then these same lines and measurements in order.
+struct FittedCache {
+  struct Segment {
+    int px, py, qx, qy;
+    uint16_t color;
+    bool forecast;
+    void paint(lgfx::LGFXBase &g, int left) const {
+      if (!forecast) {
+        g.drawLine(px, py, qx, qy, color);
+        return;
+      }
+      for (int dx = px; dx < qx; ++dx)
+        if ((dx - left) % FORECAST_PITCH == 0)
+          g.fillRect(dx, py + (qy - py) * (dx - px) / std::max(1, qx - px), 2, 2, color);
+    }
+  };
+  struct Point { int16_t x, y; uint16_t color; };
+  Segment lines[3 * (Decay::CURVE_POINTS - 1)];
+  Point points[Decay::MAX_SAMPLES];
+  unsigned linesUsed = 0, pointsUsed = 0;
+  const Decay::Session *input = nullptr;
+  uint32_t revision = 0;
+  float peak = 0, end = 0, span = 0, finish = 0;
+  int right = 0, top = 0, bottom = 0;
+  uint16_t accent = 0;
+  bool live = false;
+};
 inline void fittedPlot(lgfx::LGFXBase &g, const Palette::Colors &c, const Decay::Results &fit,
                        const Decay::Session *input, const Decay::Curve *winner, float elapsed, int top = 154,
                        int bottom = 216, bool livePreview = false, const MicTrace::Trace *trace = nullptr,
-                       float predictedFinish = NAN, bool raining = false, uint64_t now = 0) {
+                       float predictedFinish = NAN, bool raining = false, uint64_t now = 0,
+                       FittedCache *cache = nullptr, uint32_t revision = 0) {
   const int left = 26, right = g.width() - 5;
   // An allocation-free endpoint estimate has no copied input. Its raw trace
   // is still available for context, with every unused reading shown in gray.
   const unsigned count = input ? input->count : trace ? trace->count() : 0;
   auto time = [&](unsigned i) { return input ? input->samples[i].ms * .001f : MicTrace::Trace::seconds(i); };
   auto rpm = [&](unsigned i) { return input ? input->samples[i].rpm : float(trace->rawRpm(i)); };
-  float span = graphSpan(elapsed, livePreview, predictedFinish);
-  float peak = fit.launcherRpm;
-  for (unsigned i = 0; i < count; ++i) {
-    span = std::max(span, time(i));
-    peak = std::max(peak, rpm(i));
+  // The allocation-free estimate can read a changing raw trace. Only cache
+  // immutable worker snapshots identified by their publication revision.
+  if (!input) cache = nullptr;
+  const bool same = cache && cache->revision == revision && cache->input == input;
+  float endTime = same ? cache->end : 0, peak = same ? cache->peak : fit.launcherRpm;
+  if (!same) {
+    for (unsigned i = 0; i < count; ++i) {
+      endTime = std::max(endTime, time(i));
+      peak = std::max(peak, rpm(i));
+    }
+    peak = MicTrace::topRpm(peak);
   }
-  peak = MicTrace::topRpm(peak);
+  const float span = std::max(graphSpan(elapsed, livePreview, predictedFinish), endTime);
+  const float finish = livePreview && predictedFinish > fit.lastTime ? predictedFinish : 0;
+  const bool reuse = same && cache->span == span && cache->finish == finish && cache->live == livePreview &&
+                     cache->right == right && cache->top == top && cache->bottom == bottom && cache->accent == c.accent;
+  if (cache && !reuse) {
+    cache->input = input; cache->revision = revision; cache->end = endTime; cache->peak = peak;
+    cache->span = span; cache->finish = finish; cache->live = livePreview; cache->accent = c.accent;
+    cache->right = right; cache->top = top; cache->bottom = bottom; cache->linesUsed = cache->pointsUsed = 0;
+  }
   auto x = [&](float t) { return left + int(std::lround(t / span * (right - left))); };
   auto y = [&](float rpm) {
     return bottom - int(std::lround(std::clamp(rpm / peak, 0.f, 1.f) * (bottom - top)));
@@ -255,7 +300,14 @@ inline void fittedPlot(lgfx::LGFXBase &g, const Palette::Colors &c, const Decay:
       t = fit.lastTime + (t - fit.lastTime) * (predictedFinish - fit.lastTime) / (winner->end - fit.lastTime);
     return x(t);
   };
-  if (winner)
+  if (reuse) {
+    for (unsigned i = 0; i < cache->linesUsed; ++i) cache->lines[i].paint(g, left);
+    for (unsigned i = 0; i < cache->pointsUsed; ++i) {
+      const auto &p = cache->points[i];
+      g.drawPixel(p.x, p.y, p.color);
+    }
+  }
+  if (!reuse && winner)
     for (unsigned i = 1; i < Decay::CURVE_POINTS; ++i) {
       const float start = winner->seconds(i - 1), end = winner->seconds(i);
       if (!retime && start >= span)
@@ -271,15 +323,9 @@ inline void fittedPlot(lgfx::LGFXBase &g, const Palette::Colors &c, const Decay:
         if (until <= from)
           return;
         const int qx = curveX(until), qy = y(a + (b - a) * ((until - start) / (end - start)));
-        if (forecast) {
-          // The prediction ahead of the last reading: 2x2 dots, so it reads
-          // apart from what was measured.
-          for (int dx = px; dx < qx; ++dx)
-            if ((dx - left) % FORECAST_PITCH == 0)
-              g.fillRect(dx, py + (qy - py) * (dx - px) / std::max(1, qx - px), 2, 2, c.accent);
-        } else {
-          g.drawLine(px, py, qx, qy, color);
-        }
+        const FittedCache::Segment line{px, py, qx, qy, forecast ? c.accent : color, forecast};
+        line.paint(g, left);
+        if (cache) cache->lines[cache->linesUsed++] = line;
         px = qx;
         py = qy;
         from = until;
@@ -288,10 +334,13 @@ inline void fittedPlot(lgfx::LGFXBase &g, const Palette::Colors &c, const Decay:
       drawTo(std::min(visibleEnd, fit.lastTime), c.accent);
       drawTo(visibleEnd, Palette::DARKGREY, livePreview);
     }
-  for (unsigned i = 0; i < count; ++i) {
+  for (unsigned i = 0; !reuse && i < count; ++i) {
     if (rpm(i) <= 0) continue;
     const bool excluded = fit.endpointEstimate || !input || input->samples[i].excludedFromFit;
-    g.drawPixel(x(time(i)), y(rpm(i)), excluded ? Palette::DARKGREY : c.accent);
+    const int px = x(time(i)), py = y(rpm(i));
+    const uint16_t color = excluded ? Palette::DARKGREY : c.accent;
+    g.drawPixel(px, py, color);
+    if (cache) cache->points[cache->pointsUsed++] = {int16_t(px), int16_t(py), color};
   }
   if (fit.launcherRpm > 0)
     MicView::marker(g, x(fit.launcherTime), y(fit.launcherRpm), c);
@@ -302,7 +351,7 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
                  const char *detectorState = "READY", bool sensorReady = true, Cache *cache = nullptr,
                  const Decay::Results *fit = nullptr, const Decay::Session *input = nullptr,
                  const Decay::Curve *winner = nullptr, bool fitting = false, float activeFinish = NAN,
-                 bool capturePending = false) {
+                 bool capturePending = false, uint32_t plotRevision = 0) {
   char text[32];
   if (session.replay() && !capturePending) {
     if (cache)
@@ -362,7 +411,8 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
       cache->timerColor = timerColor;
     }
   }
-  static const MicTrace::Trace empty;
+  // A constant, so it stays in flash: a Trace keeps no mutable state of its own.
+  static constexpr MicTrace::Trace empty{};
   const auto &t = trace && trace->launch() == session.number() && launched ? *trace : empty;
   const float predictedFinish = session.running() ? activeFinish : NAN;
   const bool measured = mic == MicView::Mic::On && t.started();
@@ -454,7 +504,7 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
   g.setTextColor(c.muted, c.background);
   if (fit && (input || winner) && (stopped || winner))
     fittedPlot(g, c, *fit, input, winner, elapsed, GRAPH_TOP, GRAPH_BOTTOM, session.running(), &t, predictedFinish,
-               raining, now);
+               raining, now, cache ? cache->plot : nullptr, plotRevision);
   else {
     const float span = std::max(t.elapsed(), graphSpan(elapsed, session.running(), predictedFinish));
     MicView::plot(g, t, c, 26, g.width() - 5, GRAPH_TOP, GRAPH_BOTTOM, span, true);

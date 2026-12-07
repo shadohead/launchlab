@@ -85,7 +85,75 @@ int main() {
     StickS3Battery unplug;
     for(unsigned i=0;i<5;++i)unplug.update(3900,true,true,0,i*5000);
     assert(unplug.percent==56);
-    unplug.update(3760,true,true,1,25000);assert(unplug.percent==57 && !unplug.charging); // off the charger: no jump
+    unplug.update(3760,true,true,1,25000);assert(unplug.percent==56 && !unplug.charging); // off the charger: no jump
+  }
+  {  // A charging change keeps the percentage shown until the estimate reaches it.
+    using B=StickS3Battery;
+    auto feed=[](B &b,uint32_t &t,uint16_t mv,bool charging){b.update(mv,true,true,charging?0:1,t);t+=5000;};
+    // The one recorded plug-in (0.10.8's power log, firmware/evidence/sticks3-0.10.10-install-20261006):
+    // on battery 3,532 to 3,542 mV, then charging 3,606, 3,626, 3,632 and 3,636 mV a minute apart.
+    B b;uint32_t t=1000;
+    for(uint16_t mv:{3542,3532,3538,3536,3536})feed(b,t,mv,false);
+    assert(b.percent==29 && !b.charging);
+    assert(B::percentFor(3606,true)==19);  // through 0.22.0: ten points down at the plug
+    int last=b.percent;
+    for(uint16_t mv:{3606,3626,3632,3636})for(int i=0;i<12;++i) {
+      feed(b,t,mv,true);assert(b.charging && b.percent>=last);last=b.percent;
+    }
+    assert(b.percent==29);
+    // Then the 2026-11-12 charge's 5 mV a minute: the estimate reaches the held
+    // value in about 13 minutes from the plug, and from there it is 0.20.10's.
+    const uint32_t plugged=1000+5*5000;uint32_t caught=0;
+    for(int i=0;i<12*40;++i) {
+      feed(b,t,uint16_t(3636+i*5/12),true);assert(b.percent>=last);last=b.percent;
+      const bool own=b.percent==B::percentFor(b.estimateMillivolts,true);
+      assert(!caught || own);if(own && !caught)caught=t-5000;
+    }
+    assert(caught && caught-plugged<15*60000 && caught-plugged<B::HOLD_MS && b.percent>40);
+    // Unplugged mid-charge: the battery reading falls less than 150 mV, so through
+    // 0.22.0 it showed 62% from 56%. It stays at 56% until the discharge reaches it.
+    B u;t=1000;
+    for(int i=0;i<5;++i)feed(u,t,3900,true);
+    assert(u.percent==56 && B::percentFor(3800,false)==62);
+    last=u.percent;caught=0;
+    for(int i=0;i<12*30;++i) {
+      feed(u,t,uint16_t(3800-i*4/12),false);assert(!u.charging && u.percent<=last);last=u.percent;
+      const bool own=u.percent==B::percentFor(u.estimateMillivolts,false);
+      assert(!caught || own);if(own && !caught)caught=t;
+    }
+    assert(caught && caught<B::HOLD_MS && u.percent<50);
+    // The charger finishing on USB still reads 100% at once: 93% in its taper, then full.
+    B full;t=1000;
+    for(int i=0;i<5;++i)feed(full,t,4200,true);
+    assert(full.percent==93);feed(full,t,4196,false);assert(full.percent==100);
+    // Plugged in full: 100% through the charger's 21-minute taper, not 93%, then full when it finishes.
+    B topped;t=1000;
+    for(int i=0;i<5;++i)feed(topped,t,4120,false);
+    for(int i=0;i<12*21;++i){feed(topped,t,4200,true);assert(topped.percent==100);}
+    feed(topped,t,4196,false);assert(topped.percent==100);
+    // Every hold ends on its own. A charger that cannot keep up with the load:
+    // the floor holds HOLD_MS from the plug at most, across a millis wrap, then the drop shows.
+    B weak;t=UINT32_MAX-60000;
+    for(int i=0;i<5;++i)feed(weak,t,3536,false);
+    const uint32_t weakPlug=t;
+    while(t-weakPlug<B::HOLD_MS){feed(weak,t,3600,true);assert(weak.percent==29);}
+    feed(weak,t,3600,true);assert(weak.percent==18);
+    // A ceiling the discharge never reaches ends the same way.
+    B idle;t=1000;
+    for(int i=0;i<5;++i)feed(idle,t,3900,true);
+    const uint32_t idleUnplug=t;
+    while(t-idleUnplug<B::HOLD_MS){feed(idle,t,3800,false);assert(idle.percent==56);}
+    feed(idle,t,3800,false);assert(idle.percent==62);
+    // Critically low on the charger is never held up.
+    B low;t=1000;
+    for(int i=0;i<5;++i)feed(low,t,3536,false);
+    feed(low,t,3600,true);assert(low.percent==29);
+    feed(low,t,3290,true);assert(low.percent==0);
+    // A plug and an unplug inside one hold keep the value shown.
+    B both;t=1000;
+    for(int i=0;i<5;++i)feed(both,t,3536,false);
+    feed(both,t,3606,true);assert(both.percent==29);
+    feed(both,t,3540,false);assert(both.percent==29);
   }
   {  // A boot out of a USB-retained standby.
     const UsbStandby none{},shake{UsbStandby::MAGIC,false},key{UsbStandby::MAGIC,true};
@@ -102,5 +170,5 @@ int main() {
     w=usbStandbyWake(shake,false,true,false,0,false);assert(!w.finish && !w.keyWake);          // ... but 5 V is there now
     w=usbStandbyWake(key,false,false,true,removed,true);assert(!w.finish && !w.keyWake);       // not an ext0 wake
   }
-  std::cout<<"PASS: USB standby wake decisions, 1-minute default, all 1–10 minute timeouts, invalid-value rejection, activity reset, active-burst guard, millis wrap, checked battery voltage, estimate limits, stale/error handling and charging GPIO\n";
+  std::cout<<"PASS: USB standby wake decisions, 1-minute default, all 1–10 minute timeouts, invalid-value rejection, activity reset, active-burst guard, millis wrap, checked battery voltage, estimate limits, stale/error handling, charging GPIO and the held percentage across a plug-in or unplug\n";
 }

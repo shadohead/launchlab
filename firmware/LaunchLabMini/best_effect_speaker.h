@@ -20,7 +20,7 @@
 // its own buffer, kept once rendered: a milestone's effect is only known
 // when its pull ends, so every effect it may play is rendered ahead. At most
 // MAX_BUFFERS are kept (about 90 KB each for a 2.8 s sound): preparing
-// another frees the least recently used one, never the one playing. A
+// another frees the least recently used unwanted one, never the one playing. A
 // loaded effect with a sound of its own (LoadableFx::Sound) has its slot's
 // buffer, kept while its file stays the same; any other plays its stock
 // fallback's. A loaded effect whose sound is a song (engine level 2) is
@@ -30,7 +30,7 @@
 
 // The music task's lock (a FreeRTOS mutex) and the speaker's music channel.
 struct RtosLock {
-  SemaphoreHandle_t mutex=xSemaphoreCreateMutex();
+  StaticSemaphore_t storage;SemaphoreHandle_t mutex=xSemaphoreCreateMutexStatic(&storage);
   struct Hold {RtosLock &l;explicit Hold(RtosLock &x):l(x){xSemaphoreTake(l.mutex,portMAX_DELAY);}~Hold(){xSemaphoreGive(l.mutex);}};
 };
 using Music=MusicStream<RtosLock>;
@@ -72,8 +72,9 @@ public:
     // Each request of a song the speaker's task has finished reading, and
     // whether the channel holds another (set before any play, as M5 asks).
     M5.Speaker.setBufferReleaseCallback(this,[](void *self,const void *,uint8_t channel) {
+      if(channel!=MusicChannel::CHANNEL)return;
       Music *music=static_cast<BestEffectSpeaker *>(self)->music_;
-      if(channel==MusicChannel::CHANNEL && music)music->released(!M5.Speaker.isPlaying(channel),uint32_t(esp_timer_get_time()/1000));
+      if(music)music->released(!M5.Speaker.isPlaying(channel),uint32_t(esp_timer_get_time()/1000));
     });
     configured_=M5.Speaker.isEnabled();
   }
@@ -89,7 +90,7 @@ public:
   // slice per idle loop pass. Another sound's buffer may be playing.
   // A loaded effect plays its own sound when its file has one, else its
   // stock fallback's.
-  bool prepare(Appearance::Effect e,size_t slice=SIZE_MAX) {
+  bool prepare(Appearance::Effect e,size_t slice=SIZE_MAX,const Appearance::Effect *wanted=nullptr,unsigned count=0) {
     const Source s=source(e);
     if(s.stream)return configured_;  // streamed as it plays: nothing to render ahead
     if(!configured_ || s.index==SOUNDS)return false;
@@ -100,7 +101,7 @@ public:
     used_[i]=++clock_;
     if(buffers_[i] && size(i)!=s.samples){heap_caps_free(buffers_[i]);buffers_[i]=nullptr;}
     if(!buffers_[i]) {
-      makeRoom(i);
+      if(!makeRoom(wanted,count))return false;
       buffers_[i]=static_cast<int16_t *>(heap_caps_malloc(s.samples*sizeof(int16_t),MALLOC_CAP_SPIRAM));
       if(!buffers_[i])return false;
       if(i>=Appearance::DRAWN)loadedSize_[i-Appearance::DRAWN]=s.samples;
@@ -211,7 +212,7 @@ public:
       music_ && music_->fading(),(unsigned long)(music_?music_->plays():0),(unsigned long)(music_?music_->underruns():0),(unsigned long)(music_?music_->played():0),
       (unsigned long)(hasBegun?begun-songStartMs_:0),(unsigned long)(music_?music_->maxDryMs():0));
   }
-  static constexpr unsigned MAX_BUFFERS=12;
+  static constexpr unsigned MAX_BUFFERS=13;
   // A buffer per built-in effect, then one per loaded slot.
   static constexpr unsigned SOUNDS=Appearance::DRAWN+Appearance::LOADED;
 private:
@@ -242,21 +243,20 @@ private:
   bool ready(const Source &s)const{if(s.stream)return configured_;return s.index<SOUNDS && rendered_[s.index] && size(s.index)==s.samples && (!s.loaded || loadedKey_[s.index-Appearance::DRAWN]==s.key);}
   // A buffer's length: a built-in's is fixed, a loaded slot's is its file's.
   size_t size(unsigned i)const{return i<Appearance::DRAWN?BestEffectSound::samples(Appearance::drawnEffect(i)):loadedSize_[i-Appearance::DRAWN];}
-  // Frees least recently used buffers until one more fits, keeping `keep`
-  // and the buffer the speaker is playing.
-  void makeRoom(unsigned keep) {
-    for(;;) {
-      unsigned count=0,oldest=SOUNDS;
-      for(unsigned j=0;j<SOUNDS;++j) {
-        if(!buffers_[j])continue;
-        ++count;
-        if(j==keep || (j==playingIndex_ && M5.Speaker.isPlaying()))continue;
-        if(oldest==SOUNDS || used_[j]<used_[oldest])oldest=j;
-      }
-      if(count<MAX_BUFFERS || oldest==SOUNDS)return;
-      heap_caps_free(buffers_[oldest]);buffers_[oldest]=nullptr;rendered_[oldest]=false;++evictions_;
-      if(target_==oldest)target_=SOUNDS;
-    }
+  // Protect by source index: two loaded effects may share a stock fallback.
+  bool makeRoom(const Appearance::Effect *wanted,unsigned count) {
+    unsigned held=0;for(const auto *b:buffers_)held+=b!=nullptr;
+    if(held<MAX_BUFFERS)return true;
+    bool keep[SOUNDS]={};
+    for(unsigned i=0;i<count;++i){const unsigned j=source(wanted[i]).index;if(j<SOUNDS)keep[j]=true;}
+    if(playingIndex_<SOUNDS && M5.Speaker.isPlaying())keep[playingIndex_]=true;
+    unsigned oldest=SOUNDS;
+    for(unsigned i=0;i<SOUNDS;++i)
+      if(buffers_[i] && !keep[i] && (oldest==SOUNDS || used_[i]<used_[oldest]))oldest=i;
+    if(oldest==SOUNDS)return false;
+    heap_caps_free(buffers_[oldest]);buffers_[oldest]=nullptr;rendered_[oldest]=false;++evictions_;
+    if(target_==oldest)target_=SOUNDS;
+    return true;
   }
   StickS3MotionAcquisition &imu_;
   LoadedSounds *loaded_=nullptr;
