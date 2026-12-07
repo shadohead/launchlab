@@ -12,7 +12,7 @@ out=${1:?usage: render_fx.sh OUT_DIR [FILE.fx...]};shift
 files=("$@");[ ${#files[@]} -gt 0 ] || files=("$here"/effects/{orbit,flames,sparkles,shockwave,slash,rupture}.fx)
 build=$firmware/build-ui-render
 bash "$firmware/tools/ui_render/build.sh" "$build" >/dev/null
-m5=${LAUNCHLAB_M5GFX:-$firmware/.arduino/m5-libraries/M5GFX}/src
+m5=$(python3 "$firmware/tools/toolchain.py" --firmware "$firmware" m5gfx)/src  # $LAUNCHLAB_M5GFX, this checkout's or the main checkout's
 c++ -std=c++17 -O2 -ffp-contract=off -DLLFX_COUNTS -Wno-deprecated-declarations -Wno-vla-cxx-extension -DLGFX_SDL -I"$m5" $(sdl2-config --cflags) \
   -DVQF_SINGLE_PRECISION -I"$firmware/LaunchLabMini" -I"$firmware/LaunchLabRpm" -I"$firmware/tools/ui_render" -I"$here" \
   "$here/render_fx.cpp" "$build"/m5gfx/*.o $(sdl2-config --libs) -o "$build/render_fx"

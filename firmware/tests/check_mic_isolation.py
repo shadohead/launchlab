@@ -47,7 +47,7 @@ def main():
         problems.append('only the page may mute the speaker, from the session state')
     # A status print feeds a song in the same loop pass, with 64 ms queued:
     # the mic's lines made it longer and songs underran after a session.
-    if re.findall(r'.*micListener\.status\(\);', ino) != ['  if(!soundPlayer.powered())micListener.status();']:
+    if 'spinLogs=soundPlayer.powered()?0:micListener.status();' not in ino or 'if(!soundPlayer.powered())micListener.statusSpins(' not in ino:
         problems.append('status() must leave the mic\'s lines out while the speaker is powered')
     # Sleep and power-off wait for the mic rather than meeting it, for
     # MicSession::STOP_LIMIT_MS at most (check_keep_awake.py).
@@ -61,6 +61,8 @@ def main():
     if 'if(state.page==Page::Analysis)state.page=Page::Main;' not in controls:
         problems.append('the mic must never start on wake: Analysis wakes on Main')
     listener = (SOURCES / LISTENER).read_text()
+    if 'if(!waiting_ && takeBenchAsk())benchmark();' not in listener or listener.count('benchmark();') != 1:
+        problems.append('a synthetic benchmark must consume an explicit request')
     # The task stays off the optical core, at the loop's priority. At the idle
     # priority a pull or a stop waited for what the loop left: the owner's
     # a8ee2234 pulls lost four spins whole and a stop took 13 s. Only the bench

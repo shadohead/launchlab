@@ -122,7 +122,7 @@ class Predictor {
 public:
     template<class Get, class Row>
     double predict(unsigned ms, float ir, double baseline, unsigned size, Get get, Row row,
-                   AcousticClock::Scratch &scratch) {
+                   AcousticClock::Scratch &scratch, RpmHistory *history = nullptr) {
         if (ms < 10000 || !std::isfinite(baseline)) return baseline;
         const unsigned sec = ms/1000, tick = sec*1000, through = std::min(tick,30000u);
         if (audioThrough_ != through) {
@@ -130,7 +130,7 @@ public:
             audioThrough_ = through;
         }
         if (!sound_.available) return baseline;
-        const Rpm rpm = rpmFeatures(tick,ir,size,get,scratch);
+        const Rpm rpm = history ? rpmFeatures(tick,ir,size,get,scratch,*history) : rpmFeatures(tick,ir,size,get,scratch);
         const auto &phase = phaseAt(Weights::neighborPhases, sec);
         if (phaseStart_ != phase.start) {
             phaseFeatures_ = sec == phase.start ? rpm.neighbor :

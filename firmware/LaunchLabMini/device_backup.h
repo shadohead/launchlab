@@ -144,7 +144,7 @@ inline uint32_t checksum(const uint8_t *p,size_t n){uint32_t h=2166136261u;while
 // The record images are kilobytes: they live on the heap, never the stack.
 // On the device these run from the 8 KB loop task (0.11.0 overflowed it).
 // Into `out` of `capacity` bytes (encodedBound(c) suffices); 0 when it does not fit.
-inline size_t encode(const Contents &c,const char *runtime,uint8_t *out,size_t capacity) {
+template<class ReadEffect> size_t encode(const Contents &c,const char *runtime,uint8_t *out,size_t capacity,ReadEffect readEffect) {
   auto practice=std::unique_ptr<PracticeHistory::Image>(new(std::nothrow) PracticeHistory::Image);
   auto motion=std::unique_ptr<LaunchMotion::Image>(new(std::nothrow) LaunchMotion::Image);
   if(!practice || !motion || capacity<encodedBound(c))return 0;
@@ -174,9 +174,8 @@ inline size_t encode(const Contents &c,const char *runtime,uint8_t *out,size_t c
     for(unsigned i=0;i<c.loadedCount;++i) {
       const auto &e=c.loaded[i];
       q[0]=e.slot;q[1]=uint8_t(e.fileBytes);q[2]=uint8_t(e.fileBytes>>8);q[3]=uint8_t(e.sourceBytes);q[4]=uint8_t(e.sourceBytes>>8);q[5]=0;q+=6;
-      std::memcpy(q,e.file,e.fileBytes);q+=e.fileBytes;
-      if(e.sourceBytes)std::memcpy(q,e.source,e.sourceBytes);
-      q+=e.sourceBytes;
+      if(!readEffect(e,q))return 0;
+      q+=e.fileBytes+e.sourceBytes;
     }
     p+=8+n;
   }
@@ -186,6 +185,11 @@ inline size_t encode(const Contents &c,const char *runtime,uint8_t *out,size_t c
   out[12+RUNTIME_BYTES-1]=0;
   put32(out+p,checksum(out,p));
   return p+4;
+}
+inline size_t encode(const Contents &c,const char *runtime,uint8_t *out,size_t capacity) {
+  return encode(c,runtime,out,capacity,[](const Contents::Loaded &e,uint8_t *q){
+    std::memcpy(q,e.file,e.fileBytes);if(e.sourceBytes)std::memcpy(q+e.fileBytes,e.source,e.sourceBytes);return true;
+  });
 }
 // A backup without loaded effects into the fixed buffer, as before 0.19.
 inline size_t encode(const Contents &c,const char *runtime,Buffer &out){return c.loadedCount?0:encode(c,runtime,out.data(),out.size());}
@@ -377,7 +381,8 @@ public:
   static constexpr uint32_t IDLE_MS=15000;
   using Event=TransferEvent;
   void start(char *buffer,size_t capacity,uint32_t now){text_=buffer;capacity_=buffer?capacity:0;length_=line_=0;dot_=false;error_="";active_=true;last_=now;}
-  void cancel(){active_=false;}
+  char *buffer()const{return text_;}
+  void cancel(){active_=false;text_=nullptr;}
   bool active()const{return active_;}
   bool timedOut(uint32_t now)const{return active_ && uint32_t(now-last_)>=IDLE_MS;}
   // Inside a line (or a "." line without its newline): its rest may still come.

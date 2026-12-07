@@ -58,7 +58,7 @@ def main():
         hook = source[start:close(source, opening) + 1] + ";"
         if "bestEffect.presented(" in source: hook += "if(!motionPending && !motionDemo)bestEffect.presented(millis());"
     start = source.index("  s=acquisition.snapshot();\n  const uint32_t now=millis();")
-    stop = source.index("\n  if(Serial && now-lastStatus", start)
+    stop = source.index("\n  periodicStatus(now,s);", start)
     loop = source[start:stop]
     coalesced = "HISTORY_COALESCE_MS" in source
     constants = "\n".join(re.search(r"static constexpr uint32_t " + name + r"=\d+;", source)[0]
@@ -67,13 +67,13 @@ def main():
     if hold: constants += "\n" + hold[0]
     # Sketches that schedule by IMU stillness: the launcher is set down.
     still = "static HistoryCheckpoint::Stillness imuStill{true,0};\n" if "imuStill" in source else ""
-    header = "static bool displayDark(uint32_t){return false;}\nstatic void wakeDisplayOnPress(bool){}\nstatic void tickDarkDisplay(uint32_t){}\n" + constants + "\n" + still + closed(source) + "\n".join(function(source, name) for name in ["prepareMotion", "finishMotion", "toggleFeedback", "saveHistory"])
+    header = "static struct {bool panelAsleep=false;} darkDisplay;\n" + "static bool displayDark(uint32_t){return false;}\nstatic void wakeDisplayOnPress(bool){}\nstatic void tickDarkDisplay(uint32_t){}\n" + constants + "\n" + still + closed(source) + "\n".join(function(source, name) for name in ["prepareMotion", "finishMotion", "toggleFeedback", "saveHistory"])
     if "celebrationBadge()" in source:
         start = source.index("static const char *celebrationBadge()")
         header = source[start:close(source, source.index("{", start), "{", "}") + 1] + "\n" + header
     header += "\nstatic int actualSourceTime(const LaunchMotion::Trace &trial,float progress){using namespace MotionReplay;return " + pose_time + ";}\n"
     header += "static float actualProgress(uint32_t replayFrameElapsed){return " + progress + ";}\n"
-    header += "static void draw(const Snapshot &s){const Palette::Colors colors=ui();" + frame_time + "lgfx::LGFXBase view;if(launchFeedback.shown() && !tournamentMode && !diagnostics && !historyPage){" + call + ";}recordFrame(view,replayFrameElapsed);advance(drawCostUs);" + hook + "}\n"
+    header += "static bool draw(const Snapshot &s){if(deferDraw)return false;const Palette::Colors colors=ui();" + frame_time + "lgfx::LGFXBase view;if(launchFeedback.shown() && !tournamentMode && !diagnostics && !historyPage){" + call + ";}recordFrame(view,replayFrameElapsed);advance(drawCostUs);" + hook + "return true;}\n"
     header += "static void productionStep(){Snapshot s;" + loop + "}\n"
     with tempfile.TemporaryDirectory(prefix="launchlab-pipeline-") as directory:
         build = Path(directory)

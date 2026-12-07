@@ -2,11 +2,12 @@
 # Builds the host screen renderer: the firmware's drawing code on a real M5GFX
 # canvas (M5GFX's SDL platform headers; no window is opened).
 # Usage: tools/ui_render/build.sh [BUILD_DIR]  ->  BUILD_DIR/ui_render
-# M5GFX comes from firmware/.arduino/m5-libraries (setup-m5.sh) or $LAUNCHLAB_M5GFX.
+# M5GFX comes from $LAUNCHLAB_M5GFX, else this checkout's or the main checkout's
+# firmware/.arduino (setup-m5.sh), found by tools/toolchain.py.
 set -euo pipefail
 firmware=$(cd "$(dirname "$0")/../.." && pwd)
 build=${1:-$firmware/build-ui-render}
-m5=${LAUNCHLAB_M5GFX:-$firmware/.arduino/m5-libraries/M5GFX}/src
+m5=$(python3 "$firmware/tools/toolchain.py" --firmware "$firmware" m5gfx)/src
 [ -d "$m5" ] || { echo "M5GFX not found at $m5; run firmware/setup-m5.sh first" >&2; exit 1; }
 command -v sdl2-config >/dev/null || { echo "sdl2-config not found (brew install sdl2 / apt install libsdl2-dev)" >&2; exit 1; }
 cxx=${CXX:-c++};cc=${CC:-cc}

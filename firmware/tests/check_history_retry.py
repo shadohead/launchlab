@@ -61,6 +61,9 @@ static Controls::State controls;
 // The mic is off unless a test says otherwise: leaving its page stops it.
 static struct {bool running=false;bool off()const{return !running;}bool holdsSleep(uint32_t)const{return running;}void dump(){}void askBench(){}void armTape(){}void sendTape(){}void launch(uint32_t,bool,float,uint64_t,uint64_t){}}micListener;
 template<class E> static void followAnalysisLaunch(const E &e){micListener.launch(e.launches,e.valid,e.resultRpm,e.burstStartHostUs,e.burstEndHostUs);}  // Analysis closed
+#include "dark_display.h"
+static DarkDisplay darkDisplay;
+static bool analysisHoldsShutdown(uint32_t,uint32_t){return false;}
 static unsigned micPageLeaves=0;static void leaveMicPage(){++micPageLeaves;micListener.running=false;}
 // No drill is open in these checks (check_training_pipeline has them).
 static void trainingLaunch(){}

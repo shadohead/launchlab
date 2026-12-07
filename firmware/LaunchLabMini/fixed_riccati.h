@@ -80,19 +80,13 @@ inline bool fit(const Session &input, Workspace &work, Results &out, Curve &curv
   double intercept = 0, slope = 0;
   for (unsigned pass = 0; pass < (hasPitch ? 16u : 8u); ++pass) {
     const bool includePitch = hasPitch && pass >= 8;
-    auto robustWeight = [&](unsigned i) {
-      double weight = work.points[i].w;
+    auto huberFactor = [&](unsigned i) {
       if (input.samples[i].pitchConfidence && !includePitch)
-        return 0.;
-      if (pass) {
-        const float error = std::fabs(speed(intercept + slope * work.points[i].t) -
-                                      .001f * input.samples[i].rpm);
-        if (!std::isfinite(error))
-          return 0.;
-        if (error > .15f)
-          weight *= .15f / error;
-      }
-      return weight;
+        return 0.f;
+      if (!pass) return 1.f;
+      const float error = std::fabs(speed(intercept + slope * work.points[i].t) -
+                                    .001f * input.samples[i].rpm);
+      return !std::isfinite(error) ? 0.f : error > .15f ? .15f / error : 1.f;
     };
     double pitchScale = 1;
     if (includePitch) {
@@ -100,7 +94,11 @@ inline bool fit(const Session &input, Workspace &work, Results &out, Curve &curv
       for (unsigned i = 0; i < count; ++i) {
         if (i % 64 == 0 && !proceed(fn, ctx))
           return false;
-        const double weight = robustWeight(i);
+        // The float time is exactly reproducible from ms. Borrow its slot for
+        // the Huber factor until covariance consumes it, keeping the PSRAM budget.
+        auto &p = work.points[i];
+        p.t = huberFactor(i);
+        const double weight = double(p.w) * p.t;
         (input.samples[i].pitchConfidence ? pitchWeight : evidenceWeight) += weight;
       }
       // A dense recovered run must not outweigh the genuine observations.
@@ -112,8 +110,9 @@ inline bool fit(const Session &input, Workspace &work, Results &out, Curve &curv
     for (unsigned i = 0; i < count; ++i) {
       if (i % 64 == 0 && !proceed(fn, ctx))
         return false;
-      const auto &p = work.points[i];
-      double weight = robustWeight(i);
+      auto &p = work.points[i];
+      double weight = double(p.w) * (includePitch ? p.t : huberFactor(i));
+      if (includePitch) p.t = .001f * input.samples[i].ms;
       if (input.samples[i].pitchConfidence)
         weight *= pitchScale;
       if (!(weight > 0))

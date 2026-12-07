@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include "level_indicator.h"
 
 namespace LaunchMotion {
@@ -127,15 +128,45 @@ public:
   unsigned size()const{return count_;}
   const Sample &at(unsigned i)const{return samples_[(next_+CAPACITY-count_+i)%CAPACITY];}
   uint64_t latest()const{return count_?at(count_-1).us:0;}
+  struct Interval {
+    std::unique_ptr<Sample[]> samples;unsigned count=0;
+    Trace build(uint64_t start,uint64_t end,float rpm,uint32_t number)const {
+      return reduce(start,end,rpm,number,count,[&](unsigned i)->const Sample &{return samples[i];});
+    }
+  };
+  bool copyInterval(uint64_t start,uint64_t end,Interval &out)const {
+    // Keep both interpolation brackets, including across the ring wrap.
+    unsigned first=0,stop=count_?1:0;
+    if(count_ && end>start && end-start<=2500000) {
+      auto lower=[&](uint64_t us){
+        unsigned lo=0,hi=count_;
+        while(lo<hi){const unsigned mid=lo+(hi-lo)/2;if(at(mid).us<us)lo=mid+1;else hi=mid;}
+        return lo;
+      };
+      first=lower((start>PRE_ROLL_US?start-PRE_ROLL_US:0)+1);if(first)--first;
+      stop=std::min(count_,lower(end+POST_ROLL_US)+1);
+    }
+    out.count=stop-first;
+    if(!out.count)return true;
+    out.samples.reset(new(std::nothrow) Sample[out.count]);
+    if(!out.samples)return false;
+    const unsigned index=(next_+CAPACITY-count_+first)%CAPACITY,n=std::min(out.count,CAPACITY-index);
+    std::copy_n(samples_+index,n,out.samples.get());
+    std::copy_n(samples_,out.count-n,out.samples.get()+n);return true;
+  }
   Trace build(uint64_t start,uint64_t end,float rpm,uint32_t number)const {
+    return reduce(start,end,rpm,number,count_,[&](unsigned i)->const Sample &{return at(i);});
+  }
+private:
+  template<class At> static Trace reduce(uint64_t start,uint64_t end,float rpm,uint32_t number,unsigned count,At at) {
     Trace out;out.rpm=rpm;out.number=number;
-    if(end<=start || !count_)return out;
+    if(end<=start || !count)return out;
     if(end-start>2500000){out.quality=Quality::TooLong;return out;}
     const uint64_t desiredFirst=start>PRE_ROLL_US?start-PRE_ROLL_US:0,last=end+POST_ROLL_US;
-    if(at(0).us>start || latest()<last)return out;
+    if(at(0).us>start || at(count-1).us<last)return out;
     unsigned onset=0,stop=0;
-    while(onset+1<count_ && at(onset+1).us<=start)++onset;
-    stop=onset;while(stop+1<count_ && at(stop).us<last)++stop;
+    while(onset+1<count && at(onset+1).us<=start)++onset;
+    stop=onset;while(stop+1<count && at(stop).us<last)++stop;
     auto quality=[](const Sample &s) {
       if(s.clipped)return Quality::Clipped;
       if(!s.fused || !s.settled)return Quality::Warming;
@@ -199,7 +230,6 @@ public:
     out.count=Trace::POINTS;
     out.quality=Quality::Valid;return out;
   }
-private:
   Sample samples_[CAPACITY];unsigned count_=0,next_=0;
 };
 struct Interpolated {float a[3]={},g[3]={};Quaternion q;};

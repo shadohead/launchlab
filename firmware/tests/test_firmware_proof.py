@@ -163,6 +163,52 @@ class Check(unittest.TestCase):
         self.assertVerdict(body(self.repo.proof()), True, ['changes what CI runs', 'scripts/firmware_tests.py'])
 
 
+
+class ReusedHostRun(unittest.TestCase):
+    """`host --result`: a run on the final tree before its commit is the proof's run once committed unchanged."""
+
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp(prefix='launchlab-proof-reuse-')).resolve()
+        self.addCleanup(shutil.rmtree, self.path, True)
+        self.repo = Repo(self.path)
+        repo = firmware_proof.REPO
+        self.addCleanup(setattr, firmware_proof, 'REPO', repo)
+        firmware_proof.REPO = self.path
+        # The run happened on the uncommitted final tree.
+        self.repo.write('firmware/LaunchLabMini/sketch.h', 'int x = 2;\n')
+        self.result = self.path.parent / f'{self.path.name}-result.json'
+        self.addCleanup(self.result.unlink, missing_ok=True)
+        self.recorded = {'passed': True, 'complete': True, 'failed': [], 'tree_changed_during_run': False,
+                         'tree_fingerprint': firmware_tests.fingerprint(self.path), 'suites': SUITES, 'seconds': 40,
+                         'checkout': 'public' if firmware_tests.public_checkout() else 'private',
+                         'compiler': firmware_proof.compiler_identity()}
+        self.repo.commit('final tree')
+
+    def reused(self, **changes):
+        self.result.write_text(json.dumps(dict(self.recorded, **changes)))
+        return firmware_proof.reused_result(self.result)
+
+    def test_the_committed_tree_reuses_its_run(self):
+        self.assertEqual(self.reused()['tree_fingerprint'], firmware_tests.fingerprint(self.path))
+
+    def test_a_change_after_the_run_is_refused(self):
+        self.repo.write('firmware/LaunchLabMini/sketch.h', 'int x = 3;\n')
+        self.repo.commit('changed after the run')
+        with self.assertRaisesRegex(SystemExit, 'it tested another tree'):
+            self.reused()
+
+    def test_a_partial_failed_or_moving_run_is_refused(self):
+        for change in ({'passed': False}, {'complete': False}, {'failed': ['test_a']}, {'tree_changed_during_run': True}):
+            with self.assertRaisesRegex(SystemExit, 'not a complete passing run'):
+                self.reused(**change)
+
+    def test_another_compiler_or_checkout_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, 'its compiler'):
+            self.reused(compiler='other compiler 1.0')
+        with self.assertRaisesRegex(SystemExit, 'checkout'):
+            self.reused(checkout='elsewhere')
+
+
 class HilFiles(unittest.TestCase):
     """The HIL wrapper reads the updater's backup file and rebuilds it from the device's K output."""
 

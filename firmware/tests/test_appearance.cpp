@@ -1,8 +1,11 @@
 #include "appearance_store.h"
 #include "best_effect_ui.h"
+#include <atomic>
 #include <cassert>
 #include <iostream>
 #include <limits>
+#include <thread>
+#include <vector>
 
 static std::array<uint16_t,135*240> base_{};
 static uint16_t swap(uint16_t v){return uint16_t(v<<8|v>>8);}
@@ -128,8 +131,11 @@ int main(){
    // The sound cue fires once, when the effect starts.
    Celebration cue;cue.queue(true,3,Effect::Orbit);assert(!cue.takeCue());cue.captured(3);assert(!cue.takeCue());
    cue.presented(100);assert(cue.takeCue() && !cue.takeCue());cue.presented(200);assert(!cue.takeCue());}
-  BestEffectUI::Renderer renderer;unsigned frames=0;
-  for(unsigned theme=0;theme<THEMES;++theme)for(unsigned mode=0;mode<EFFECTS;++mode) {
+  BestEffectUI::Renderer renderer;std::atomic<unsigned> frames{0},nextTheme{0};
+  // The host suite's longest loop (10 themes x 83 effects x 531 times, two draws each). The
+  // themes are independent, so workers take whole themes, each with its own renderer; every
+  // frame and assertion is the same as drawn one theme after another.
+  auto themes=[&]{BestEffectUI::Renderer renderer;for(unsigned theme;(theme=nextTheme++)<THEMES;)for(unsigned mode=0;mode<EFFECTS;++mode) {
     bool drew=false,lower=false,glinted=false;uint32_t maxPlots=0;
     const Effect effect=Effect(mode);
     // How an effect may touch the UI's own pixels. Slash cuts the readout
@@ -176,7 +182,11 @@ int main(){
     if(effect==Effect::Sparkles || effect==Effect::Shockwave || effect==Effect::Lightning || slash ||
        effect==Effect::Tidal || effect==Effect::Frost || effect==Effect::Gale)assert(lower);
     assert(maxPlots<=12000);
-  }
+  }};
+  {std::vector<std::thread> workers(std::max(1u,std::min<unsigned>(THEMES,std::thread::hardware_concurrency())));
+   for(auto &worker:workers)worker=std::thread(themes);
+   for(auto &worker:workers)worker.join();}
+  assert(frames==THEMES*EFFECTS*531);
   // Decoration never masks itself, also across the mask's 32-pixel words: on a
   // canvas without UI, Tidal's sea (stroked left to right, every column) has
   // no dark columns where a word's mask was built after its neighbour was lit.
@@ -262,5 +272,5 @@ int main(){
    Config loaded;AppearanceStore<Config> boot;assert(boot.begin(loaded,"g","cfg0","cfg1") && loaded.theme==Theme::Mint && loaded.revision==newer.revision);
    c.revision=newer.revision+1;assert(store.save(c));
    AppearanceStore<Config> again;assert(again.begin(loaded,"g","cfg0","cfg1") && loaded.theme==Theme::Amber);}
-  std::cout<<"PASS: older-generation save refused; appearance defaults/cycles, verified alternating stores/retry/reboot/corruption, per-profile/method strict PB, presentation token/wrap, "<<frames<<" deterministic halo-clipped effect frames\n";
+  std::cout<<"PASS: older-generation save refused; appearance defaults/cycles, verified alternating stores/retry/reboot/corruption, per-profile/method strict PB, presentation token/wrap, "<<frames.load()<<" deterministic halo-clipped effect frames\n";
 }

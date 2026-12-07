@@ -135,6 +135,10 @@ public:
     if(!ringGate_ || xSemaphoreTake(ringGate_,pdMS_TO_TICKS(20))!=pdTRUE)return {};
     const Snapshot s=snapshot_;xSemaphoreGive(ringGate_);return s;
   }
+  MotionActivity::State activity() {
+    if(!ringGate_ || xSemaphoreTake(ringGate_,pdMS_TO_TICKS(20))!=pdTRUE)return {};
+    const auto a=snapshot_.activity;xSemaphoreGive(ringGate_);return a;
+  }
   // The latest fused pose, when ready and not older than STALE_POSE_US: just these
   // fields under the gate, not a whole snapshot's copy (Bluetooth's live orientation).
   static constexpr int64_t STALE_POSE_US=250000;
@@ -144,12 +148,13 @@ public:
     out=snapshot_.pose;xSemaphoreGive(ringGate_);return ready;
   }
   bool capture(uint64_t start,uint64_t end,float rpm,uint32_t number,LaunchMotion::Trace &out) {
-    auto copy=std::unique_ptr<LaunchMotion::Ring>(new(std::nothrow) LaunchMotion::Ring);
-    if(!copy || !ring_ || !ringGate_ || xSemaphoreTake(ringGate_,pdMS_TO_TICKS(20))!=pdTRUE)return false;
+    LaunchMotion::Ring::Interval copy;
+    if(!ring_ || !ringGate_ || xSemaphoreTake(ringGate_,pdMS_TO_TICKS(20))!=pdTRUE)return false;
     const int64_t copyStarted=esp_timer_get_time();
-    *copy=*ring_;xSemaphoreGive(ringGate_);
+    const bool ok=ring_->copyInterval(start,end,copy);xSemaphoreGive(ringGate_);
     maxCaptureUs=std::max(maxCaptureUs,uint32_t(esp_timer_get_time()-copyStarted));
-    out=copy->build(start,end,rpm,number);return true;
+    if(!ok)return false;
+    out=copy.build(start,end,rpm,number);return true;
   }
 private:
   LaunchMotion::Ring *ring_=nullptr;LauncherOrientation orientation_;MotionActivity activity_;Snapshot snapshot_;

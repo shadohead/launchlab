@@ -141,7 +141,13 @@ def main():
             p.error(f'unknown effects: {", ".join(unknown)}')
         scenarios.EFFECTS = tuple(e for e in scenarios.EFFECTS if e[1] in wanted)
         run['effects'] = wanted
+    # A scenario's own cleanup can replace Stopped with its error (a unit off USB
+    # fails every command in a finally:), and Rig.run records that as a failed
+    # scenario and goes on: the signal is also kept and checked after each one.
+    signalled = []
+
     def stop(signum, frame):
+        signalled.append(signum)
         raise Stopped(f'signal {signum}')
     # The finally below still recovers the device and writes the records.
     signal.signal(signal.SIGTERM, stop)
@@ -161,6 +167,8 @@ def main():
                 rig.run(name, fn, minutes=a.soak_minutes)
             else:
                 rig.run(name, fn)
+            if signalled:
+                raise Stopped(f'signal {signalled[0]}')
             if a.fail_fast and not rig.results[-1].get('passed'):
                 run['stopped'] = f'--fail-fast: {name} did not pass'
                 print(f'{name} did not pass; stopping (--fail-fast)')

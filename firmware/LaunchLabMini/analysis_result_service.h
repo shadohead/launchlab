@@ -43,7 +43,7 @@ class Service {
   void *stack_ = nullptr;
   StaticTask_t *block_ = nullptr;
   TaskHandle_t task_ = nullptr;
-  uint32_t launch_ = 0;
+  uint32_t launch_ = 0, plotRevision_ = 0;
   bool ready_ = false, failed_ = false, recordPending_ = false;
   bool preview_ = false;
   unsigned snapshotCount_ = 0, lastFitMs_ = 0;
@@ -153,6 +153,7 @@ public:
     const Decay::Results *fit = nullptr;
     const Decay::Session *input = nullptr;
     const Decay::Curve *curve = nullptr;
+    uint32_t revision = 0;
   };
   Plot plot(const AnalysisMode::Session &session) const {
     if (launch_ != session.number() || preview_ != session.running())
@@ -162,7 +163,7 @@ public:
     const auto *shown = ready_ ? job_ : previous_;
     if (!shown)
       return {};
-    return {&shown->results, &shown->input, shown->results.best >= 0 ? &shown->winner : nullptr};
+    return {&shown->results, &shown->input, shown->results.best >= 0 ? &shown->winner : nullptr, plotRevision_};
   }
   bool busy() const { return task_ != nullptr; }
   bool ready() const { return ready_ && !preview_; }
@@ -234,6 +235,7 @@ public:
       } else if (task_) {
         reap();
         releasePrevious();
+        ++plotRevision_;
         ready_ = true;
         needsRecord_ = !preview_;
         if (preview_) {
@@ -263,10 +265,12 @@ public:
       };
       const StaminaFinish::LiveFit fit{ms, s.rpm(), publishedSupport_.original, publishedSupport_.accepted};
       const unsigned count = currentTrace ? trace->count() : 0;
-      double finish = StaminaFinish::predict(fit, publications_, count, reading, forecastScratch_, earlyReference_);
+      auto *history = currentTrace ? trace->forecastHistory() : nullptr;
+      double finish = StaminaFinish::predict(fit, publications_, count, reading, forecastScratch_, earlyReference_,
+          StaminaFinish::WEIGHTS, history ? &history->stamina : nullptr);
       if (audio && audio->launch() == s.number())
         finish = audioForecast_.predict(ms, s.rpm(), finish, count, reading,
-            [&](unsigned i) { return audio->row(i); }, forecastScratch_.clock);
+            [&](unsigned i) { return audio->row(i); }, forecastScratch_.clock, history ? &history->audio : nullptr);
       forecast_ = {ms, rawCount, float(finish)};
     }
     if (ready_ && s.results() && needsRecord_) {

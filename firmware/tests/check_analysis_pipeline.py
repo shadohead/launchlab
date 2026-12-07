@@ -4,6 +4,11 @@ from pathlib import Path
 import os, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 source=(root/'LaunchLabMini/LaunchLabMini.ino').read_text()
+# Pitch-inclusive covariance reuses the Huber factor from the cap pass. A
+# second speed() here costs a tangent per observation and pass.
+riccati=(root/'LaunchLabMini/fixed_riccati.h').read_text()
+covariance=riccati.split('double sum = 0, meanTime',1)[1].split('if (!(variance > 0))',1)[0]
+assert 'includePitch ? p.t : huberFactor(i)' in covariance
 def function(name):
     start=source.index('static void '+name+'(')
     end=source.index('{',start)+1; depth=1

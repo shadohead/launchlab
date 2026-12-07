@@ -27,7 +27,7 @@ public:
   static constexpr unsigned SLOTS=Store::LOGICAL;
   static_assert(SLOTS==Appearance::LOADED,"one store slot per loaded effect ID");
   struct Info {
-    bool installed=false,playable=false;
+    bool installed=false,playable=false,readFailed=false;
     char name[LoadableFx::MAX_NAME+1]={};
     uint32_t duration=0;uint8_t fallback=LoadableFx::Program::NO_FALLBACK;
     uint64_t uid=0;uint16_t revision=0;uint8_t engine=0;
@@ -52,7 +52,8 @@ public:
   bool holdsHot()const{return hot_!=nullptr;}
 
   // Opens the store and reads every slot; installs the Appearance hooks.
-  typename Store::Open begin(Flash &flash) {
+  typename Store::Open begin(Flash &flash,void (*songFound)()=nullptr) {
+    songFound_=songFound;
     instance()=this;
     auto &h=Appearance::loadedHooks();
     h.playable=[](unsigned e){return instance() && instance()->playable(e);};
@@ -88,9 +89,14 @@ public:
     return r;
   }
   typename Store::Result remove(unsigned slot){current_=-1;soundSlot_=-1;const auto r=store_.remove(slot);read(slot);return r;}
-  // A restore's effect into its own slot (EffectStore::putAt).
-  typename Store::Result restore(unsigned slot,const uint8_t *file,size_t bytes,const uint8_t *source,size_t sourceBytes) {
-    current_=-1;const auto r=store_.putAt(slot,file,bytes,source,sourceBytes);refresh();return r;
+  // Restore every file to its backed-up slot, then read what landed,
+  // including the slots that survived a partial clear or replace.
+  template<class Entry> typename Store::Result restore(const Entry *entries,unsigned count) {
+    auto r=store_.clear();
+    for(unsigned i=0;i<count && r==Store::Result::Ok;++i) {
+      const auto &e=entries[i];r=store_.putAt(e.slot,e.file,e.fileBytes,e.source,e.sourceBytes);
+    }
+    refresh();return r;
   }
   typename Store::Result clear(){current_=-1;const auto r=store_.clear();refresh();return r;}
 
@@ -154,15 +160,18 @@ private:
     if(!e.used)return;
     i.installed=true;i.uid=e.uid;
     size_t n=0;
-    if(!file_ || !store_.readFile(s,file_,fileCapacity_,n))return;
+    if(e.state==Store::State::Damaged)return;
+    if(!file_ || !store_.readFile(s,file_,fileCapacity_,n)){i.readFailed=true;return;}
     i.engine=n>5?file_[5]:0;
     LoadableFx::Program p;
     if(LoadableFx::load(file_,n,p)!=LoadableFx::Error::None)return;
     std::memcpy(i.name,p.name,sizeof(i.name));i.duration=p.duration;i.fallback=p.fallback;i.revision=p.revision;
     i.sound=p.hasSound;i.song=p.hasSong;i.soundSamples=p.soundSamples();i.crc=LoadableFx::get32(file_+28);
     i.playable=LoadableFx::hotBytes(p)<=LoadableFx::HOT_BYTES;
+    if(songFound_ && songOf(Appearance::FIRST_LOADED+s))songFound_();
   }
-  // The effect's program, read and placed unless it is the one already placed.
+public:
+  // Place the selected file before the first frame starts its execution guard.
   bool prepare(unsigned effect) {
     if(!playable(effect))return false;
     if(!hot_ && hotMemory_)hot_=hotMemory_();
@@ -174,6 +183,8 @@ private:
        !LoadableFx::place(program_,hot_,LoadableFx::HOT_BYTES))return false;
     current_=s;return true;
   }
+private:
+  void (*songFound_)()=nullptr;
   Store store_;
   LoadableFx::Engine engine_;LoadableFx::Program program_;
   uint8_t *file_;size_t fileCapacity_;uint8_t *hot_;HotMemory hotMemory_=nullptr;

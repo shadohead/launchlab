@@ -53,6 +53,16 @@ int main() {
     LogStore again;assert(again.open(f)==Log::Open::Ready);
     PracticeHistory back;uint32_t mirrored=0;assert(again.loadHistory(back,mirrored) && same(back,h) && mirrored==7);
   }
+  // Even an unreadable older or blank copy could have held the newest layout.
+  for(unsigned copy=0;copy<2;++copy) {
+    Nor f;LogStore s;assert(s.open(f)==Log::Open::Formatted);
+    const auto h=pulls(3);assert(s.saveHistory(h,1));
+    const auto before=f.bytes;const unsigned erases=f.erases;
+    f.failReadAt=FlashLayout::SUPER_OFFSET[copy];
+    assert(s.open(f)==Log::Open::Failed && !s.isOpen() && f.erases==erases && f.bytes==before);
+    assert(s.open(f)==Log::Open::Ready);
+    PracticeHistory back;uint32_t m=0;assert(s.loadHistory(back,m) && same(back,h) && m==1);
+  }
   // Another firmware's leftovers (random bytes everywhere): formatted the
   // same way, and the regions this firmware does not own stay as they were.
   {
@@ -108,6 +118,9 @@ int main() {
         PowerDiagnostics::Image p;assert(r.loadPower(p,m) && p.count==power.count);
       }
     }
+    static_assert(Log::RECORD_HEADER+HISTORY_BYTES==2688 && Log::SECTOR-Log::HEADER==4064,"documented wear budget");
+    unsigned total=0;for(unsigned i=0;i<s.log().sectors();++i)total+=s.log().eraseCount(i);
+    assert(total>=2000);  // includes each sector's initial erase
     unsigned low=~0u,high=0;
     for(unsigned i=0;i<s.log().sectors();++i){low=std::min(low,s.log().eraseCount(i));high=std::max(high,s.log().eraseCount(i));}
     // One sector keeps the only bests record; every other one wears evenly.

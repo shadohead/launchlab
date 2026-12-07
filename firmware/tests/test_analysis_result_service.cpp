@@ -67,6 +67,34 @@ static void testPaceWindows() {
   assert(finish(20000, Paces{}, Paces{}) == 100.);
 }
 
+static void testAppendOnlyForecast() {
+  AudioFinish::RpmHistory history;
+  AcousticClock::Scratch scratch;
+  StaminaFinish::Counts counts;StaminaFinish::Publications published;
+  StaminaFinish::Scratch a,b;StaminaFinish::EarlyReference earlyA,earlyB;
+  unsigned calls=0;
+  auto get=[&](unsigned i){
+    ++calls;return StaminaFinish::Observation{200+i*100,float(i%7?7000-i:0),i%11==0,i%13==0};
+  };
+  for(unsigned ms:{10000u,10199u,10200u,16000u,31000u,150000u,295000u}) {
+    for(unsigned slots:{ms/100-10,ms/100+3}) { // a late delivery, then windows still in flight
+      StaminaFinish::LiveFit fit{ms,7500,0,0};
+      calls=0;
+      const double whole=StaminaFinish::predict(fit,published,slots,get,a,earlyA);
+      const unsigned fullCalls=calls;calls=0;
+      assert(whole==StaminaFinish::predict(fit,published,slots,get,b,earlyB,StaminaFinish::WEIGHTS,&counts));
+      if(ms>=150000 && slots==ms/100+3)assert(calls+slots-36<fullCalls);
+      calls=0;
+      const auto cached=AudioFinish::rpmFeatures(ms,7500,slots,get,scratch,history);
+      if(ms>=150000 && slots==ms/100+3)assert(calls<slots+32);
+      const auto full=AudioFinish::rpmFeatures(ms,7500,slots,get,scratch);
+      assert(cached.launch==full.launch && cached.logCount==full.logCount && cached.ratio==full.ratio);
+      assert(cached.log10==full.log10 && cached.openingRatio==full.openingRatio && cached.neighbor==full.neighbor);
+      assert(cached.live.timeAt3k==full.live.timeAt3k && cached.live.secondsPerUnit==full.live.secondsPerUnit);
+      assert(cached.opening.timeAt3k==full.opening.timeAt3k && cached.opening.secondsPerUnit==full.opening.secondsPerUnit);
+    }
+  }
+}
 static void testLiveAudioForecast() {
   AnalysisResult::Service service;
   AnalysisMode::Session spin;
@@ -89,7 +117,7 @@ static void testLiveAudioForecast() {
 }
 
 int main(){
-  testLiveAudioForecast();
+  testAppendOnlyForecast();testLiveAudioForecast();
   testEarlyReference();
   testPaceWindows();
   // The frozen stamina fallback starts at ten seconds with no mic. It keeps
@@ -180,7 +208,8 @@ int main(){
   }
   AnalysisResult::Service service;AnalysisMode::Session session;
   uint16_t slots[3000]={},raw[3000]={};uint8_t recovery[(3000+7)/8]={},confidence[3000]={};
-  MicTrace::Trace trace(slots,3000,raw,recovery,confidence);
+  MicTrace::Trace::ForecastHistory history;
+  MicTrace::Trace trace(slots,3000,raw,recovery,confidence,&history);
   session.begin(1,true,10000,1000000);trace.begin(1,10000);
   for(unsigned i=0;i<150;++i){MicTrace::Step s;s.launch=1;s.index=i;s.rpm=9000-i*20;s.rawRpm=s.rpm+10;
     if(i==10){s.recovered=true;s.pitchConfidence=192;}
@@ -189,6 +218,8 @@ int main(){
   assert(trace.rawRpm(10)==8810 && trace.rejectedRpm(10)==0);
   uint64_t now=17000000; // 16 seconds elapsed; the trace contains a fresh reading.
   assert(service.tick(true,session,&trace,now) && service.busy());
+  // The live forecast keeps its running sums in the history the trace's owner gave.
+  assert(history.stamina.next>0 && history.stamina.last>0);
   MicTrace::Step returned;returned.launch=1;returned.index=152;returned.rpm=5960;returned.rawRpm=5960;
   trace.add(returned);
   for(unsigned wait=0;service.busy() && wait<10000;++wait){service.tick(true,session,&trace,now);vTaskDelay(1);}
@@ -206,7 +237,7 @@ int main(){
   assert(!service.tick(true,session,&trace,now+1999999));
   assert(service.tick(true,session,&trace,now+2000000) && service.busy());
   const auto refitting=service.plot(session);
-  assert(refitting.fit==shown.fit && refitting.input==shown.input && refitting.curve==shown.curve);
+  assert(refitting.revision==shown.revision && refitting.fit==shown.fit && refitting.input==shown.input && refitting.curve==shown.curve);
   assert(refitting.input->count==150 && refitting.curve->end==oldCurve.end);
   for(unsigned i=0;i<Decay::CURVE_POINTS;++i)assert(refitting.curve->rpm[i]==oldCurve.rpm[i]);
   assert(!service.matches(session) && !service.results() && !service.input()); // No extra exporter publication.
@@ -214,7 +245,7 @@ int main(){
   assert(service.publishedSupport(1).original==support.original);
   for(unsigned wait=0;service.busy() && wait<10000;++wait){service.tick(true,session,&trace,now+2000000);vTaskDelay(1);}
   assert(service.input()->count==151 && !service.tick(true,session,&trace,now+7000000));
-  assert(service.plot(session).input==service.input() && service.plot(session).input->count==151 && allocations==1);
+  assert(service.plot(session).revision!=shown.revision && service.plot(session).input==service.input() && service.plot(session).input->count==151 && allocations==1);
   // Allocation/task failures during a refit preserve the displayed snapshot.
   for(unsigned failure=1;failure<=5;++failure){
     auto prior=service.plot(session);
@@ -262,6 +293,7 @@ int main(){
   assert(service.ready() && service.results()->endpointEstimate && service.details()->complete);
   service.tick(false,session,&trace);assert(!service.ready() && !service.plot(session).curve);
   service.tick(false,session,&trace);session.begin(2,true,9000,2000000);session.tick(302000000);session.nextResult();trace.begin(2,9000);
+  assert(!history.stamina.next && !history.stamina.last); // A new launch starts its sums again.
   service.tick(true,session,&trace);tries=0;while(service.busy() && ++tries<10000){service.tick(true,session,&trace);vTaskDelay(1);}
   assert(service.ready() && !service.input()->hasStop && !service.results()->actualStopValid);
   assert(!service.results()->endpointEstimate && !service.winner());

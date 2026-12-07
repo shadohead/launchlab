@@ -77,7 +77,7 @@ KEEP_AWAKE = [
      'a pull being measured: OpticalSleepGuard::MEASURE_LIMIT_MS (test_motion_activity, HIL sleep_blockers)'),
     # ---- Ways out of the shutdown flush without sleeping.
     ('flushForShutdown', 'if(!acquisition.request(force?Action::ShutdownForce:Action::ShutdownBegin,s.launches))return ShutdownFlush::Busy;',
-     'the detector busy: OpticalSleepGuard forces the stop after FORCE_AFTER refusals (test_acquisition_owner, HIL sleep_blockers)'),
+     'a missing task already satisfies the stop; a live owner must acknowledge it, forced after FORCE_AFTER optical refusals (test_acquisition_owner, HIL sleep_blockers)'),
     ('flushForShutdown', 'return ShutdownFlush::NewPull;',
      'a pull accepted during the flush, a person pulling'),
     ('flushForShutdown', 'Serial.printf("POWER_OFF_DEFERRED %s_save_failed refusals=%u limit=%u\\n",calibrationFailed?"calibration":historyFailed?"history":"best",',
@@ -107,6 +107,9 @@ KEEP_AWAKE = [
     ('autoPowerOff', 'if((usbAwake.inhibited(now) && !dry) || !inactivity.due(now,measuring))return;', 'as the two lines above'),
     ('autoPowerOff', 'Serial.printf("POWER_OFF_DEFERRED optical_busy refusals=%u launch=%d force_next=%d retry_s=60\\n",',
      'OpticalSleepGuard forces the next stop after FORCE_AFTER refusals (HIL sleep_blockers)'),
+    ('autoPowerOff', 'if(analysisHoldsShutdown(now,now))return;',
+     'a frozen calibration gets STOP_LIMIT_MS from the first shutdown request, then the page closes and ShutdownSaveGuard applies '
+     '(check_analysis_lifecycle, check_power_key_pipeline, HIL sleep_blockers); the side key shares this bound from its first click'),
     ('autoPowerOff', 'if(micListener.holdsSleep(now)){leaveMicPage();return;}',
      'the Mic RPM page: leaving it stops the mic, and a stop that never ends holds the sleep MicSession::STOP_LIMIT_MS at most '
      '(test_mic_session, check_usb_pipeline, HIL sleep_blockers)'),
@@ -115,7 +118,8 @@ KEEP_AWAKE = [
     ('autoPowerOff', 'Serial.println(dry?"POWER_OFF_DEFERRED sleep_dry_run":"POWER_OFF_DEFERRED usb_host_attached_before_sleep");',
      'the HIL dry run, or a computer attached at the last moment: USB power'),
     ('autoPowerOff', 'Serial.printf("POWER_OFF_DEFERRED reason=%s restored=%d retry_s=%u\\n",dry?"sleep_dry_run":usbCancelled?"usb_host_attached":"shake_sleep_failed",restored,usbCancelled?0:60);',
-     'after a power-off PM1 refused: retried every 60 s (an IMU that cannot be armed sleeps for the side key, check_usb_pipeline)'),
+     'PM1 REFUSAL_LIMIT allows two awake restores, then timed ESP deep sleep with loads down (USB_RECHECK_US) (check_pm1_idle, HIL sleep_blockers); '
+     'a refused unused-wake count makes this sleep key-only (check_usb_pipeline); an unverified VIN IRQ gets USB_RECHECK_US (check_pm1_idle)'),
     ('autoPowerOff', '} else Serial.println("POWER_OFF_DEFERRED imu_bus_busy");',
      'the IMU bus busy for one attempt: retried every 60 s'),
     # ---- Ways the blocked Wipe page stays on (it writes nothing either way).
@@ -125,7 +129,7 @@ KEEP_AWAKE = [
     ('wipeBlockedPowerOff', 'if(dry){Serial.println("POWER_OFF_DEFERRED reason=sleep_dry_run wipe_blocked=1 retry_s=60");return;}',
      'the HIL dry run, HIL builds only'),
     ('wipeBlockedPowerOff', 'Serial.println("POWER_OFF_DEFERRED reason=pm1_power_off_refused wipe_blocked=1 retry_s=60");',
-     'a power-off PM1 refused: retried WipeBlockedPower::RETRY_MS later (check_wipe_pipeline)'),
+     'PM1 REFUSAL_LIMIT bounds awake retries here and at the side key too (check_pm1_idle, check_wipe_pipeline, HIL sleep_blockers)'),
 ]
 
 FUNCTION = re.compile(r'^(?:LOOP_HELPER )?(?:static )?(?:IRAM_ATTR )?[\w:<>]+[\s*&]+(\w+)\([^;]*$')

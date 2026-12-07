@@ -50,21 +50,21 @@ public:
   // Unformatted (prepare() adds it). A newer layout, or an effect region
   // other than this one: Unsupported, and the partition is left alone.
   Open open(Flash &flash) {
-    flash_=&flash;open_=false;prepared_=0;
+    flash_=&flash;state_=Open::Failed;prepared_=0;
     for(auto &e:logical_)e=Entry();
     for(auto &e:gone_)e=Entry();
     for(auto &u:slotUsed_)u=false;
-    FlashLayout::Superblock sb;
-    if(!readSuperblock(sb,copy_)){table_=FlashLayout::Superblock();haveTable_=false;return Open::Unformatted;}
-    table_=sb;haveTable_=true;
-    if(sb.version>FlashLayout::LAYOUT_VERSION)return Open::Unsupported;
-    const auto *r=sb.find(FlashLayout::Effects);
-    if(!r)return Open::Unformatted;
-    if(r->offset!=FlashLayout::EFFECTS_OFFSET || r->size!=FlashLayout::EFFECTS_BYTES)return Open::Unsupported;
-    if(!scan())return Open::Failed;
-    open_=true;return Open::Ready;
+    if(!FlashLayout::readSuperblock(flash,table_,copy_))return state_;
+    if(copy_==2)return state_=Open::Unformatted;
+    if(table_.version>FlashLayout::LAYOUT_VERSION)return state_=Open::Unsupported;
+    const auto *r=table_.find(FlashLayout::Effects);
+    if(!r)return state_=Open::Unformatted;
+    if(r->offset!=FlashLayout::EFFECTS_OFFSET || r->size!=FlashLayout::EFFECTS_BYTES)return state_=Open::Unsupported;
+    if(!scan())return state_;
+    return state_=Open::Ready;
   }
-  bool isOpen()const{return open_;}
+  Open state()const{return state_;}
+  bool isOpen()const{return state_==Open::Ready;}
 
   // Adds the effect region, a sector per call so the caller can keep its
   // loop running (144 erases, 14-30 ms each): true when done. The region's
@@ -75,8 +75,8 @@ public:
   // part way only means erasing again.
   bool prepareStep(bool &failed) {
     failed=false;
-    if(open_)return true;
-    if(haveTable_ && (table_.version>FlashLayout::LAYOUT_VERSION || table_.find(FlashLayout::Effects))){failed=true;return false;}
+    if(isOpen())return true;
+    if(state_!=Open::Unformatted){failed=true;return false;}
     if(prepared_<PHYSICAL*4) {
       if(!flash_->erase(FlashLayout::EFFECTS_OFFSET+prepared_*SECTOR,SECTOR)){failed=true;return false;}
       ++prepared_;return false;
@@ -85,11 +85,12 @@ public:
     // Another store may have registered its region since open(). Preserve
     // the current layout when committing the effect region.
     FlashLayout::Superblock current;unsigned currentCopy=0;
-    if(readSuperblock(current,currentCopy)){
+    if(!FlashLayout::readSuperblock(*flash_,current,currentCopy)){failed=true;return false;}
+    if(currentCopy!=2){
       if(current.version!=FlashLayout::LAYOUT_VERSION || current.find(FlashLayout::Effects)){failed=true;return false;}
-      table_=current;copy_=currentCopy;haveTable_=true;
-    } else if(haveTable_){failed=true;return false;}
-    if(haveTable_) {
+      table_=current;copy_=currentCopy;
+    } else if(copy_!=2){failed=true;return false;}
+    if(copy_!=2) {
       sb=table_;
       if(sb.count>=FlashLayout::MAX_REGIONS){failed=true;return false;}
       sb.regions[sb.count++]={FlashLayout::Effects,0,FlashLayout::EFFECTS_OFFSET,FlashLayout::EFFECTS_BYTES};
@@ -130,7 +131,7 @@ public:
   }
 private:
   template<class Referenced> Result write(const uint8_t *file,size_t fileBytes,const uint8_t *source,size_t sourceBytes,Referenced referenced,int forced,unsigned &slot) {
-    if(!open_)return Result::Unavailable;
+    if(!isOpen())return Result::Unavailable;
     if(fileBytes+sourceBytes>MAX_PAYLOAD || fileBytes>0xffff || sourceBytes>0xffff)return Result::TooLarge;
     LoadableFx::Program p;const LoadableFx::Error e=LoadableFx::load(file,fileBytes,p,false);
     if(e==LoadableFx::Error::Engine)return Result::Engine;
@@ -156,11 +157,12 @@ private:
     // Erase, payload, read back, header last.
     if(!flash_->erase(at,SLOT_BYTES))return Result::WriteFailed;
     if(!flash_->write(at+HEADER,file,fileBytes) || (sourceBytes && !flash_->write(at+HEADER+fileBytes,source,sourceBytes)))return Result::WriteFailed;
-    if(payloadCrc(at,uint32_t(fileBytes)+uint32_t(sourceBytes))!=crc)return Result::WriteFailed;
+    uint32_t verified;
+    if(!payloadCrc(at,uint32_t(fileBytes)+uint32_t(sourceBytes),verified) || verified!=crc)return Result::WriteFailed;
     uint8_t h[HEADER];encodeHeader(h,uint8_t(target),p.fallback,sequence,uint16_t(fileBytes),uint16_t(sourceBytes),p.uid,crc);
     if(!flash_->write(at,h,HEADER))return Result::WriteFailed;
     Entry fresh;
-    if(!readHeader(unsigned(physical),fresh) || fresh.sequence!=sequence)return Result::WriteFailed;
+    if(!readHeader(unsigned(physical),fresh) || !fresh.used || fresh.sequence!=sequence)return Result::WriteFailed;
     slotUsed_[physical]=true;highest_=sequence;
     // The replaced copy goes only now that the new one is whole.
     const Entry old=logical_[target];
@@ -172,7 +174,7 @@ public:
   // Tombstones the slot (one byte): the effect is gone, its uid and fallback
   // kept for the records that still name it; the caller keeps those records.
   Result remove(unsigned slot) {
-    if(!open_)return Result::Unavailable;
+    if(!isOpen())return Result::Unavailable;
     if(slot>=LOGICAL || !logical_[slot].used)return Result::NotFound;
     const Entry e=logical_[slot];const uint8_t gone=0;
     if(!flash_->write(slotOffset(e.physical)+7,&gone,1))return Result::WriteFailed;
@@ -181,7 +183,7 @@ public:
     return Result::Ok;
   }
   Result clear() {
-    if(!open_)return Result::Unavailable;
+    if(!isOpen())return Result::Unavailable;
     for(unsigned i=0;i<LOGICAL;++i)if(logical_[i].used && remove(i)!=Result::Ok)return Result::WriteFailed;
     return Result::Ok;
   }
@@ -193,15 +195,6 @@ public:
 private:
   static uint32_t slotOffset(unsigned physical){return FlashLayout::EFFECTS_OFFSET+physical*SLOT_BYTES;}
   bool holdsTombstone(unsigned physical)const{for(const auto &g:gone_)if(g.deleted && g.physical==physical)return true;return false;}
-  bool readSuperblock(FlashLayout::Superblock &best,unsigned &copy) {
-    bool found=false;
-    for(unsigned i=0;i<2;++i) {
-      typename FlashLayout::Superblock::Image b;FlashLayout::Superblock s;
-      if(!flash_->read(FlashLayout::SUPER_OFFSET[i],b.data(),b.size()) || !s.decode(b.data()))continue;
-      if(!found || int32_t(s.sequence-best.sequence)>0){best=s;copy=i;found=true;}
-    }
-    return found;
-  }
   static void encodeHeader(uint8_t *h,uint8_t logical,uint8_t fallback,uint32_t sequence,uint16_t fileBytes,uint16_t sourceBytes,uint64_t uid,uint32_t crc) {
     std::memset(h,0xff,HEADER);
     FlashLayout::put32(h,MAGIC);h[4]=1;h[5]=logical;h[6]=fallback;
@@ -209,24 +202,26 @@ private:
     FlashLayout::put32(h+16,uint32_t(uid));FlashLayout::put32(h+20,uint32_t(uid>>32));FlashLayout::put32(h+24,crc);
     FlashLayout::put32(h+28,FlashLayout::crc32(h,28));
   }
+  // A readable invalid header is an empty entry. An I/O failure stops the scan.
   bool readHeader(unsigned physical,Entry &e)const {
-    uint8_t h[HEADER];
+    e=Entry();uint8_t h[HEADER];
     if(!flash_->read(slotOffset(physical),h,HEADER))return false;
     const bool deleted=h[7]!=0xff;h[7]=0xff;
-    if(FlashLayout::get32(h)!=MAGIC || h[4]!=1 || h[5]>=LOGICAL || FlashLayout::get32(h+28)!=FlashLayout::crc32(h,28))return false;
-    e=Entry();e.used=!deleted;e.deleted=deleted;e.physical=uint8_t(physical);e.logical=h[5];e.fallback=h[6];e.sequence=FlashLayout::get32(h+8);
+    if(FlashLayout::get32(h)!=MAGIC || h[4]!=1 || h[5]>=LOGICAL || FlashLayout::get32(h+28)!=FlashLayout::crc32(h,28))return true;
+    e.used=!deleted;e.deleted=deleted;e.physical=uint8_t(physical);e.logical=h[5];e.fallback=h[6];e.sequence=FlashLayout::get32(h+8);
     e.fileBytes=FlashLayout::get16(h+12);e.sourceBytes=FlashLayout::get16(h+14);
     e.uid=uint64_t(FlashLayout::get32(h+16))|uint64_t(FlashLayout::get32(h+20))<<32;e.crc=FlashLayout::get32(h+24);
-    return uint32_t(e.fileBytes)+e.sourceBytes<=MAX_PAYLOAD;
+    if(uint32_t(e.fileBytes)+e.sourceBytes>MAX_PAYLOAD)e=Entry();
+    return true;
   }
-  uint32_t payloadCrc(uint32_t at,uint32_t n)const {
-    uint8_t chunk[256];uint32_t crc=0;
+  bool payloadCrc(uint32_t at,uint32_t n,uint32_t &crc)const {
+    uint8_t chunk[256];crc=0;
     for(uint32_t done=0;done<n;) {
       const uint32_t k=std::min<uint32_t>(sizeof(chunk),n-done);
-      if(!flash_->read(at+HEADER+done,chunk,k))return ~crc;  // differs from any CRC computed so far
+      if(!flash_->read(at+HEADER+done,chunk,k))return false;
       crc=FlashLayout::crc32(chunk,k,crc);done+=k;
     }
-    return crc;
+    return true;
   }
   // Every slot: a valid header claims its logical slot (the higher sequence
   // wins; the other copy is erased now, finishing a replace that power cut
@@ -236,14 +231,16 @@ private:
   bool scan() {
     highest_=0;
     for(unsigned i=0;i<PHYSICAL;++i) {
-      Entry e;if(!readHeader(i,e))continue;
+      Entry e;if(!readHeader(i,e))return false;
+      if(!e.used && !e.deleted)continue;
       const unsigned slot=e.logical;
       if(int32_t(e.sequence-highest_)>0)highest_=e.sequence;
       if(e.deleted) {
         if(!gone_[slot].deleted || int32_t(e.sequence-gone_[slot].sequence)>0)gone_[slot]=e;
         continue;
       }
-      if(payloadCrc(slotOffset(i),uint32_t(e.fileBytes)+e.sourceBytes)!=e.crc)e.state=State::Damaged;
+      uint32_t crc;if(!payloadCrc(slotOffset(i),uint32_t(e.fileBytes)+e.sourceBytes,crc))return false;
+      if(crc!=e.crc)e.state=State::Damaged;
       Entry &have=logical_[slot];
       if(have.used) {
         const bool newer=int32_t(e.sequence-have.sequence)>0;
@@ -258,14 +255,14 @@ private:
   }
   bool readPart(unsigned slot,bool file,uint8_t *out,size_t capacity,size_t &bytes)const {
     bytes=0;
-    if(!open_ || slot>=LOGICAL || !logical_[slot].used || logical_[slot].state!=State::Ok)return false;
+    if(!isOpen() || slot>=LOGICAL || !logical_[slot].used || logical_[slot].state!=State::Ok)return false;
     const Entry &e=logical_[slot];const size_t n=file?e.fileBytes:e.sourceBytes;
     if(n>capacity)return false;
     if(!flash_->read(slotOffset(e.physical)+HEADER+(file?0:e.fileBytes),out,n))return false;
     bytes=n;return true;
   }
-  Flash *flash_=nullptr;bool open_=false,haveTable_=false;
-  FlashLayout::Superblock table_;unsigned copy_=0,prepared_=0;
+  Flash *flash_=nullptr;Open state_=Open::Failed;
+  FlashLayout::Superblock table_;unsigned copy_=2,prepared_=0;
   Entry logical_[LOGICAL],gone_[LOGICAL];bool slotUsed_[PHYSICAL]={};
   unsigned next_=0;uint32_t highest_=0;
 };

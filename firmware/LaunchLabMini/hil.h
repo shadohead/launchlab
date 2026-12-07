@@ -46,6 +46,7 @@ inline bool blockedCommand(const char *cmd) {
   return false;
 }
 inline std::atomic<uint32_t> gateHolds{0},gateHeldMs{0},gateActive{0};
+inline uint32_t gateButtonPolls=0;
 
 // ---- Reply accounting. The USB TX path drops output it cannot drain within
 // its 10 ms timeout (a short write) or, once it has marked the host gone,
@@ -197,9 +198,9 @@ inline void status() {
     (unsigned long)f.lengthFail.load(),(unsigned long)f.dataFail.load(),(unsigned long)f.corrupt.load(),(unsigned long)f.garble.load(),
     (unsigned long)f.overflow.load(),(unsigned long)f.oversize.load(),(unsigned long)f.stall.load(),
     (unsigned long)f.jitterUs.load(),(unsigned long)f.sensorJitterUs.load(),(long)f.driftPpm.load(),(unsigned long)f.freeze.load());
-  Hil::reply("HIL_FAULTS nvs_writes=%lu nvs_failed=%lu nvs_slowed=%lu nvs_pending_fail=%lu nvs_pending_slow=%lu gate_holds=%lu gate_held_ms=%lu gate_active=%lu uploads=%lu upload_errors=%lu\n",
+  Hil::reply("HIL_FAULTS nvs_writes=%lu nvs_failed=%lu nvs_slowed=%lu nvs_pending_fail=%lu nvs_pending_slow=%lu gate_holds=%lu gate_held_ms=%lu gate_active=%lu gate_button_polls=%lu uploads=%lu upload_errors=%lu\n",
     (unsigned long)nvs.writes,(unsigned long)nvs.failed,(unsigned long)nvs.slowed,(unsigned long)nvs.fail,(unsigned long)nvs.slow,
-    (unsigned long)gateHolds.load(),(unsigned long)gateHeldMs.load(),(unsigned long)gateActive.load(),(unsigned long)uploads,(unsigned long)uploadErrors);
+    (unsigned long)gateHolds.load(),(unsigned long)gateHeldMs.load(),(unsigned long)gateActive.load(),(unsigned long)gateButtonPolls,(unsigned long)uploads,(unsigned long)uploadErrors);
 }
 }
 
@@ -253,7 +254,7 @@ static void hilFeedProbe(bool streaming,uint32_t statusRuns,uint32_t saves,uint3
   if(streaming && last) {
     const uint32_t gap=uint32_t(now-last);hilFeedMaxUs=std::max(hilFeedMaxUs,gap);
     if(gap>=48000 && hilFeedGapCount<32)
-      hilFeedGaps[hilFeedGapCount++]={uint32_t(now/1000),gap,uint8_t(statusRuns-lastStatus),uint8_t(saves-lastSaves),uint8_t(drawn!=lastDrawn)};
+      hilFeedGaps[hilFeedGapCount++]={uint32_t(now/1000),gap,uint8_t(statusRuns!=lastStatus),uint8_t(saves-lastSaves),uint8_t(drawn!=lastDrawn)};
   }
   last=streaming?now:0;lastStatus=statusRuns;lastSaves=saves;lastDrawn=drawn;
 }
@@ -277,6 +278,24 @@ LOOP_HELPER static void hilBoot() {
 static void previewBestEffect(Appearance::Effect effect);
 #include "hil_fx.h"
 
+// Exercise both openers on the unit's layout without allowing either to format it.
+static void hilSuperRead(unsigned copy) {
+  struct Probe:SpiffsFlash {
+    unsigned mutations=0;
+    bool write(uint32_t,const void *,size_t){++mutations;return false;}
+    bool erase(uint32_t,size_t){++mutations;return false;}
+  } flash;
+  auto log=HistoryLog::scratch<FlashLog<Probe>>();
+  auto effects=HistoryLog::scratch<EffectStore<Probe>>();
+  if(copy>1 || !log || !effects || !flash.begin()){Hil::replyLine("HIL_ERR superread");return;}
+  flash.failReadAt=FlashLayout::SUPER_OFFSET[copy];
+  const bool logFailed=log->open(flash)==FlashLog<Probe>::Open::Failed;
+  flash.failReadAt=FlashLayout::SUPER_OFFSET[copy];
+  const bool effectsFailed=effects->open(flash)==EffectStore<Probe>::Open::Failed;
+  bool failed=false;const bool prepared=effects->prepareStep(failed);
+  Hil::reply("HIL_OK superread history=%d effects=%d refused=%d mutations=%u\n",logFailed,effectsFailed,!prepared && failed,flash.mutations);
+}
+
 LOOP_HELPER static void hilCommand(char *line) {
   using Hil::optical;using Hil::imu;
   char *save=nullptr;
@@ -289,9 +308,9 @@ LOOP_HELPER static void hilCommand(char *line) {
   // Resynchronization point after a failed upload (also a no-op when idle).
   if(!strcmp(cmd,"sync")){Hil::reply("HIL_SYNC reason=idle discarded=0\n");return;}
   if(!strcmp(cmd,"reset")) {
-    Hil::pullStartUs=0;optical().setMode(Hil::Optical::Mode::Pass);imu().setMode(Hil::Imu::Mode::Pass);
+    Hil::adcBacklogAt=0;Hil::pullStartUs=0;optical().setMode(Hil::Optical::Mode::Pass);imu().setMode(Hil::Imu::Mode::Pass);
     imu().faults.clear();Hil::nvs.fail=Hil::nvs.slow=Hil::nvs.unread=0;Hil::nvs.blind=false;Hil::nvs.armed=false;Hil::usbIdle=false;Hil::allowSleep=false;Hil::sleepDry=false;Hil::micStall=false;
-    Hil::sleepScale=1;hilFlushPull={};
+    Hil::sleepScale=1;hilFlushPull={};Hil::refuseCapture=Hil::refuseVinUnmask=false;Hil::refuseOff=0;Hil::skipOwner=0;
     Hil::replyLine("HIL_OK reset");return;
   }
   if(!strcmp(cmd,"opt")) {
@@ -366,6 +385,8 @@ LOOP_HELPER static void hilCommand(char *line) {
     // Optical sample 0 and IMU profile frame 0 (+offset) share one start time.
     const int32_t lead=int32_t(num(50));
     const int64_t start=esp_timer_get_time()+int64_t(std::max<int32_t>(lead,10))*1000;
+    const int32_t backlogMs=int32_t(num(-1)); // optional delay from sample zero
+    Hil::adcBacklogAt=backlogMs<0?0:start+int64_t(backlogMs)*1000;
     Hil::pullStartUs=start;++Hil::pullCount;
     Hil::reply("HIL_PULL n=%lu start_us=%lld optical=%s imu=%s\n",(unsigned long)Hil::pullCount.load(),(long long)start,
       Hil::Optical::name(optical().mode()),Hil::Imu::name(imu().mode()));return;
@@ -458,6 +479,16 @@ LOOP_HELPER static void hilCommand(char *line) {
     Hil::reply("HIL_OK gate ms=%lu started=%d\n",(unsigned long)ms,ok);return;
   }
   // Before the spike's fx* commands below, which would take it.
+  if(!strcmp(cmd,"superread")){hilSuperRead(unsigned(num(2)));return;}
+  if(!strcmp(cmd,"fxunread")) {
+    const unsigned slot=unsigned(num(32));const bool source=num(0)!=0;
+    using Store=EffectStore<SpiffsFlash>;
+    if(!loadedEffects || !loadedEffects->info(slot).playable){Hil::replyLine("HIL_ERR fxunread slot");return;}
+    const auto &e=loadedEffects->store().entry(slot);
+    if(source && !e.sourceBytes){Hil::replyLine("HIL_ERR fxunread source");return;}
+    spiffsFlash.failReadAt=FlashLayout::EFFECTS_OFFSET+e.physical*Store::SLOT_BYTES+Store::HEADER+(source?e.fileBytes:0);
+    Hil::replyLine("HIL_OK fxunread");return;
+  }
   if(!strcmp(cmd,"fxcut")) {
     // A power cut during the next loaded-effect writes: after this many bytes
     // programmed in the spiffs partition the unit restarts mid-write.
@@ -576,6 +607,15 @@ LOOP_HELPER static void hilCommand(char *line) {
   if(!strcmp(cmd,"usbidle")){Hil::usbIdle=num(1)!=0;Hil::reply("HIL_OK usbidle %d\n",Hil::usbIdle);return;}
   if(!strcmp(cmd,"sleepok")){Hil::allowSleep=num(1)!=0;Hil::reply("HIL_OK sleepok %d\n",Hil::allowSleep.load());return;}
   if(!strcmp(cmd,"sleepdry")){Hil::sleepDry=num(1)!=0;Hil::reply("HIL_OK sleepdry %d\n",Hil::sleepDry.load());return;}
+  if(!strcmp(cmd,"sleepfault")) {
+    const char *kind=arg();const unsigned value=unsigned(num(0));
+    if(kind && !strcmp(kind,"capture"))Hil::refuseCapture=value!=0;
+    else if(kind && !strcmp(kind,"vin"))Hil::refuseVinUnmask=value!=0;
+    else if(kind && !strcmp(kind,"off") && value<=5)Hil::refuseOff=value;
+    else if(kind && !strcmp(kind,"owner"))Hil::skipOwner=value?Hil::SKIP_OWNER:0;
+    else {Hil::replyLine("HIL_ERR sleepfault");return;}
+    Hil::reply("HIL_OK sleepfault %s %u\n",kind,value);return;
+  }
   if(!strcmp(cmd,"shakewake")) {
     // The sleep timer as a shake wake nobody has used yet starts it: the rig
     // cannot be shaken awake.
@@ -706,6 +746,11 @@ LOOP_HELPER static void hilCommand(char *line) {
       acquisition.request(Action::CheckpointEnd);
     }
     Hil::reply("HIL_OK newerforget ok=%d removed=%u\n",ok,removed);return;
+  }
+  if(!strcmp(cmd,"optclock")) {
+    const auto s=acquisition.snapshot();
+    Hil::reply("HIL_OPTCLOCK start_us=%llu end_us=%llu backlogs=%lu\n",(unsigned long long)s.burstStartHostUs,
+      (unsigned long long)s.burstEndHostUs,(unsigned long)Hil::adcBacklogs.load());return;
   }
   if(!strcmp(cmd,"adcstall")) {
     // !adcstall <ms>: no frames reach the owner for ms (Hil::adcSilentUntil);

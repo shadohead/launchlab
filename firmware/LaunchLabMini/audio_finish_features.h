@@ -100,52 +100,79 @@ struct Rpm {
     std::array<double, 10> neighbor;
 };
 
-// All readings are positive integer RPMs in the 100 ms trace slots. Only original locks
-// enter this model. A window is available 200 ms after its center.
-template<class Get>
-Rpm rpmFeatures(unsigned now, float ir, unsigned count, Get get, AcousticClock::Scratch &scratch) {
-    unsigned total = 0, to15 = 0, first10 = 0, first5 = 0, raw10 = 0, count30 = 0;
+// A live trace appends immutable slots. Stop at the first lock still inside
+// its 200 ms delivery window, so the next forecast considers it again.
+struct RpmHistory {
+    unsigned next = 0, through = 0, total = 0, to15 = 0, first10 = 0, first5 = 0, raw10 = 0, count30 = 0;
     unsigned first = 0, last = 0;
     double last30 = 0;
     std::array<unsigned, 5> tail{};
     std::array<float, 100> openingRpm{};
-    for (unsigned i = 0; i < count; ++i) {
-        auto p = get(i);
-        if (p.recovered || !(p.rpm > 0) || p.ms + 200 > now) continue;
-        const unsigned at = p.ms + 200;
-        if (at <= 10000) ++raw10;
-        if (p.rejected) continue;
-        if (at <= 10000 && first10 < openingRpm.size()) {
-            if (!first10) first = at;
-            openingRpm[first10++] = p.rpm;
-            if (at <= 5000) ++first5;
+    unsigned paceCount = 0;
+    StaminaFinish::Pace openingPace;
+
+    template<class Get>
+    void update(unsigned now, unsigned count, Get get) {
+        if (next > count || now < through) *this = {};
+        through = now;
+        for (; next < count; ++next) {
+            auto p = get(next);
+            if (p.recovered || !(p.rpm > 0)) continue;
+            const unsigned at = p.ms + 200;
+            if (at > now) break;
+            if (at <= 10000) ++raw10;
+            if (p.rejected) continue;
+            if (at <= 10000 && first10 < openingRpm.size()) {
+                if (!first10) first = at;
+                auto end = openingRpm.begin() + first10++;
+                auto pos = std::lower_bound(openingRpm.begin(), end, p.rpm);
+                std::move_backward(pos, end, end + 1);
+                *pos = p.rpm;
+                if (at <= 5000) ++first5;
+            }
+            if (at <= 30000) { ++count30; last30 = p.rpm; }
+            if (p.ms <= 15000) ++to15;
+            tail[total++ % tail.size()] = unsigned(p.rpm);
+            last = at;
         }
-        if (at <= 30000) { ++count30; last30 = p.rpm; }
-        if (p.ms <= 15000) ++to15;
-        tail[total++ % tail.size()] = unsigned(p.rpm);
-        last = at;
     }
+};
+
+// Mutable offline inputs use a fresh history on each call.
+template<class Get>
+Rpm rpmFeatures(unsigned now, float ir, unsigned count, Get get, AcousticClock::Scratch &scratch,
+                RpmHistory &h) {
+    h.update(now,count,get);
     StaminaFinish::PaceWindow live, opening;
-    StaminaFinish::PaceSampler liveSample(total), openingSample(to15);
+    StaminaFinish::PaceSampler liveSample(h.total), openingSample(h.to15);
     unsigned rank = 0;
-    for (unsigned i = 0; i < count; ++i) {
+    for (unsigned i = 0; i < h.next; ++i) {
         auto p = get(i);
         if (p.recovered || p.rejected || !(p.rpm > 0) || p.ms + 200 > now) continue;
         liveSample.add(live, rank, p.ms, p.rpm);
-        if (p.ms <= 15000) openingSample.add(opening, rank, p.ms, p.rpm);
+        if (h.paceCount != h.to15 && p.ms <= 15000) openingSample.add(opening, rank, p.ms, p.rpm);
         ++rank;
     }
     const auto all = live.offsetOne(liveSample.size(), scratch);
-    const auto start = to15 == total ? all : opening.offsetOne(openingSample.size(), scratch);
-    std::sort(openingRpm.begin(), openingRpm.begin()+first10);
-    const double median10 = first10 ? .5 * (openingRpm[(first10-1)/2] + openingRpm[first10/2]) : NAN;
-    const unsigned nTail = std::min(total, unsigned(tail.size()));
+    if (h.paceCount != h.to15) {
+        h.openingPace = h.to15 == h.total ? all : opening.offsetOne(openingSample.size(), scratch);
+        h.paceCount = h.to15;
+    }
+    const auto start = h.to15 == h.total ? all : h.openingPace;
+    auto tail = h.tail;
+    const double median10 = h.first10 ? .5 * (h.openingRpm[(h.first10-1)/2] + h.openingRpm[h.first10/2]) : NAN;
+    const unsigned nTail = std::min(h.total, unsigned(tail.size()));
     std::sort(tail.begin(), tail.begin() + nTail);
     const double lastRatio = nTail ? .5 * (tail[(nTail-1)/2] + tail[nTail/2]) / ir : NAN;
-    const double log10 = std::log1p(double(first10));
-    return {ir * .001, std::log1p(double(count30)), count30 ? last30 / ir : NAN, log10, median10 / ir,
-            all, start, {log10, std::log1p(double(first5)), first10 ? first * .001 : 10.,
-            ir * .001, std::log1p(double(total)), lastRatio, std::min(30., (now-last)*.001),
-            all.secondsPerUnit, all.timeAt3k, std::log1p(double(raw10))}};
+    const double log10 = std::log1p(double(h.first10));
+    return {ir * .001, std::log1p(double(h.count30)), h.count30 ? h.last30 / ir : NAN, log10, median10 / ir,
+            all, start, {log10, std::log1p(double(h.first5)), h.first10 ? h.first * .001 : 10.,
+            ir * .001, std::log1p(double(h.total)), lastRatio, std::min(30., (now-h.last)*.001),
+            all.secondsPerUnit, all.timeAt3k, std::log1p(double(h.raw10))}};
+}
+template<class Get>
+Rpm rpmFeatures(unsigned now, float ir, unsigned count, Get get, AcousticClock::Scratch &scratch) {
+    RpmHistory fresh;
+    return rpmFeatures(now,ir,count,get,scratch,fresh);
 }
 } // namespace AudioFinish

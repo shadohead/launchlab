@@ -164,6 +164,7 @@ public:
   bool refused(){if(refusals_<LIMIT)++refusals_;return refusals_>=LIMIT;}
   void clear(){refusals_=0;}
   uint8_t refusals()const{return refusals_;}
+  bool captureLost=false;  // The frozen trace outlasted its allocation deadline.
 private:
   uint8_t refusals_=0;
 };
@@ -240,6 +241,7 @@ struct StickS3Battery {
   void update(uint16_t mv,bool voltageRead,bool chargeRead,uint8_t gpioBits,uint32_t now) {
     const bool fresh=valid(now);
     const bool wasChargeKnown=chargeKnown,wasCharging=charging;
+    const int wasPercent=percent;
     sampledAt=now;millivolts=mv;
     voltageOk=voltageRead && mv>=2500 && mv<=4350;
     chargeKnown=chargeRead;charging=chargeRead && !(gpioBits&1); // PM1 G0 active low.
@@ -247,12 +249,29 @@ struct StickS3Battery {
     // Reject a brief sag in the percentage, while always showing raw voltage.
     // Do not mix charging and battery-only samples or hide critically low voltage.
     // This remains an approximate voltage estimate, not a calibrated fuel gauge.
-    if(!fresh || (chargeKnown && wasChargeKnown && charging!=wasCharging))count_=next_=0;
+    const bool changed=chargeKnown && wasChargeKnown && charging!=wasCharging;
+    if(!fresh || changed)count_=next_=0;
+    if(changed && wasPercent>=0){holding_=true;hold_=wasPercent;holdSince_=now;}
     samples_[next_]=mv;next_=(next_+1)%5;count_=std::min(5u,count_+1);
     uint16_t sorted[5];std::copy(samples_,samples_+count_,sorted);std::sort(sorted,sorted+count_);
     estimateMillivolts=mv<=3300?mv:sorted[count_/2];
-    percent=percentFor(estimateMillivolts,charging);
+    const int estimate=percentFor(estimateMillivolts,charging);
+    if(holding_ && (now-holdSince_>=HOLD_MS || mv<=3300 || (charging?estimate>=hold_:(estimate<=hold_ || estimate==100))))holding_=false;
+    percent=!holding_?estimate:charging?std::max(estimate,hold_):std::min(estimate,hold_);
   }
+  // CHARGE_RISE_MV is the rise over a charge, not at the plug. The one
+  // recorded plug-in (0.10.8, awake, firmware/evidence/
+  // sticks3-0.10.10-install-20261006) read 3,536 mV on battery, then 3,606,
+  // 3,626 and 3,632 mV charging in the next three one-minute records, so
+  // through 0.22.0 the percentage fell 10 points at the plug and caught up
+  // over minutes, and rose a few at an unplug. Across a charging change it
+  // now keeps the value shown, as a floor while charging and a ceiling once
+  // not, until the estimate reaches it: about 13 minutes at the 2026-11-12
+  // charge's 5 mV a minute. Plugged in near full, the charger's taper reads
+  // 93% for about 21 minutes before it finishes. HOLD_MS covers both and
+  // bounds the hold, so a drop the charger cannot keep up with still shows.
+  // The charger finishing on USB reads 100% at once.
+  static constexpr uint32_t HOLD_MS=1800000;
   // While the charger runs, the cell reads above what it holds. Through
   // 0.20.8 the percentage took that reading as it was and showed 20 to 26
   // points too many for most of a charge (50% at 26% of the charge, 100% from
@@ -270,4 +289,5 @@ struct StickS3Battery {
   const char *chargeName()const{return !chargeKnown?"unknown":charging?"charging":"not_charging";}
 private:
   uint16_t samples_[5]={};unsigned count_=0,next_=0;
+  uint32_t holdSince_=0;int hold_=0;bool holding_=false;
 };

@@ -33,6 +33,7 @@ assert "pm.setLedEnLevel(false)" in arm and "setLedEnLevel(true)" not in arm
 constants = "\n".join(line for line in shake.splitlines() if "SYSTEM_IRQ_STATUS=" in line or "USB_RECHECK_US=" in line)
 assert constants.count("static constexpr") == 2
 prefix = r'''
+#define RTC_DATA_ATTR
 #define PM1_IDLE_NATIVE
 #include "pm1_idle.h"
 #include "es8311_power.h"
@@ -44,14 +45,15 @@ prefix = r'''
 #include <iostream>
 #include <vector>
 static unsigned busReads=0,pauses=0;
-static bool asleep=false,dead=false;
+static bool asleep=false,dead=false,refuseClear=false,stuckMask=false,failMaskRead=false;
 static std::vector<std::pair<uint8_t,uint8_t>> pmWrites;
 struct Bus {
-  bool read(uint8_t,uint8_t *data,size_t size){
+  bool read(uint8_t reg,uint8_t *data,size_t size){
     ++busReads;if(dead)return false;if(asleep){asleep=false;return false;}
-    for(size_t i=0;i<size;++i)data[i]=0;return true;
+    if(reg==0x44 && failMaskRead)return false;
+    for(size_t i=0;i<size;++i)data[i]=reg==0x44 && stuckMask?0x02:0;return true;
   }
-  bool write(uint8_t reg,uint8_t value){if(dead)return false;pmWrites.push_back({reg,value});return true;}
+  bool write(uint8_t reg,uint8_t value){if(dead || (refuseClear && reg==0x41))return false;pmWrites.push_back({reg,value});return true;}
   void pause(){++pauses;}
 };
 static PM1Idle<Bus> &pm1Idle(){static Bus bus;static PM1Idle<Bus> idle(bus);return idle;}
@@ -83,8 +85,8 @@ struct Speaker {
   void stop(uint8_t){stop();}
   void setBufferReleaseCallback(void *,void (*)(void *,const void *,uint8_t)){}
 };
-struct PM1 {unsigned offs=0;bool offOK=true;
-  bool powerOff(){assert(!asleep && !dead);++offs;return offOK;}
+struct PM1 {unsigned offs=0;bool offOK=true;unsigned refuse=0;
+  bool powerOff(){assert(!asleep && !dead);++offs;if(refuse){--refuse;return false;}return offOK;}
 };
 // The codec's power-down rides the speaker's own IMU/I2C gate.
 struct InternalI2C {unsigned codecWrites=0;
@@ -110,10 +112,16 @@ struct MusicChannel:MusicOutput {
 static struct {template<class... T>void printf(const char*,T...){};} Serial;
 static constexpr unsigned ESP_SLEEP_WAKEUP_ALL=0,GPIO_NUM_13=13,ESP_OK=0;
 static unsigned sleeps=0,delayCalls=0;
-static void esp_sleep_disable_wakeup_source(unsigned){}
-static unsigned esp_sleep_enable_ext0_wakeup(unsigned,unsigned){return ESP_OK;}
+
+static bool lineHigh=true,irqWake=false;
+static bool digitalRead(unsigned){return lineHigh;}
+static unsigned esp_sleep_enable_ext0_wakeup(unsigned,unsigned){irqWake=true;return ESP_OK;}
 static uint64_t timerWakeUs=0;
+static void esp_sleep_disable_wakeup_source(unsigned){timerWakeUs=0;irqWake=false;}
 static unsigned esp_sleep_enable_timer_wakeup(uint64_t us){timerWakeUs=us;return ESP_OK;}
+namespace UsbTx {static bool drain(unsigned){return true;}}
+struct RecoverySleep {};
+static void esp_deep_sleep(uint64_t us){timerWakeUs=us;++sleeps;throw RecoverySleep{};}
 static void delay(unsigned){++delayCalls;}
 static void esp_deep_sleep_start(){++sleeps;}
 '''
@@ -163,6 +171,21 @@ int main(){
   assert(cleared && unmasked && timerWakeUs==ShakeSleep::USB_RECHECK_US);
   // With a computer attached there is no timer: the IRQ alone.
   timerWakeUs=0;M5.Power.M5pm1.offOK=true;assert(!wake.sleep(0) && sleeps==2 && !timerWakeUs);
+  for(bool *fault:{&refuseClear,&stuckMask,&failMaskRead}){
+    *fault=true;assert(!wake.sleep(0) && timerWakeUs==ShakeSleep::USB_RECHECK_US);*fault=false;
+    assert(!wake.sleep(0) && !timerWakeUs);
+  }
+  // The third refusal must never return to restore loads. Even a low G13 leaves a recovery timer.
+  const auto before=sleeps,offs=M5.Power.M5pm1.offs;M5.Power.M5pm1.refuse=4;
+  assert(!wake.sleep(0) && sleeps==before);assert(!wake.sleep(0) && sleeps==before);
+  for(bool high:{false,true}){
+    lineHigh=high;
+    ShakeSleep reboot;try{reboot.sleep(0);assert(false);}catch(RecoverySleep&){}
+    assert(irqWake==high && timerWakeUs==ShakeSleep::USB_RECHECK_US);
+  }
+  assert(M5.Power.M5pm1.offs==offs+4 && sleeps==before+2);
+  assert(!wake.sleep(0) && !timerWakeUs); // a healthy PM1 clears the streak
+  M5.Power.M5pm1.refuse=1;assert(!wake.sleep(0) && sleeps==before+3);
   assert(imu.locks==imu.unlocks);
   for(auto p:allocations)std::free(p);
   std::cout<<"PM1 production speaker and shutdown fault guards passed\n";
@@ -171,7 +194,10 @@ int main(){
 with tempfile.TemporaryDirectory(prefix="pm1-idle-") as tmp:
     path = Path(tmp)
     source = path / "check.cpp"
-    source.write_text(prefix + speaker + "\nclass ShakeSleep {public:\n" + constants + "\n" + member(shake, "bool sleep(") + "\n" +
+    source.write_text(prefix + speaker + "\nclass ShakeSleep {public:\n" + constants + "\n" +
+                      next(l for l in shake.splitlines() if "unsigned REFUSAL_LIMIT=" in l) + "\n" +
+                      next(l for l in shake.splitlines() if "RTC_DATA_ATTR" in l and "refusals_=0" in l) + "\n" +
+                      member(shake, "uint64_t vinRemovalRecheck(") + "\n" + member(shake, "bool sleep(") + "\n" +
                       member(shake, "static bool deepSleepWakes(") + "\n};\n" + tests)
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I" + str(root / "firmware/LaunchLabMini"), str(source), "-o", str(path / "check")], check=True)
     subprocess.run([str(path / "check")], check=True)

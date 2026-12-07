@@ -87,6 +87,23 @@ int main() {
     // And the effect store keeps working beside it.
     install(s,effect(5),sourceOf(5));Store reopened;assert(reopened.open(f)==Store::Open::Ready && reopened.installed()==1);
   }
+  for(unsigned copy=0;copy<2;++copy) {
+    Nor f;Store s;assert(s.open(f)==Store::Open::Unformatted);
+    bool failed=false;
+    for(unsigned i=0;i<Store::PHYSICAL*4;++i)assert(!s.prepareStep(failed) && !failed);
+    // At commit another store may already have registered its region.
+    HistoryLog::Store<Nor> log;assert(log.open(f)==FlashLog<Nor>::Open::Formatted);
+    const auto table=f.bytes;const unsigned erases=f.erases;
+    f.failReadAt=FlashLayout::SUPER_OFFSET[copy];
+    assert(!s.prepareStep(failed) && failed && f.erases==erases && f.bytes==table);
+    assert(s.open(f)==Store::Open::Unformatted);
+    unsigned steps=0;prepare(s,steps);const auto e=effect(7);install(s,e);
+    const auto before=f.bytes;const unsigned installedErases=f.erases;
+    f.failReadAt=FlashLayout::SUPER_OFFSET[copy];
+    assert(s.open(f)==Store::Open::Failed && !s.isOpen());
+    assert(!s.prepareStep(failed) && failed && f.erases==installedErases && f.bytes==before);
+    assert(s.open(f)==Store::Open::Ready && file(s,0)==e);
+  }
   // A newer layout, or an effect region somewhere else: left alone.
   {
     for(int variant=0;variant<2;++variant) {

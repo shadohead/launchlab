@@ -33,11 +33,11 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hil_device import Device, DeviceError  # noqa: E402
+from hil_device import DeviceError  # noqa: E402
 import port_guard  # noqa: E402
 import fx_client  # noqa: E402
 import milestones  # noqa: E402
-from upgrade_check import IMAGES, Rig, flash, plain_status  # noqa: E402
+from upgrade_check import IMAGES, Rig, connect, flash, image_runtime, wait_runtime  # noqa: E402
 
 # The records name each added effect by the ID its install reply gives (96 +
 # slot): a slot a deleted effect left keeps its fallback, so installs may go
@@ -66,6 +66,7 @@ def main():
     p.add_argument('--port', required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--hil-image', type=Path, required=True)
+    p.add_argument('--verify-installed', action='store_true', help='skip the initial write if verify-flash matches the HIL image')
     p.add_argument('--esptool', default='esptool')
     p.add_argument('--rollback', nargs=2, action='append', default=[], metavar=('VERSION', 'FROZEN'))
     port_guard.add_arguments(p)
@@ -78,11 +79,6 @@ def main():
     def check(name, ok, detail=''):
         checks.append({'name': name, 'ok': bool(ok), 'detail': str(detail)})
         print(('PASS ' if ok else 'FAIL ') + name + (f': {detail}' if detail and not ok else ''))
-
-    def connect():
-        dev = Device(a.port, log)
-        time.sleep(4)  # boot
-        return dev
 
     from scenarios import milestone_list, milestone_request  # noqa: E402
 
@@ -120,8 +116,9 @@ def main():
         check(f'{label}: saves a table', text.startswith('MILESTONE_OK') and row_ids(lines) == ids(rows), f'{text} {row_ids(lines)}')
 
     # 1. 0.19: two added effects, records naming them, a format 7 backup.
-    flash(a.esptool, a.port, a.hil_image)
-    dev = connect()
+    candidate = image_runtime(a.hil_image, True)
+    flash(a.esptool, a.port, a.hil_image, verify_first=a.verify_installed)
+    dev = connect(a.port, log, candidate)
     fx_client.clear(dev)
     comet = fx_client.compile_text(fx_client.effect_source(0xC0FFEE01, 'Comet', fallback='Tidal'))
     spark = fx_client.compile_text(fx_client.effect_source(0xC0FFEE02, 'Spark', fallback='Sparkles'))
@@ -147,9 +144,9 @@ def main():
     for version, frozen in a.rollback:
         older = version.rsplit('.', 1)[0]
         flash(a.esptool, a.port, frozen)
-        dev = connect()
-        runtime = plain_status(dev).get('STATUS', {}).get('v', '')
-        check(f'{version}: the frozen application runs', runtime.startswith(version), runtime)
+        runtime = image_runtime(frozen, False)
+        dev = connect(a.port, log, runtime)
+        check(f'{version}: the frozen application runs', runtime.split('-', 1)[0] == version, runtime)
         header, rows = milestone_list(Rig(dev))
         check(f'{version}: the table store is not damaged', header.get('store') == 'ok', header.get('store'))
         if older == '0.18':
@@ -180,7 +177,7 @@ def main():
         dev.close()
 
         flash(a.esptool, a.port, a.hil_image)
-        dev = connect()
+        dev = connect(a.port, log, candidate)
         store, slots = fx_client.listing(dev)
         check(f'0.19 after {version}: both effects as before', installed(slots) == before, slots)
         lines = table_lines(dev)
@@ -190,11 +187,11 @@ def main():
         dev.close()
 
     # 3. The format 7 backup on 0.19.
-    dev = connect()
+    dev = connect(a.port, log, candidate)
     fx_client.clear(dev)
     reply = dev.restore(backup_lines)
     check('0.19: restores the format 7 backup', reply is not None, reply.text if reply else 'none')
-    time.sleep(6)  # it restarts
+    wait_runtime(dev, candidate, 6)
     store, slots = fx_client.listing(dev)
     check('0.19: the restore puts both effects back', installed(slots) == before, slots)
     packed, reply = fx_client.source(dev, at['Comet'])

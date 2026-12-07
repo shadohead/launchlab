@@ -79,6 +79,11 @@ struct LGFXBase {
 
 #include "analysis_ui.h"
 #include "analysis_result_ui.h"
+// The Analysis page's empty trace is a constant in flash. 0.22.0's audit gave
+// every Trace the forecast's 520-byte running history as mutable state, which
+// moved that stand-in into 608 bytes of static internal RAM; the history now
+// lives beside the trace's slots (0.22.1).
+static_assert(sizeof(MicTrace::Trace)<=128,"a Trace keeps no large state of its own");
 void checkOverlap(const lgfx::LGFXBase &g){
   for(unsigned i=0;i<g.spans.size();++i)for(unsigned j=i+1;j<g.spans.size();++j){auto a=g.spans[i],b=g.spans[j];int ah=a[3]==6?48:a[3]==4?26:a[3]==2?16:8,bh=b[3]==6?48:b[3]==4?26:b[3]==2?16:8;assert(a[1]<=b[0] || b[1]<=a[0] || a[2]+ah<=b[2] || b[2]+bh<=a[2]);}
 }
@@ -154,6 +159,21 @@ int main(){
         accentSeen|=line[4]==palette.accent;lastX=line[2];
       }
       assert(accentSeen && lastX==130 && main.pixels[0][2]==palette.accent && main.pixels[1][2]==Palette::DARKGREY);
+      // Rain moves over the same model. A forecast or publication change
+      // rebuilds its projection, including excluded readings and the tail.
+      AnalysisUI::FittedCache cache;
+      auto paint=[&](AnalysisUI::FittedCache *use,unsigned revision,float finish,uint64_t now){
+        lgfx::LGFXBase g;
+        AnalysisUI::fittedPlot(g,palette,fits,input,&curve,30,156,214,true,nullptr,finish,true,now,use,revision);
+        return std::make_tuple(g.lines,g.pixels,g.dots,g.texts);
+      };
+      assert(paint(&cache,1,80,0)==paint(nullptr,1,80,0));
+      const auto moving=paint(nullptr,1,80,200000);
+      input->samples[1].rpm=30000;  // a cache hit must not read the samples again
+      assert(paint(&cache,1,80,200000)==moving);
+      assert(paint(&cache,2,80,200000)==paint(nullptr,2,80,200000));
+      assert(paint(&cache,2,80,200000)!=moving);
+      assert(paint(&cache,2,95,300000)==paint(nullptr,2,95,300000));
       lgfx::LGFXBase inconclusive;
       AnalysisUI::fittedPlot(inconclusive,palette,fits,input,nullptr,100);
       assert(inconclusive.lines.empty());

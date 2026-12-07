@@ -32,6 +32,27 @@ bool never(unsigned){return false;}
 int main() {
   static BestEffectUI::Renderer renderer;
   std::vector<uint8_t> file(EffectStore<NorFlash>::MAX_PAYLOAD);alignas(4) static uint8_t hot[LoadableFx::HOT_BYTES];
+  {
+    struct CountFlash:NorFlash {
+      const void *buffer=nullptr;unsigned parses=0;
+      bool read(uint32_t at,void *out,size_t n){if(out==buffer)++parses;return NorFlash::read(at,out,n);}
+    } f;
+    using Batch=LoadedEffects<CountFlash>;using Result=Batch::Store::Result;
+    Batch batch(renderer,file.data(),file.size(),hot);batch.begin(f);
+    bool failed=false;while(!batch.store().prepareStep(failed))assert(!failed);
+    struct Entry {unsigned slot;const uint8_t *file,*source;size_t fileBytes,sourceBytes;};
+    std::vector<Entry> entries;std::vector<std::vector<uint8_t>> files;
+    for(unsigned i=0;i<Batch::SLOTS;++i) {
+      files.push_back(comet(i+1,"Loaded","Tidal"));
+      entries.push_back({i,files.back().data(),nullptr,files.back().size(),0});
+    }
+    f.buffer=file.data();
+    assert(batch.restore(entries.data(),entries.size())==Result::Ok && f.parses==Batch::SLOTS);
+    for(unsigned i=0;i<Batch::SLOTS;++i)assert(batch.info(i).playable && batch.info(i).uid==i+1);
+    entries[2].fileBytes=1;f.parses=0;
+    assert(batch.restore(entries.data(),entries.size())==Result::Invalid && f.parses==2);
+    for(unsigned i=0;i<Batch::SLOTS;++i)assert(batch.info(i).playable==(i<2));
+  }
   NorFlash flash;
   {
     Loaded loaded(renderer,file.data(),file.size(),hot);
@@ -46,6 +67,7 @@ int main() {
     assert(!std::strcmp(Appearance::label(Appearance::Effect(96)),"Comet") && Appearance::duration(Appearance::Effect(97))==4500);
     assert(Appearance::nextChoice(Appearance::Effect::Blink)==Appearance::Effect(96) && EffectSet::celebrating().has(97));
     // A frame drawn through the store equals the engine's frame from the file.
+    assert(loaded.prepare(96));flash.failReads=1;  // the timed frames must never read flash
     for(uint32_t ms:{0u,700u,1900u}) {
       std::vector<uint16_t> x(135*240,0),y(135*240,0);
       assert(loaded.draw({x.data(),135,240},96,ms,0x07ff,BestEffectUI::Renderer::Anchor(),0));
@@ -53,6 +75,14 @@ int main() {
       static BestEffectUI::Renderer other;LoadableFx::Engine e(other);e.draw({y.data(),135,240},p,ms,0x07ff);
       assert(x==y);
     }
+    assert(flash.failReads==1);flash.failReads=0;
+    // Replacing a slot invalidates its placed file; delete and restore do too.
+    assert(loaded.install(a.data(),a.size(),nullptr,0,never,slot)==Loaded::Store::Result::Ok);
+    flash.failReads=1;assert(!loaded.prepare(96) && !flash.failReads && loaded.prepare(96));
+    assert(loaded.remove(0)==Loaded::Store::Result::Ok && !loaded.prepare(96));
+    struct Entry {unsigned slot;const uint8_t *file,*source;size_t fileBytes,sourceBytes;};
+    const Entry backup[]={{0,a.data(),nullptr,a.size(),0},{1,b.data(),nullptr,b.size(),0}};
+    assert(loaded.restore(backup,2)==Loaded::Store::Result::Ok && loaded.prepare(96));
     // Two slots alternating: each draws its own file.
     std::vector<uint16_t> s0(135*240,0),s1(135*240,0);
     assert(loaded.draw({s0.data(),135,240},96,500,0x07ff,BestEffectUI::Renderer::Anchor(),0) &&
@@ -159,6 +189,20 @@ int main() {
     give=true;
     assert(lazy.draw({x.data(),135,240},96,500,0x07ff,BestEffectUI::Renderer::Anchor(),0) && asked==2 && lazy.holdsHot());
     assert(lazy.draw({x.data(),135,240},96,700,0x07ff,BestEffectUI::Renderer::Anchor(),0) && asked==2);  // taken once
+  }
+  {
+    NorFlash fresh;std::vector<uint8_t> soundFile(file.size());static Loaded::SoundSpace space;
+    Loaded loaded(renderer,file.data(),file.size(),hot,soundFile.data(),&space);
+    static unsigned discoveries=0;auto found=[]{++discoveries;};
+    loaded.begin(fresh,found);bool failed=false;while(!loaded.store().prepareStep(failed))assert(!failed);
+    const auto silent=comet(0xD1,"Mute","Bloom");
+    const auto song=compileText("effect \"Song\"\nuid 0xD2\nduration 3000\nreadout 900\nframe { x = W }\n"
+      "voice lead = pulse(duty: .25, decay: 3, gain: .3)\nsong(tempo: 120, rows: 4) {\n pattern a {\n  lead: \"c5 . e5 .\"\n }\n order a\n}\n");
+    unsigned slot=99;
+    assert(loaded.install(silent.data(),silent.size(),nullptr,0,never,slot)==Loaded::Store::Result::Ok && !discoveries);
+    assert(loaded.install(song.data(),song.size(),nullptr,0,never,slot)==Loaded::Store::Result::Ok && discoveries==1);
+    loaded.begin(fresh,found);assert(discoveries==2);  // a song already present at boot
+    Loaded mute(renderer,file.data(),file.size(),hot);mute.begin(fresh,found);assert(discoveries==2);
   }
   Appearance::loadedHooks()=Appearance::LoadedHooks();
   std::puts("test_loaded_effects: ok");

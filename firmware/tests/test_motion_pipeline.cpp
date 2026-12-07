@@ -31,6 +31,7 @@ public:
 #include "../LaunchLabMini/motion_ui.h"
 #include "../LaunchLabMini/theme_library.h"
 #include "../LaunchLabMini/launch_feedback.h"
+#include "../LaunchLabMini/celebration_pacing.h"
 #include "../LaunchLabMini/appearance_store.h"
 #include "../LaunchLabMini/milestones.h"
 #include "../LaunchLabMini/rpm_estimator.h"
@@ -85,6 +86,11 @@ struct AcquisitionFake {Snapshot state;Snapshot snapshot(){return state;}bool re
 struct InactivityFake {void touch(uint32_t){}}inactivity;static OpticalSleepGuard opticalGuard;
 namespace PracticeUI {enum class View {Other,Battery};}
 static PracticeUI::View historyView=PracticeUI::View::Other;
+namespace BleLink {static bool pairing=false;static bool comparison(uint32_t &,bool &){return pairing;}}
+namespace Battle {struct Session {enum class View {None,Pick,Result,Versus};};}
+static struct {Battle::Session::View card;auto view(){return card;}}battle;
+namespace BattleFeed {static bool cardShown(){return battle.view()!=Battle::Session::View::None;}}
+static bool deferDraw=false;
 static LaunchFeedback launchFeedback;
 static Appearance::Config appearance;static Appearance::Bests personalBests;static AppearanceStore<Appearance::Bests> bestStore;static Appearance::Celebration bestEffect,editorEffect;static bool effectWasMoving=false;
 static Milestones::Config milestones;
@@ -114,6 +120,8 @@ static void powerKeyOff(uint32_t,const Snapshot&){}
 static void tickDisplayPower(uint32_t,const Snapshot&){}
 // Sound playback is device-only; its scheduling has no effect on capture or drawing here.
 static void tickSound(const Snapshot&){}
+// No song streams here: celebration frames are paced from their start.
+static struct {bool streaming()const{return false;}} soundPlayer;
 // Settings saves and orphaned-checkpoint release have their own production
 // harness with the actual ADC owner (check_save_paths.py).
 static void saveSettings(uint32_t,const Snapshot&){}static void releaseOrphanCheckpoint(uint32_t,const Snapshot&){}
@@ -170,6 +178,21 @@ static void checkTimeline() {
 }
 static void completeReplay() {for(unsigned i=0;i<250;++i){advance(50000);productionStep();}}
 int main() {
+  reset();drawCostUs=30000;
+  editorEffect.queue(true,1,Appearance::Effect::Orbit);editorEffect.captured(1);editorEffect.presented(millis());
+  historyPage=true;dirty=true;deferDraw=true;productionStep();
+  require(dirty && frames.empty(),"a transfer deferred by a new pull stays due");
+  deferDraw=false;productionStep();advance(19000);productionStep();
+  require(frames.size()==1,"at 49 ms the effect is not due");
+  advance(1000);productionStep();
+  require(frames.size()==2 && frames[1].drawnUs-frames[0].drawnUs==50000,"30 ms celebration frames start 50 ms apart");
+  editorEffect.clear();reset();level.feed(.5f,0,.866f,millis());advance(100000);
+  for(auto card:{Battle::Session::View::Pick,Battle::Session::View::Result,Battle::Session::View::Versus}) {
+    battle.card=card;productionStep();
+    require(frames.size()==unsigned(card==Battle::Session::View::Versus),"only a visible battle gauge follows tilt");
+  }
+  battle.card=Battle::Session::View::None;advance(100000);BleLink::pairing=true;productionStep();
+  require(frames.size()==1,"a pairing prompt covers the Main gauge");BleLink::pairing=false;
   for(unsigned pendingMs:{160u,260u,400u,900u})for(bool historyDirty:{false,true}) {
     reset();readyAfter(pendingMs,historyDirty);
     completeReplay();checkTimeline();

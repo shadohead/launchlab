@@ -6,6 +6,7 @@
 #include "pm1_idle.h"
 #include "power_key.h"
 #include "power_status.h"
+#include "usb_tx.h"
 
 // Bosch BMI270 API from SparkFun's official M5 wake example driver, commit
 // 21ea234de321da07c552f7a43cb36f7df4f73a27. Uses M5's existing I2C bus;
@@ -20,7 +21,7 @@ public:
   // removed (0x41 bit 1, unmasked in 0x44), and on a charger the ESP32's
   // timer re-checks every USB_RECHECK_US in case it does not
   // (recheckUsbStandby in the sketch). On a computer each re-check would
-  // attach and drop the USB port, so there the IRQ alone ends it.
+  // attach and drop the USB port, so a verified IRQ alone ends it there.
   static constexpr uint8_t SYSTEM_IRQ_STATUS=0x41,SYSTEM_IRQ_MASK=0x44,VIN_REMOVED=PM1_VIN_REMOVED_IRQ;
   static constexpr uint64_t USB_RECHECK_US=15ULL*60*1000000;
   static_assert(THRESHOLD<=BMI2_ANY_NO_MOT_THRES_MASK,"Wake threshold must fit the BMI270 field");
@@ -99,31 +100,56 @@ public:
     const bool range=imu && configureMotionSensor(false);
     return cleared && imu && range && key;
   }
+  uint64_t vinRemovalRecheck(uint64_t recheckUs) {
+    // masked() reads back the new mask. Only a checked unplug IRQ can replace the timer.
+    const bool armed=pm1Idle().write(SYSTEM_IRQ_STATUS,0) &&
+#if LAUNCHLAB_HIL
+      !Hil::refuseVinUnmask &&
+#endif
+      pm1Idle().masked(SYSTEM_IRQ_MASK,VIN_REMOVED,0);
+    return !armed && !recheckUs?USB_RECHECK_US:recheckUs;
+  }
+  static constexpr unsigned REFUSAL_LIMIT=3;
   bool sleep(uint64_t recheckUs=USB_RECHECK_US) {
-    // Battery removes CPU/sensor L2 power; USB may retain it, so keep ext0 fallback.
-    if(!deepSleepWakes(recheckUs))return false;
-    // Only USB removal joins the IMU or side-key IRQ on G13; a failed write
-    // leaves the timer re-check.
-    pm1Idle().write(SYSTEM_IRQ_STATUS,0);
-    pm1Idle().masked(SYSTEM_IRQ_MASK,VIN_REMOVED,0);
-    if(!pm1Idle().run([](){return M5.Power.M5pm1.powerOff();})) {
-      // Still awake: an unplug must not hold the IRQ line (and the side key's click) low.
+    const uint64_t timer=vinRemovalRecheck(recheckUs);
+    const bool checkIrq=refusals_>=REFUSAL_LIMIT || (!recheckUs && timer);
+    const bool irq=!checkIrq || digitalRead(GPIO_NUM_13);
+    if(!deepSleepWakes(!irq && !timer?USB_RECHECK_US:timer,irq) || !pm1Idle().run([](){
+#if LAUNCHLAB_HIL
+      if(Hil::refuseOff){--Hil::refuseOff;return false;}
+#endif
+      return M5.Power.M5pm1.powerOff();
+    })) {
+      if(refusals_<REFUSAL_LIMIT)++refusals_;
+      if(refusals_==REFUSAL_LIMIT) {
+        // L2 may stay up. Leave the loads stopped and recover by timer even if G13 is stuck low.
+        const uint64_t recoveryUs=recheckUs?recheckUs:USB_RECHECK_US;
+        Serial.printf("POWER_OFF_NOTICE pm1_refused_deep_sleep recheck_us=%llu\n",(unsigned long long)recoveryUs);
+        UsbTx::drain(200);
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+        if(digitalRead(GPIO_NUM_13))esp_sleep_enable_ext0_wakeup(GPIO_NUM_13,0);
+        esp_deep_sleep(recoveryUs);
+      }
+      // Still awake: an unplug must not hold the side key's IRQ low.
       pm1Idle().masked(SYSTEM_IRQ_MASK,VIN_REMOVED,VIN_REMOVED);
       return false;
     }
+    refusals_=0;
     delay(30);
     esp_deep_sleep_start();
     return false;
   }
   // The USB-retained deep sleep's wake sources: the PM1 IRQ line, and the
   // timer that re-checks the power source (none for recheckUs 0).
-  static bool deepSleepWakes(uint64_t recheckUs=USB_RECHECK_US) {
+  static bool deepSleepWakes(uint64_t recheckUs=USB_RECHECK_US,bool irq=true) {
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    return esp_sleep_enable_ext0_wakeup(GPIO_NUM_13,0)==ESP_OK &&
+    return (!irq || esp_sleep_enable_ext0_wakeup(GPIO_NUM_13,0)==ESP_OK) &&
       (!recheckUs || esp_sleep_enable_timer_wakeup(recheckUs)==ESP_OK);
   }
 
 private:
+  // A timer wake on battery can retry shutdown before PM1 has recovered.
+  RTC_DATA_ATTR static inline unsigned refusals_=0;
   bmi2_dev dev_={};
   static BMI2_INTF_RETURN_TYPE read(uint8_t reg,uint8_t *data,uint32_t len,void *) {
     return M5.In_I2C.readRegister(0x68,reg,data,len,400000)?0:-1;

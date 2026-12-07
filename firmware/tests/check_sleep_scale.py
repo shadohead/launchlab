@@ -42,6 +42,7 @@ SCALED = sorted([
     ('power_status.h', 'LIMIT_MS'),  # HeldButtonUse
     ('power_status.h', 'IDLE_MS'),  # WipeBlockedPower: the blocked Wipe page's timeout
     ('power_status.h', 'RETRY_MS'),  # WipeBlockedPower: its retry after a refused power-off
+    ('LaunchLabMini.ino', 'MicSession::STOP_LIMIT_MS'),  # frozen capture's shutdown grace
     ('LaunchLabMini.ino', '60000'),  # the retry after a deferred sleep
 ])
 CALL = re.compile(r'\bsleepLimit\(((?:[^()]|\([^()]*\))*)\)')

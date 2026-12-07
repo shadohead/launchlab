@@ -33,6 +33,35 @@ import usb_reenumerate  # noqa: E402
 from usb_reenumerate import ESPRESSIF, Unavailable  # noqa: E402
 
 
+class Reader(unittest.TestCase):
+    def test_short_acks_partial_lines_and_binary_frames(self):
+        dev = Stick()
+        arrivals = iter((b'HIL_ACK 96\nFX_CH', b'UNK\r\nSNAP 2 1 4\n\x00\n', b'\xff\rREADY\n' + b'z' * 65536 + b'\n'))
+
+        class Port:
+            queued = b''
+
+            @property
+            def in_waiting(self):
+                return len(self.queued)
+
+            def read(port, size):
+                if not port.queued:
+                    self.assertEqual(size, 1, 'waiting for a large read holds a short ACK until timeout')
+                    port.queued = next(arrivals, b'')
+                    if not port.queued:
+                        dev._stop = True
+                else:
+                    self.assertEqual(size, min(65536, len(port.queued)))
+                chunk, port.queued = port.queued[:size], port.queued[size:]
+                return chunk
+
+        dev._stop, dev.port = False, Port()
+        dev._reader()
+        self.assertEqual([line.text for line in dev.lines], ['HIL_ACK 96', 'FX_CHUNK', 'SNAP 2 1 4', 'READY', 'z' * 65536])
+        self.assertEqual(dev.snapshots, [hil_device.Snapshot(2, 1, b'\x00\n\xff\r')])
+
+
 class Location(unittest.TestCase):
     def test_pyserial_locations(self):
         self.assertEqual(usb_reenumerate.parse_location('1-1'), (1, (1,)))
@@ -73,6 +102,7 @@ class Stick(hil_device.Device):
     def __init__(self, wedged=False, libusb=True, mute=()):
         self.lines, self.snapshots, self.cond = [], [], threading.Condition()
         self.log = self.echo = None
+        self.read_delay = 0.0
         self.port_name, self.usb_location, self.reenumerations = '/dev/cu.usbmodemTEST', '1-1', 0
         self._last_line = 0.0
         self.wedged, self.libusb, self.mute = wedged, libusb, mute

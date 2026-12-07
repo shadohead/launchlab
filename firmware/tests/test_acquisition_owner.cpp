@@ -24,6 +24,9 @@ static void boot() {
   assert(owner.initAdc());owner.publish(true);
 }
 static void command(Action action,uint32_t value=0){owner.command({action,value,++owner.requestId_});StickS3Acquisition::Reply r;xQueueReceive(owner.replies_,&r,0);}
+static void complete(uint32_t bytes) {
+  adc_continuous_evt_data_t frame{bytes};assert(adcCallbacks.on_conv_done);adcCallbacks.on_conv_done(owner.adc_,&frame,adcContext);
+}
 // Optical samples through the owner's real process(); marks are AO 1100 on
 // a 1000 baseline. The clock runs at the sample rate, and on its own while
 // the ADC is stopped.
@@ -33,7 +36,8 @@ static void optical(unsigned us,int value=1000) {
   for(auto &sample:batch)sample.type2={uint16_t(value),owner.channel_,0};
   for(unsigned remaining=us/20;remaining;) {
     const auto n=std::min(remaining,unsigned(batch.size()));clockUs+=n*20;owner.lastRead_=clockUs;
-    owner.process(reinterpret_cast<const uint8_t*>(batch.data()),n*SOC_ADC_DIGI_RESULT_BYTES);remaining-=n;
+    const auto bytes=n*SOC_ADC_DIGI_RESULT_BYTES;complete(bytes);
+    owner.process(reinterpret_cast<const uint8_t*>(batch.data()),bytes,owner.readEnd(bytes));remaining-=n;
     owner.publish();
   }
 }
@@ -51,7 +55,19 @@ static std::string rearmStatus() {
   return shown;
 }
 int main() {
-  boot();optical(1200000);drain();
+  for(int fault=1;fault<=5;++fault){
+    StickS3Acquisition a;failQueueCreate=fault<=3?fault:0;failTaskCreate=fault==4;
+    const bool live=a.begin(1);assert(live==(fault==5));
+    assert(a.request(Action::ShutdownBegin)==!live && a.request(Action::ShutdownForce)==!live);
+    assert(!a.request(Action::CheckpointBegin) && !a.request(Action::Resume));
+    vQueueDelete(a.commands_);vQueueDelete(a.replies_);vQueueDelete(a.events_);std::free(a.storage_);
+  }
+  stackScans=0;
+  boot();assert(stackScans==1);
+  for(unsigned i=0;i<99;++i){clockUs+=10000;owner.publish(true);}
+  assert(stackScans==1 && owner.snapshot().stackFree==1024);
+  clockUs+=10000;owner.publish(true);assert(stackScans==2);
+  optical(1200000);drain();
   assert(owner.snapshot().phase==D::Phase::Ready);
   // ---- An overflow after a completed pull keeps the result on screen and
   // Ready, so a pull in the next second is measured.
@@ -65,7 +81,7 @@ int main() {
   assert(s.launches==2 && std::fabs(s.resultRpm-10000)<3);
   // A malformed frame in the middle of a burst still discards that burst.
   turns(8000,6);assert(owner.detector_.phase==D::Phase::Launch);
-  {adc_digi_output_data_t bad{};bad.type2={1000,uint8_t(owner.channel_+1),0};owner.process(reinterpret_cast<const uint8_t*>(&bad),sizeof(bad));}
+  {adc_digi_output_data_t bad{};bad.type2={1000,uint8_t(owner.channel_+1),0};complete(sizeof(bad));owner.process(reinterpret_cast<const uint8_t*>(&bad),sizeof(bad),owner.readEnd(sizeof(bad)));}
   assert(owner.detector_.phase==D::Phase::Settling && owner.snapshot().launches==2);
   optical(1200000);drain();
   std::puts("PASS: lost samples keep a completed result and Ready; a burst across them is discarded");
@@ -284,5 +300,35 @@ int main() {
     owner.setLaunchFloor(0);drain();
   }
   std::puts("PASS: Min RPM keeps a slower result from being published, and the counts the UI sends match");
+  // Same contiguous DMA samples, with two frames still queued at each read.
+  auto replay=[](unsigned lag){
+    command(Action::Suspend);clockUs+=1000000;command(Action::Resume);
+    const auto start=clockUs;optical(1200000);drain();
+    constexpr unsigned n=StickS3Acquisition::FRAME_BYTES/SOC_ADC_DIGI_RESULT_BYTES;
+    std::array<adc_digi_output_data_t,n> frame{};
+    for(unsigned i=0;i<lag;++i){clockUs+=n*20;complete(sizeof(frame));}
+    for(unsigned f=0;f<30;++f){
+      for(unsigned i=0;i<n;++i){const unsigned us=(f*n+i)*20;
+        frame[i].type2={uint16_t(us<96000 && us%8000<4000?1100:1000),owner.channel_,0};}
+      clockUs+=n*20;complete(sizeof(frame));owner.lastRead_=clockUs;
+      owner.process(reinterpret_cast<const uint8_t*>(frame.data()),sizeof(frame),owner.readEnd(sizeof(frame)));owner.publish(true);
+      if(f==1)owner.resetWindow(); // statistics windows do not break sample time
+    }
+    Snapshot result=owner.snapshot();assert(result.valid);
+    result.burstStartHostUs-=start;result.burstEndHostUs-=start;return result;
+  };
+  const auto prompt=replay(0),late=replay(2);
+  assert(prompt.burstStartHostUs>=1200000 && prompt.burstEndHostUs>prompt.burstStartHostUs);
+  assert(prompt.burstStartHostUs==late.burstStartHostUs && prompt.burstEndHostUs==late.burstEndHostUs);
+  assert(prompt.sustainedPeakRpm==late.sustainedPeakRpm && prompt.singlePeakRpm==late.singlePeakRpm);
+  drain();owner.closeAdc();
+  StickS3Acquisition::Command suspend{Action::Suspend,0,1};
+  xQueueSend(owner.commands_,&suspend,0);
+  queueWait=[](QueueHandle_t q,TickType_t ticks){
+    if(q==owner.commands_ && owner.suspended_ && ticks)throw ticks;
+    static unsigned probes=0;assert(++probes<50);
+  };
+  try{owner.run();assert(false);}catch(TickType_t wait){assert(wait==portMAX_DELAY);}
+  queueWait=nullptr;command(Action::Resume);assert(owner.ready_);
   return 0;
 }
