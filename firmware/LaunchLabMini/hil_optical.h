@@ -32,6 +32,9 @@ inline std::atomic<bool> allowSleep{false};
 // before PM1's power-off and deep sleep, reporting the wake state it set up.
 // The unit never sleeps, so a rig is never left needing the side key.
 inline std::atomic<bool> sleepDry{false};
+// !hostgone 1: the USB policy sees no SOF from the rig's host while PM1 still
+// reads its 5VIN, and the dry run obeys the USB inhibit (0.22.2).
+inline std::atomic<bool> hostGone{false};
 inline bool refuseCapture=false,refuseVinUnmask=false;
 inline unsigned refuseOff=0;
 // Consume a one-shot marker at the next soft reboot, before creating the ADC task.

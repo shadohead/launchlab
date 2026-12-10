@@ -269,13 +269,26 @@ int main(){
   BleLink::linkUp=false;off();assert(shakeWake.sleeps==1);
   std::cout<<"PASS: a connected Bluetooth phone inhibits the inactivity sleep; its disconnect releases it\n";
 
+  // A powered suspend: a sleeping computer, or PM1 still reading 5VIN after an
+  // unplug (a production 0.22.1 unit did for all 92 s it ran on battery). The
+  // host holds HOST_RETAIN_MS after its last SOF (1250); the release starts one
+  // complete timeout, and PM1 is no longer read.
   reset();confirmedHost();hardwareSof=false;
-  for(uint32_t now=1500;now<=181000;now+=250){poll(now);off();assert(usbAwake.inhibited(now));}
-  assertNoStandby();powerSource=4;poll(181250);poll(182000);
-  assert(!usbAwake.remembered() && !usbAwake.inhibited(182000) && inactivity.elapsed(182000)==0);
-  poll(182500);assert(inactivity.elapsed(182500)==500);
-  at(241999);off();assert(!shakeWake.sleeps);at(242000);off();assert(shakeWake.sleeps==1);
-  std::cout<<"PASS: powered host suspend persists; checked detach starts exactly one complete timeout instead of immediate or repeatedly postponed standby\n";
+  const uint32_t release=1250+UsbHostAwake::HOST_RETAIN_MS;
+  for(uint32_t now=1500;now<release;now+=250){poll(now);off();assert(usbAwake.inhibited(now));}
+  assertNoStandby();poll(release);
+  assert(!usbAwake.remembered() && usbAwake.retainExpired() && !usbAwake.inhibited(release) && inactivity.elapsed(release)==0);
+  const unsigned readsAtRelease=powerReads;
+  poll(release+500);assert(inactivity.elapsed(release+500)==500);
+  at(release+59999);off();assert(!shakeWake.sleeps);at(release+60000);off();assert(shakeWake.sleeps==1 && powerReads==readsAtRelease);
+  std::cout<<"PASS: a powered host suspend holds HOST_RETAIN_MS though PM1 reads 5VIN; its release starts exactly one complete timeout and ends the PM1 reads\n";
+  // A checked detach (5VIN gone) inside the bound releases at its read.
+  reset();confirmedHost();hardwareSof=false;
+  for(uint32_t now=1500;now<=5000;now+=250){poll(now);off();assert(usbAwake.inhibited(now));}
+  assertNoStandby();powerSource=4;poll(5250);poll(6000);
+  assert(!usbAwake.remembered() && !usbAwake.retainExpired() && !usbAwake.inhibited(6000) && inactivity.elapsed(6000)==0);
+  at(65999);off();assert(!shakeWake.sleeps);at(66000);off();assert(shakeWake.sleeps==1);
+  std::cout<<"PASS: checked detach starts exactly one complete timeout instead of immediate or repeatedly postponed standby\n";
 
   reset();confirmedHost();hardwareSof=false;powerSource=4;poll(2000);
   hardwareSof=true;powerSource=1;poll(2250);assert(usbAwake.inhibited(2250) && !usbAwake.remembered());
@@ -291,12 +304,20 @@ int main(){
     powerReadOk=mutexAvailable=true;powerSource=1;poll(4000);
     assert(usbAwake.inhibited(4000) && usbAwake.remembered() && inactivity.elapsed(4000)==0);assertNoStandby();
   }
+  // A long Launch defers the PM1 reads: the host stays remembered (not
+  // inhibited past the grace), and a checked read recovers it without new SOF
+  // within HOST_RETAIN_MS of its last SOF (1250); past that it is forgotten.
   reset();confirmedHost();hardwareSof=false;acquisition.state.phase=AnalogTachometer::Phase::Launch;
-  for(uint32_t now=1500;now<=70000;now+=250){poll(now);off();}
-  assert(powerReads==1 && usbAwake.remembered() && !usbAwake.inhibited(70000));assertNoStandby();
+  for(uint32_t now=1500;now<=9000;now+=250){poll(now);off();}
+  assert(powerReads==1 && usbAwake.remembered() && !usbAwake.inhibited(9000));assertNoStandby();
+  acquisition.state.phase=AnalogTachometer::Phase::Ready;poll(9250);
+  assert(usbAwake.inhibited(9250) && powerReads==2);
+  acquisition.state.phase=AnalogTachometer::Phase::Launch;
+  for(uint32_t now=9500;now<=70000;now+=250){poll(now);off();}
+  assert(!usbAwake.remembered() && usbAwake.retainExpired() && !usbAwake.inhibited(70000));assertNoStandby();
   acquisition.state.phase=AnalogTachometer::Phase::Ready;poll(70250);
-  assert(usbAwake.inhibited(70250) && powerReads==2);
-  std::cout<<"PASS: power-read failures, mutex misses and long Launch deferral are bounded, retain host identity, and recover without new SOF\n";
+  assert(!usbAwake.inhibited(70250) && powerReads==2);
+  std::cout<<"PASS: power-read failures, mutex misses and long Launch deferral are bounded; host identity is kept and recovers without new SOF only within HOST_RETAIN_MS\n";
 
   reset();const uint32_t base=0xffffff00u;at(base);inactivity.touch(base);hardwareSof=true;powerSource=1;
   pollUsbAwake(base,acquisition.snapshot());clockUs+=250000;pollUsbAwake(millis(),acquisition.snapshot());assert(usbAwake.remembered());

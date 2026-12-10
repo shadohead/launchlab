@@ -498,6 +498,7 @@ FORCE_AFTER = 2       # OpticalSleepGuard::FORCE_AFTER
 MIC_STOP_LIMIT_S = 30  # MicSession::STOP_LIMIT_MS (0.20.7)
 SLEEP_RETRY_S = 60    # autoPowerOff's retry after a deferred sleep
 SAVE_REFUSALS = 3     # ShutdownSaveGuard::LIMIT (after 0.20.10)
+HOST_RETAIN_S = 10    # UsbHostAwake::HOST_RETAIN_MS (0.22.2)
 # sleep_blockers waits for each sleep with every sleep limit divided by this
 # (!sleepscale, power_status.h sleepLimit()): seconds, not the real minutes.
 # standby keeps the real limits, so one sleep in every gate runs at them.
@@ -561,6 +562,15 @@ def sleep_blockers(rig):
        it keeps moving (30 s and 2 minutes through 0.20.9). Each is counted;
        the third in a row sleeps for the side key alone (no IMU wake armed),
        and a sleep after use arms the shake wake again and clears the count.
+    7. A computer gone while PM1 still reads 5VIN (0.22.2). Unplugged from a
+       computer, a production 0.22.1 unit read PM1 5VIN present for all 92 s
+       it ran on battery, and the remembered host held its sleep off until the
+       cable came back. `!hostgone 1` makes the USB policy see the rig's SOF
+       stop while PM1 reads the rig's real 5VIN: the host is released
+       HOST_RETAIN_S after its last SOF (reason host_retain_expired), the
+       sleep runs a full Sleep after later and its standby still takes the
+       computer's unplug IRQ alone; `!hostgone 0` brings the host back.
+       Runs between cases 5 and 6, with the dry run judging the USB host.
     6. A save no store takes. With the history log closed (`!logclose`, as
        after a newer layout or a flash failure) NVS is the only store; with it
        refusing the pull (!nvs fail) every sleep deferred, every minute, until
@@ -752,6 +762,37 @@ def sleep_blockers(rig):
         d.hil('sleepfault vin 0', expect='HIL_OK sleepfault')
         d.hil('nvs clear', expect='HIL_OK nvs')
         rig.check('READY again after the unused wakes', rig.wait_ready(25) is not None)
+        # 7. The computer's SOF stops while PM1 still reads 5VIN. A pull first:
+        # use, not a leftover unused shake wake, sets the timer.
+        r = rig.pull(signals.standard_pull(8500), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=88))
+        rig.check_pull(r, tolerance=0.03)
+        usb = d.status().get('USB_POWER', {})
+        rig.check('the rig is a remembered host with PM1 reading 5VIN', usb.get('host_sof') == '1' and usb.get('host_seen') == '1' and
+                  int(usb.get('source', '0x00'), 16) & 0x01, str(usb))
+        start = d.mark()
+        d.hil('hostgone 1', expect='HIL_OK hostgone')
+        gone = time.monotonic()
+        edge = d.wait(lambda l: l.text.startswith('USB_AUTO_OFF inhibited=0'), HOST_RETAIN_S + 5, since=start)
+        held = (edge.t if edge else time.monotonic()) - gone
+        rig.check(f'host gone, PM1 reading 5VIN: released {HOST_RETAIN_S} s after the last SOF, not held by 5VIN',
+                  edge is not None and edge.f.get('reason') == 'host_retain_expired' and edge.f.get('sof') == '0' and
+                  HOST_RETAIN_S - 1 <= held <= HOST_RETAIN_S + 2, f"{edge.text if edge else 'still inhibited'} after {held:.1f} s")
+        lines, end = standby_dry_run(rig, 60, timeout=20)
+        off = next((l for l in lines if l.text.startswith('POWER_OFF reason=inactivity')), None)
+        after = (off.t if off else time.monotonic()) - (edge.t if edge else gone)
+        rig.note(f'host gone: released after {held:.1f} s, sleep {after:.0f} s after the release')
+        rig.check('host gone: the sleep runs a full Sleep after (60 s) from the release',
+                  off is not None and end is not None and 55 <= after <= 70, f"{after:.1f} s, {end.text if end else 'no sleep'}")
+        vin = next((l for l in lines if l.text.startswith('SLEEP_DRY_VIN ')), None)
+        rig.check('host gone: the standby still treats it as a computer (unplug IRQ alone, no timer re-check)',
+                  vin is not None and vin.f.get('recheck_us') == '0', vin.text if vin else 'none')
+        start = d.mark()
+        d.hil('hostgone 0', expect='HIL_OK hostgone')
+        back = d.wait(lambda l: l.text.startswith('USB_AUTO_OFF inhibited=1'), 5, since=start)
+        rig.check('the host is back at its first SOF', back is not None and back.f.get('reason') == 'usb_host', back.text if back else 'none')
+        # The dry run's restore resets the fusion: case 6's pull 50 ms later read
+        # "Motion warming up" (0.22.2's first gate).
+        rig.check('READY again after the host-gone sleep', rig.wait_ready(25) is not None)
         # 6. The history log closed and NVS refusing the pull.
         line = d.hil('logclose', expect='HIL_OK logclose')
         rig.check('the history log is closed', line is not None and line.f.get('open') == '0', line.text if line else 'none')
@@ -784,6 +825,7 @@ def sleep_blockers(rig):
         for fault in ('capture', 'vin', 'off', 'owner'):
             d.hil(f'sleepfault {fault} 0')
         d.hil('bletap 0')
+        d.hil('hostgone 0')
         d.hil('sleepscale 1', expect='HIL_OK sleepscale')
         d.hil('unusedwakes 0')
         d.hil('micstall 0')

@@ -309,7 +309,7 @@ LOOP_HELPER static void hilCommand(char *line) {
   if(!strcmp(cmd,"sync")){Hil::reply("HIL_SYNC reason=idle discarded=0\n");return;}
   if(!strcmp(cmd,"reset")) {
     Hil::adcBacklogAt=0;Hil::pullStartUs=0;optical().setMode(Hil::Optical::Mode::Pass);imu().setMode(Hil::Imu::Mode::Pass);
-    imu().faults.clear();Hil::nvs.fail=Hil::nvs.slow=Hil::nvs.unread=0;Hil::nvs.blind=false;Hil::nvs.armed=false;Hil::usbIdle=false;Hil::allowSleep=false;Hil::sleepDry=false;Hil::micStall=false;
+    imu().faults.clear();Hil::nvs.fail=Hil::nvs.slow=Hil::nvs.unread=0;Hil::nvs.blind=false;Hil::nvs.armed=false;Hil::usbIdle=false;Hil::hostGone=false;Hil::allowSleep=false;Hil::sleepDry=false;Hil::micStall=false;
     Hil::sleepScale=1;hilFlushPull={};Hil::refuseCapture=Hil::refuseVinUnmask=false;Hil::refuseOff=0;Hil::skipOwner=0;
     Hil::replyLine("HIL_OK reset");return;
   }
@@ -605,6 +605,7 @@ LOOP_HELPER static void hilCommand(char *line) {
     return;
   }
   if(!strcmp(cmd,"usbidle")){Hil::usbIdle=num(1)!=0;Hil::reply("HIL_OK usbidle %d\n",Hil::usbIdle);return;}
+  if(!strcmp(cmd,"hostgone")){Hil::hostGone=num(1)!=0;Hil::reply("HIL_OK hostgone %d\n",Hil::hostGone.load());return;}
   if(!strcmp(cmd,"sleepok")){Hil::allowSleep=num(1)!=0;Hil::reply("HIL_OK sleepok %d\n",Hil::allowSleep.load());return;}
   if(!strcmp(cmd,"sleepdry")){Hil::sleepDry=num(1)!=0;Hil::reply("HIL_OK sleepdry %d\n",Hil::sleepDry.load());return;}
   if(!strcmp(cmd,"sleepfault")) {
