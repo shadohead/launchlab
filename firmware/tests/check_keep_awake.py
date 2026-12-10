@@ -32,7 +32,8 @@ RUN_HIL = FIRMWARE / 'tools/hil/run_hil.py'
 KEEP_AWAKE = [
     # ---- Renewals of the sleep timer.
     ('pollUsbAwake', '(usbAwake.powerBits()&UsbHostAwake::VIN_MASK) && inactivity.unusedShake())inactivity.touch(now);',
-     'a confirmed computer with 5 V: USB power, not battery (check_usb_pipeline)'),
+     'a confirmed computer with 5 V: its SOF, or UsbHostAwake::HOST_RETAIN_MS after its last SOF however long PM1 reads 5VIN '
+     '(test_usb_awake, check_usb_pipeline, HIL sleep_blockers)'),
     ('pollUsbAwake', 'if(!inactivity.unusedShake())inactivity.touch(now);',
      'once per USB attach or detach edge (check_usb_pipeline)'),
     ('logWearPull', 'inactivity.touch(millis());',
@@ -95,8 +96,9 @@ KEEP_AWAKE = [
     ('autoPowerOff', 'if(Lab::running)return;  // A lab run measures screen-on time: never sleep.',
      'the battery lab build only, never shipped'),
     ('autoPowerOff', 'if(!Hil::allowSleep.load())return;', 'HIL builds only, never shipped'),
-    ('autoPowerOff', 'if(usbAwake.inhibited(now) && !dry)return;',
-     'a computer attached: USB power, not battery (check_usb_pipeline)'),
+    ('autoPowerOff', 'if(usbAwake.inhibited(now) && !usbIgnored)return;',
+     'a computer sending SOF; once its SOF stops, UsbHostAwake::HOST_RETAIN_MS at most even while PM1 still reads 5VIN, '
+     'as one did for 92 s on battery through 0.22.1 (test_usb_awake, check_usb_pipeline, HIL sleep_blockers)'),
     ('autoPowerOff', 'if(controls.page==Controls::Page::Analysis && analysis.running())return;',
      'Analysis stops automatically after Session::LIMIT_US (five minutes), then inactivity can sleep (check_analysis_lifecycle)'),
     ('autoPowerOff', 'if(PhoneLinkAwake::holds(BleLink::connected(),inactivity.sinceUse(now)))return;',
@@ -104,7 +106,7 @@ KEEP_AWAKE = [
      'phone sends is not use (test_motion_activity)'),
     ('autoPowerOff', 'if(motionPending || !inactivity.due(now,measuring) || (lastShutdownTry && now-lastShutdownTry<sleepLimit(60000)))return;',
      'the timer (each renewal above is bounded), a motion capture that finishes or gives up, and a 60 s retry gap'),
-    ('autoPowerOff', 'if((usbAwake.inhibited(now) && !dry) || !inactivity.due(now,measuring))return;', 'as the two lines above'),
+    ('autoPowerOff', 'if((usbAwake.inhibited(now) && !usbIgnored) || !inactivity.due(now,measuring))return;', 'as the two lines above'),
     ('autoPowerOff', 'Serial.printf("POWER_OFF_DEFERRED optical_busy refusals=%u launch=%d force_next=%d retry_s=60\\n",',
      'OpticalSleepGuard forces the next stop after FORCE_AFTER refusals (HIL sleep_blockers)'),
     ('autoPowerOff', 'if(analysisHoldsShutdown(now,now))return;',

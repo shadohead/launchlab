@@ -97,11 +97,11 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "firmware_version.h"
 #if LAUNCHLAB_HIL
 // Test-only hardware-in-the-loop build; never a release. See tools/hil.
-static constexpr char VERSION[] = "0.22.1-sticks3-songs-hil-pm";
+static constexpr char VERSION[] = "0.22.2-sticks3-songs-hil-pm";
 #elif LAUNCHLAB_CPU_PM
-static constexpr char VERSION[] = "0.22.1-sticks3-songs-pm";
+static constexpr char VERSION[] = "0.22.2-sticks3-songs-pm";
 #else
-static constexpr char VERSION[] = "0.22.1-sticks3-songs";
+static constexpr char VERSION[] = "0.22.2-sticks3-songs";
 #endif
 static_assert(sizeof(VERSION)<=DeviceBackup::RUNTIME_BYTES,"Runtime must fit the USB backup header");
 #ifndef LAUNCHLAB_CPU_MHZ
@@ -854,7 +854,13 @@ static void periodicStatus(uint32_t now,const Snapshot &s) {
 // No serial reader is needed: isPlugged() uses IDF's SOF monitor, not CDC I/O.
 LOOP_HELPER static void pollUsbAwake(uint32_t now,const Snapshot &s,bool force=false) {
   if(!force && !usbAwake.hostPollDue(now))return;
-  usbAwake.sampleHost(now,HWCDC::isPlugged());
+  bool sof=HWCDC::isPlugged();
+#if LAUNCHLAB_HIL
+  // `!hostgone`: the policy sees the computer's SOF stop while PM1 still reads
+  // the rig's 5VIN, as a unit unplugged with PM1 reading 5VIN does (0.22.2).
+  if(Hil::hostGone.load())sof=false;
+#endif
+  usbAwake.sampleHost(now,sof);
   if(usbAwake.powerPollDue(now) && s.phase!=AnalogTachometer::Phase::Launch) {
     uint8_t source=0;bool ok=false;
     if(imuAcquisition.lock()) {
@@ -2790,7 +2796,9 @@ static uint64_t standbyRecheckUs() {
 #if LAUNCHLAB_HIL
   if(hilStandbyRecheckS)return uint64_t(hilStandbyRecheckS)*1000000;
 #endif
-  return usbAwake.sof() || usbAwake.remembered()?0:StickS3ShakeWake::USB_RECHECK_US;
+  // A computer, including one whose SOF stopped (asleep, past HOST_RETAIN_MS):
+  // the 5VIN-removal IRQ alone, as each timer re-check would drop its port.
+  return usbAwake.sof() || usbAwake.remembered() || usbAwake.retainExpired()?0:StickS3ShakeWake::USB_RECHECK_US;
 }
 #if LAUNCHLAB_HIL
 // !sleepdry: the wake state the sleep set up, read back where it would have
@@ -2816,10 +2824,13 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
 #if LAUNCHLAB_HIL
   if(!Hil::allowSleep.load())return;
   const bool dry=Hil::sleepDry.load();  // The rig's host is attached: never really sleep.
+  // The dry run passes over the rig's USB host, unless `!hostgone` asks the
+  // policy to judge a host whose SOF stopped.
+  const bool usbIgnored=dry && !Hil::hostGone.load();
 #else
-  constexpr bool dry=false;
+  constexpr bool dry=false,usbIgnored=false;
 #endif
-  if(usbAwake.inhibited(now) && !dry)return;
+  if(usbAwake.inhibited(now) && !usbIgnored)return;
   if(controls.page==Controls::Page::Analysis && analysis.running())return;
   if(PhoneLinkAwake::holds(BleLink::connected(),inactivity.sinceUse(now)))return;
   const bool measuring=opticalGuard.measuring(now,s.phase==AnalogTachometer::Phase::Launch);
@@ -2828,7 +2839,7 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
   // Recheck immediately at the timer boundary; periodic polling alone could
   // leave a just-attached computer unnoticed for up to 250ms.
   pollUsbAwake(now,s,true);
-  if((usbAwake.inhibited(now) && !dry) || !inactivity.due(now,measuring))return;
+  if((usbAwake.inhibited(now) && !usbIgnored) || !inactivity.due(now,measuring))return;
   if(analysisHoldsShutdown(now,now))return;
   if(micListener.holdsSleep(now)){leaveMicPage();return;}
   if(!micListener.off())Serial.println("POWER_OFF_NOTICE mic_stop_timeout");
@@ -2846,7 +2857,7 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
   opticalGuard.clear();
   // A host may attach while the forced history flush is blocking.
   pollUsbAwake(millis(),acquisition.snapshot(),true);
-  if(usbAwake.inhibited(millis()) && !dry) {
+  if(usbAwake.inhibited(millis()) && !usbIgnored) {
     if(!acquisition.request(Action::CheckpointEnd))acquisition.request(Action::Pin,s.pin);
     return;
   }

@@ -24,9 +24,11 @@ int main(){
   u.samplePower(1250,true,5); // VIN and battery can coexist.
   assert(!u.powerPollDue(2249) && u.powerPollDue(2250));
   u.sampleHost(1500,false);assert(u.inhibited(1500));
-  for(uint32_t t=2250;t<302250;t+=1000){u.samplePower(t,true,5);assert(u.inhibited(t));}
-  assert(!std::strcmp(u.reason(301250),"host_seen_vin_present"));
-  std::cout<<"PASS: idle host without serial reader; powered suspended host stays inhibited beyond inactivity timeout\n";
+  // The last SOF was at 1250: a suspended computer is kept HOST_RETAIN_MS from it.
+  for(uint32_t t=2250;t<1250+UsbHostAwake::HOST_RETAIN_MS;t+=1000){u.samplePower(t,true,5);assert(u.inhibited(t));}
+  assert(!std::strcmp(u.reason(1250+UsbHostAwake::HOST_RETAIN_MS-1),"host_seen_vin_present"));
+  assert(!u.inhibited(1250+UsbHostAwake::HOST_RETAIN_MS));
+  std::cout<<"PASS: idle host without serial reader; a powered suspended host stays inhibited for HOST_RETAIN_MS\n";
 
   u.samplePower(302250,true,4);assert(!u.remembered() && !u.inhibited(302250));
   assert(!u.powerPollDue(400000));host(u,400000);assert(u.inhibited(400250));
@@ -46,6 +48,37 @@ int main(){
   unknown.samplePower(5500,false,0);assert(unknown.inhibited(5500) && !unknown.inhibited(5501));
   unknown.samplePower(6500,true,0);assert(!unknown.remembered());
   std::cout<<"PASS: failed reads consume bounded poll budget, preserve known power until stale, expire grace, retain evidence for recovery\n";
+
+  // 2026-12-09, production 0.22.1 on a unit unplugged from a computer: PM1
+  // PWR_SRC read 0x05 (5VIN present) for all 92 s it ran on battery, and the
+  // remembered host held sleep off until the cable came back. Without SOF the
+  // host is kept HOST_RETAIN_MS at most, whatever PM1 reads, and then
+  // forgotten, which also ends the PM1 reads. Same order as pollUsbAwake.
+  UsbHostAwake pulled;host(pulled);pulled.samplePower(1250,true,5);
+  const uint32_t lastSof=1250,expiry=lastSof+UsbHostAwake::HOST_RETAIN_MS,hour=lastSof+3600000;
+  uint32_t releasedAt=0;
+  for(uint32_t t=1500;t<hour;t+=250) {
+    pulled.sampleHost(t,false);
+    if(pulled.powerPollDue(t))pulled.samplePower(t,true,5);
+    if(!releasedAt && !pulled.inhibited(t))releasedAt=t;
+    assert(!releasedAt || !pulled.inhibited(t));
+  }
+  assert(releasedAt==expiry);
+  assert(!pulled.remembered() && !pulled.powerPollDue(hour) && pulled.retainExpired());
+  assert(!std::strcmp(pulled.reason(hour),"host_retain_expired"));
+  pulled.sampleHost(hour,true);assert(pulled.inhibited(hour) && !std::strcmp(pulled.reason(hour),"usb_host") && !pulled.retainExpired());
+  // A gap shorter than the bound (a bus reset, a hub re-enumeration) never releases it.
+  UsbHostAwake gap;host(gap);gap.samplePower(1250,true,5);
+  for(uint32_t t=1500;t<expiry-250;t+=250) {
+    gap.sampleHost(t,false);
+    if(gap.powerPollDue(t))gap.samplePower(t,true,5);
+    assert(gap.inhibited(t));
+  }
+  gap.sampleHost(expiry-250,true);assert(gap.inhibited(expiry-250) && gap.remembered() && !gap.retainExpired());
+  // A checked unplug (VIN gone) is not an expiry.
+  UsbHostAwake unplugged;host(unplugged);unplugged.sampleHost(1500,false);unplugged.samplePower(2250,true,4);
+  assert(!unplugged.remembered() && !unplugged.retainExpired() && !unplugged.inhibited(2250));
+  std::cout<<"PASS: with no SOF a remembered host holds at most HOST_RETAIN_MS though PM1 still reads 5VIN, then is forgotten\n";
 
   UsbHostAwake active;host(active);active.samplePower(1250,false,0);
   active.sampleHost(3600000,true);assert(active.inhibited(3600000));
