@@ -51,16 +51,21 @@ struct Link {
     return holding;
   }
   // The stack asks to compare. `busy`: a pull, an editor, Wipe or tournament on the
-  // stick. Refused requests are never queued, and do not count as failures. With no
-  // bond yet the stick accepts by itself after a moment, B still rejecting.
-  void comparison(uint32_t now,bool busy,uint32_t code,bool hasBond) {
+  // stick. Refused requests are never queued, and do not count as failures. `needsA`
+  // is false for a first phone with the Bluetooth page open: the stick then
+  // accepts by itself after a moment, B still rejecting.
+  void comparison(uint32_t now,bool busy,uint32_t code,bool needsA) {
     if(phase==Phase::None)return;
     if(phase!=Phase::Unsecured || busy || holdingAt(now)){end();return;}
-    phase=Phase::Comparing;since=now;number=code;automatic=!hasBond;
+    phase=Phase::Comparing;since=now;number=code;automatic=!needsA;
   }
+  // The loop reads its clock before it takes the lock, and the stack's task may
+  // note a request in between, later than the loop's `now`: signed, so that is
+  // not yet, instead of 49 days ago.
+  bool waited(uint32_t now,uint32_t ms)const{return int32_t(now-since)>=int32_t(ms);}
   // True once when the moment has passed: the loop then confirms to the stack.
   bool takeAutoAccept(uint32_t now) {
-    if(phase!=Phase::Comparing || !automatic || now-since<AUTO_ACCEPT_MS)return false;
+    if(phase!=Phase::Comparing || !automatic || !waited(now,AUTO_ACCEPT_MS))return false;
     phase=Phase::Unsecured;since=now;number=0;return true;
   }
   // Any other way to pair: never Just Works, nor a passkey.
@@ -84,7 +89,7 @@ struct Link {
   bool comparing()const{return phase==Phase::Comparing;}
   // True once when the link should be ended: a pairing refused, failed or out of time.
   bool takeDrop(uint32_t now) {
-    if(phase==Phase::Comparing && now-since>=CONFIRM_MS){fail(now);end();}
+    if(phase==Phase::Comparing && waited(now,CONFIRM_MS)){fail(now);end();}
     const bool out=drop;drop=false;return out;
   }
 };

@@ -19,9 +19,10 @@ prefix=r'''
 #include "controls.h"
 #include "analysis_mode.h"
 #include "mic_session.h"
+#include "spin_history_view.h"
 #include <cassert>
 #include <iostream>
-static Controls::State controls;static AnalysisMode::Session analysis;
+static Controls::State controls;static AnalysisMode::Session analysis;static SpinHistory::Browser spinBrowser;
 static uint32_t now=1000,lastDraw=0,micPageChecked=0;
 static uint32_t millis(){return now;}
 static uint64_t esp_timer_get_time(){return uint64_t(now)*1000;}
@@ -51,6 +52,8 @@ int main(){
   analysis.begin(1,true,6000,1000000);analysis.stop(2000000);tickMicPage();assert(micListener.on());
   analysis.toggleReplay(2000000);dirty=false;micPageFresh=true;now+=1000;tickMicPage();assert(!dirty && !micPageFresh);
   analysis.toggleReplay(3000000);micPageFresh=true;now+=1000;tickMicPage();assert(dirty);
+  // Nor do the mic's readings redraw a page of past spins.
+  spinBrowser.openList();dirty=false;micPageFresh=true;now+=1000;tickMicPage();assert(!dirty && !micPageFresh);spinBrowser.close();
   leaveMicPage();assert(controls.page==Controls::Page::Main && !analysis.number() && navigation==1);
   tickMicPage();assert(micListener.off() && !soundPlayer.muted);
   controls.page=Controls::Page::Analysis;soundRequest.active=true;tickMicPage();controls.holdB();tickMicPage();assert(micListener.off());

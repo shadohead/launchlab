@@ -128,7 +128,9 @@ bool save(Flash &flash, uint32_t sequence, uint32_t traceCrc, const uint8_t *dat
   put32(h + 12, checksum);
   put32(h + 16, traceCrc);
   put32(h + 20, crc32(h, 20));
-  return flash.erase(at, SLOT) && flash.write(at + HEADER, data, bytes) &&
+  // Only the sectors this recording needs: each erase stops sampling.
+  const size_t erase = (HEADER + bytes + SECTOR - 1) / SECTOR * SECTOR;
+  return flash.erase(at, erase) && flash.write(at + HEADER, data, bytes) &&
          Calibration::Archive::matches(flash, at + HEADER, data, bytes) && flash.write(at, h, HEADER) &&
          Calibration::Archive::matches(flash, at, h, HEADER);
 }

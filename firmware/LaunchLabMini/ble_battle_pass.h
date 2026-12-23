@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -103,45 +104,68 @@ inline void curve(const uint16_t *ms,const uint16_t *rpm,unsigned count,Packet o
   }
 }
 
-// Packets waiting for the link, sent one at a time GAP_MS apart. A launch's
-// set is 14 packets and is never mixed with another: a new set replaces what
-// is still waiting.
+// Packets waiting for the link, sent one at a time GAP_MS apart. Whatever is put
+// in is sent to its end: a launch's set is 14 packets, and waits for room behind
+// an answer on its way. A list's last packet carries the number of its latest
+// launch: the app has them once that packet has left.
 class Outbox {
 public:
   static constexpr unsigned CAPACITY=16;
   void clear(){head_=count_=0;}
   bool empty()const{return !count_;}
   unsigned size()const{return count_;}
-  bool push(const Packet &p){if(count_==CAPACITY)return false;queue_[(head_+count_++)%CAPACITY]=p;return true;}
-  // The next packet, once GAP_MS has passed since the last one left.
+  unsigned room()const{return CAPACITY-count_;}
+  bool push(const Packet &p,uint32_t launch=0) {
+    if(count_==CAPACITY)return false;
+    const unsigned at=(head_+count_++)%CAPACITY;queue_[at]=p;launch_[at]=launch;return true;
+  }
+  // The next packet, once GAP_MS has passed since the last one left. It stays
+  // until left() says the stack has it: a packet the stack had no buffer for
+  // is sent again, not missing from the middle of a list.
+  const Packet *next(uint32_t now)const{return !count_ || (sent_ && now-last_<GAP_MS)?nullptr:&queue_[head_];}
+  // The launch number the packet carried, 0 for none.
+  uint32_t left(uint32_t now) {
+    if(!count_)return 0;
+    const uint32_t launch=launch_[head_];head_=(head_+1)%CAPACITY;--count_;last_=now;sent_=true;return launch;
+  }
   bool take(uint32_t now,Packet &out) {
-    if(!count_ || (sent_ && now-last_<GAP_MS))return false;
-    out=queue_[head_];head_=(head_+1)%CAPACITY;--count_;last_=now;sent_=true;return true;
+    const Packet *p=next(now);if(!p)return false;
+    out=*p;left(now);return true;
   }
 private:
   Packet queue_[CAPACITY];
+  uint32_t launch_[CAPACITY]={};
   unsigned head_=0,count_=0;
   uint32_t last_=0;bool sent_=false;
 };
 
+// How many packets each answer is: taken only once the outbox has room for all of them.
+static constexpr unsigned STATUS_PACKETS=1,SHOTS_PACKETS=12,CLEAR_PACKETS=10,LAUNCH_PACKETS=2*STATUS_PACKETS+SHOTS_PACKETS;
 // What an app asked for, kept until the loop answers: set from the stack's
-// task, taken by the loop. A new subscription is greeted with a status.
+// task on the other core, taken by the loop. Taking one is a single exchange,
+// so a request that arrives at that moment is not lost with it. A new
+// subscription is greeted with a status.
 struct Requests {
-  volatile bool status=false,shots=false,greet=false,forget=false,off=false;
-  volatile uint32_t greetAt=0;
+  std::atomic<bool> status{false},shots{false},greet{false},forget{false},off{false};
+  std::atomic<uint32_t> greetAt{0};
+  // Launch numbers: the latest one here (from the loop, each pass), the last
+  // one the app has, and the one it had as it wrote its clear.
+  std::atomic<uint32_t> latest{0},has{0},forgetTo{0};
   void command(uint8_t byte) {
     if(byte==ASK_STATUS)status=true;else if(byte==ASK_SHOTS)shots=true;
-    else if(byte==CLEAR)forget=true;else if(byte==POWER_OFF)off=true;
+    else if(byte==CLEAR){forgetTo=has.load();forget=true;}else if(byte==POWER_OFF)off=true;
   }
-  void subscribed(uint32_t now){greetAt=now;greet=true;}
+  // An app may clear without asking for the list: that is for what is there as it begins to listen.
+  void subscribed(uint32_t now){has=latest.load();greetAt=now;greet=true;}
   void clear(){status=shots=greet=forget=off=false;}
   bool takeStatus(uint32_t now) {
-    bool due=status;status=false;
-    if(greet && now-greetAt>=GREETING_MS){greet=false;due=true;}
+    bool due=status.exchange(false);
+    // Signed: the subscription may carry a later time than the loop's `now`.
+    if(greet && int32_t(now-greetAt-GREETING_MS)>=0){greet=false;due=true;}
     return due;
   }
-  bool takeShots(){const bool due=shots;shots=false;return due;}
-  bool takeClear(){const bool due=forget;forget=false;return due;}
-  bool takeOff(){const bool due=off;off=false;return due;}
+  bool takeShots(){return shots.exchange(false);}
+  bool takeClear(){return forget.exchange(false);}
+  bool takeOff(){return off.exchange(false);}
 };
 }

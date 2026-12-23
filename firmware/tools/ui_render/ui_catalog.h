@@ -20,6 +20,8 @@
 #include "training_ui.h"
 #include "analysis_ui.h"
 #include "analysis_result_ui.h"
+#include "spin_history_ui.h"
+#include "spin_fixture.h"
 
 namespace UiCatalog {
 constexpr int WIDTH=135,HEIGHT=240;
@@ -36,20 +38,20 @@ inline constexpr Screen SCREENS[]={
   {"recap","Recap"},{"recap-best","Recap, new best (Orbit)"},{"recap-flames","Best: Flames"},{"recap-sparkles","Best: Sparkles"},
   {"recap-shockwave","Best: Shockwave"},{"recap-lightning","Best: Lightning"},{"recap-slash","Best: Slash"},
   {"recap-milestone","Recap, 12K milestone (Flames)"},{"recap-demo","Recap demo"},{"recap-capturing","Recap, capturing"},
-  {"menu","Menu"},{"menu-battery-low","Menu, battery low"},{"menu-charging","Menu, charging"},{"menu-settings","Menu, Settings"},{"menu-wear-check","Menu, String wear check"},{"history-menu","History menu"},
-  {"settings","Settings"},{"settings-appearance","Settings, appearance"},{"settings-more","Settings, wipe and back"},{"about","About"},
-  {"menu-bluetooth","Menu, Bluetooth"},{"bluetooth","Bluetooth, off"},{"bluetooth-enable","Bluetooth, experimental notice"},{"bluetooth-on","Bluetooth, on with a phone"},
+  {"menu","Menu"},{"menu-battery-low","Menu, battery low"},{"menu-charging","Menu, charging"},{"menu-settings","Menu, Settings"},{"menu-wear-check","Menu, String wear check"},
+  {"settings","Settings"},{"settings-launches","Settings, second page"},{"settings-more","Settings, last page"},
+  {"bluetooth","Bluetooth, off"},{"bluetooth-enable","Bluetooth, experimental notice"},{"bluetooth-on","Bluetooth, on with a phone"},{"bluetooth-failed","Bluetooth, the radio did not start"},
   {"bluetooth-forget","Bluetooth, forget phones"},{"bluetooth-pair","Bluetooth, pairing number"},
   {"bluetooth-beyblade-x","Bluetooth, Beyblade X page"},{"bluetooth-beyblade-x-held","Bluetooth, Beyblade X, pass button held"},
   {"theme-editor","Theme editor"},{"effect-editor","Best effect editor"},{"celebrate-editor","Celebrate editor"},
   {"battery-icon-editor","Battery icon editor, Off"},{"min-rpm-editor","Min RPM editor, 10000"},
-  {"history","Launch history"},{"pull-trend","Pull trend"},{"session-trend","Session trend"},{"history-empty","History, empty"},
-  {"battery","Device"},{"battery-low","Device, battery low"},{"new-session","New session"},{"hold","Hold to enter tournament"},
+  {"history","Launches"},{"history-older","Launches, an older session"},{"pull-trend","Launch trend"},{"session-trend","Session trend"},{"history-empty","History, empty"},
+  {"battery","Device"},{"battery-low","Device, battery low"},{"hold","Hold to enter tournament"},
   {"wipe","Wipe all"},{"wear-check","Wear check"},{"wear-check-retry","Wear check, retry level"},
-  {"wear-check-down","Wear check, pull down"},{"wear-check-wait","Wear check, rearming"},
+  {"wear-check-down","Wear check, string down"},{"wear-check-wait","Wear check, rearming"},
   {"wear-check-hold","Wear check, hold"},{"wear-check-let-go","Wear check, let go"},
   {"wear-check-early","Wear check, let go early"},{"wear-check-missed","Wear check, not measured"},{"wear-check-flip","Wear check, flip"},{"wear-check-sidecar","Wear check, Sidecar mount"},{"wear-check-mount-hint","Wear check, other Mounting"},{"wear-check-no-imu","Wear check, no tilt"},
-  {"wear-check-result","Wear check result"},{"tournament","Tournament"},{"tournament-rpm","Tournament RPM"},{"diagnostics","Signal diagnostics"},
+  {"wear-check-result","Wear check result"},{"tournament","Tournament"},{"tournament-rpm","Tournament RPM"},{"tournament-rpm-high","Tournament RPM, five digits"},{"diagnostics","Signal diagnostics"},
 };
 constexpr unsigned COUNT=sizeof(SCREENS)/sizeof(SCREENS[0]);
 
@@ -140,7 +142,7 @@ inline constexpr Screen BATTLE_SCREENS[]={
   {"menu-battles","Menu, Battles"},{"battle-versus","Battle, open"},{"battle-versus-slower","Battle, the slower launch"},
   {"battle-versus-wide","Battle, long name and five digits"},{"battle-versus-skip","Battle, hold B to skip"},
   {"battle-versus-start","Battle, a match starts"},{"battle-versus-match-point","Battle, match point"},{"battle-versus-long","Battle, first to 7"},
-  {"battle-pick-won","Battle, won by"},{"battle-pick-lost","Battle, lost by"},
+  {"battle-pick-won","Battle, won by"},{"battle-pick-lost","Battle, lost by"},{"battle-pick-none","Battle, take a result back"},
   {"battle-result-win","Battle result, win"},{"battle-result-loss","Battle result, loss being told"},
   {"battle-result-match","Battle result, match won"},{"battle-result-match-lost","Battle result, match lost"},
   {"battle-result-void","Battle result, both claimed"},{"battle-result-later","Battle result, rival out of reach"},
@@ -205,6 +207,7 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
   }
   if(is("battle-pick-won")){BattleUI::picker(g,c,*book.find(rival),Outcome::Won,Finish::Spin);return;}
   if(is("battle-pick-lost")){BattleUI::picker(g,c,*book.find(rival),Outcome::Lost,Finish::Burst);return;}
+  if(is("battle-pick-none")){book.claim(KAI,Outcome::Won,Finish::Spin);BattleUI::picker(g,c,*book.find(rival),Outcome::Won,Finish::Xtreme,true,true);return;}
   auto told=BattleUI::Told::Agreed;
   if(is("battle-result-win"))book.claim(KAI,Outcome::Won,Finish::Spin);
   else if(is("battle-result-loss")){book.claim(KAI,Outcome::Lost,Finish::Burst);told=BattleUI::Told::Telling;}
@@ -217,29 +220,35 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
   else if(is("battle-result-long-match"))book.claim(ZED,Outcome::Won,Finish::Xtreme);
   BattleUI::result(g,c,*book.find(rival),told);
 }
-// Training's pages: the Menu on its row, the playlists, a playlist, every
-// drill's three pages of explanation (so each drill's text is seen as the
-// device draws it), and one drill's launch page, results and summaries.
-// Pinned by the render check, and not in the theme preview.
+// Training's pages, reached through the navigation the device uses: the Menu
+// on its row, the launch page as it opens for every drill (so each cue and
+// target is seen as the device draws it) and in each state, results,
+// summaries, the list of drills and the targets. Pinned by the render check,
+// and not in the theme preview.
 struct TrainingScreen {char id[32];char title[48];};
-inline constexpr unsigned TRAINING_FIXED=24;
-inline constexpr unsigned TRAINING_COUNT=TRAINING_FIXED+Training::DRILL_COUNT*Training::Run::BRIEF_PAGES;
+inline constexpr Screen TRAINING_SCREENS[]={
+  {"menu-training","Menu, Training"},
+  {"training-new","Training, a new player"},{"training-new-other","Training, no power base yet"},
+  {"training-off","Training, tilted off target"},{"training-wait","Training, detector rearming"},
+  {"training-no-tilt","Training, no tilt"},{"training-again","Training, tilt not read"},{"training-under","Training, a pull under Min RPM"},
+  {"training-floored","Training, Min RPM over the target"},{"training-set","Training, two launches in"},{"training-match-set","Training, matching the first launch"},
+  {"training-moved","Training, the player's targets"},{"training-eight","Training, eight launches"},{"training-own-off","Training, My drill without tilt"},
+  {"training-hit","Result, a hit"},{"training-miss","Result, tilted too far"},{"training-miss-power","Result, too soft"},
+  {"training-miss-match","Result, off the first launch"},{"training-last","Result, the last launch, rearming"},
+  {"training-stars","Summary, three stars"},{"training-one","Summary, one star, a better best"},{"training-none","Summary, no stars"},
+  {"training-base","Summary, the power base set"},{"training-hits","Summary, the player's targets"},{"training-short","Summary, a short set"},
+  {"drills-new","Drills, nothing played"},{"drills","Drills, stars won"},{"drills-long","Drills, the longest name"},{"drills-own","Drills, My drill"},
+  {"targets","Targets, tilt"},{"targets-power","Targets, power"},{"targets-launches","Targets, launches"},{"targets-done","Targets, Done"},
+  {"targets-band","Targets, a power band"},{"targets-match","Targets, match"},{"targets-moved","Targets, moved"},{"targets-reset","Targets, Reset"},
+  {"targets-off","Targets, My drill without tilt"},{"targets-new","Targets, no power base yet"},
+};
+inline constexpr unsigned TRAINING_FIXED=sizeof(TRAINING_SCREENS)/sizeof(TRAINING_SCREENS[0]);
+inline constexpr unsigned TRAINING_COUNT=TRAINING_FIXED+Training::DRILL_COUNT;
 inline TrainingScreen trainingName(unsigned index) {
-  static constexpr Screen FIXED[TRAINING_FIXED]={
-    {"menu-training","Menu, Training"},{"training","Training"},{"training-progress","Training, stars won"},{"training-back","Training, Back"},
-    {"drills","Training, a playlist"},{"drills-progress","Training, a playlist with stars"},{"drills-back","Training, a playlist, Back"},
-    {"drill-ready","Drill, level and ready"},{"drill-ready-off","Drill, tilted off target"},{"drill-ready-wait","Drill, detector rearming"},
-    {"drill-ready-no-tilt","Drill, no tilt"},{"drill-ready-again","Drill, tilt not read"},{"drill-ready-under","Drill, a pull under Min RPM"},{"drill-ready-set","Drill, two launches in"},
-    {"drill-ready-tilted","Drill, a tilted target"},{"drill-ready-match","Drill, matching the first launch"},
-    {"drill-hit","Drill, a hit"},{"drill-miss","Drill, tilted too far"},{"drill-miss-power","Drill, too soft"},{"drill-last","Drill, the set's last launch"},
-    {"drill-paused","Drill, how again in the middle of a set"},{"drill-summary","Drill, three stars"},{"drill-summary-one","Drill, one star, a better best"},{"drill-summary-base","Drill, the power base set"},
-  };
   TrainingScreen out{};
-  if(index<TRAINING_FIXED){snprintf(out.id,sizeof(out.id),"%s",FIXED[index].id);snprintf(out.title,sizeof(out.title),"%s",FIXED[index].title);return out;}
-  static constexpr const char *PAGE[]={"what","how","goal"};
-  const unsigned drill=(index-TRAINING_FIXED)/Training::Run::BRIEF_PAGES,page=(index-TRAINING_FIXED)%Training::Run::BRIEF_PAGES;
-  snprintf(out.id,sizeof(out.id),"brief-%02u-%s",unsigned(Training::drill(drill).id),PAGE[page]);
-  snprintf(out.title,sizeof(out.title),"%s, %s",Training::drill(drill).name,PAGE[page]);
+  if(index<TRAINING_FIXED){snprintf(out.id,sizeof(out.id),"%s",TRAINING_SCREENS[index].id);snprintf(out.title,sizeof(out.title),"%s",TRAINING_SCREENS[index].title);return out;}
+  const Training::Drill &d=Training::drill(index-TRAINING_FIXED);
+  snprintf(out.id,sizeof(out.id),"launch-%02u",unsigned(d.id));snprintf(out.title,sizeof(out.title),"Training, %s",d.name);
   return out;
 }
 inline void trainingScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip) {
@@ -250,84 +259,142 @@ inline void trainingScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,
   auto prefix=[&](const char *name){return !std::strncmp(id,name,std::strlen(name));};
   g.fillScreen(c.background);g.setTextDatum(top_center);g.setTextColor(c.text,c.background);
   if(is("menu-training")){ControlsUI::list(g,"Menu",ControlsUI::MENU,Controls::MENU_COUNT,Controls::TRAINING_ROW,Controls::MENU_GROUPS);ControlsUI::cornerBattery(g,detail::corner(),true);return;}
-  // A player part of the way in: a power base, the first playlist's drills at three, two and one star.
-  Training::Progress progress;
-  const float base=8400;
-  if(std::strstr(id,"progress") || prefix("drill-") || prefix("brief-")) {
-    progress.setBase(base);
-    const Training::Playlist &first=Training::playlist(0);
-    for(unsigned i=0;i<first.count && i<3;++i)progress.finish(Training::drill(first.drills[i]).id,3-i);
+  // A player part of the way in: a power base, and three, two and one star.
+  enum {FULL,FLAT,SOFT,AGAIN,TILT,OWN=Training::DRILL_COUNT-1};
+  Controls::State s;Training::Progress progress;
+  const bool fresh=std::strstr(id,"-new");const float base=fresh?0:8400;
+  if(!fresh){progress.setBase(base);for(unsigned i=0;i<3;++i)progress.finish(Training::drill(i).id,3-i);}
+  s.trainingBase=base;
+  auto choose=[&](unsigned drill){s.training.last=Training::drill(drill).id;};
+  // The player's choices, by the presses that make them.
+  auto turn=[&](unsigned row,unsigned times,bool back=false){s.targetRow=uint8_t(row);while(times--){if(back)s.holdA();else s.tapA();}};
+  choose(is("training-new") || is("drills-new") || is("training-base")?FULL:is("training-floored") || is("targets-band")?SOFT:
+    prefix("training-match") || is("training-miss-match") || is("targets-match")?AGAIN:is("drills-long")?9:
+    is("training-own-off") || is("targets-off") || is("drills-own")?OWN:prefix("launch-")?index-TRAINING_FIXED:FLAT);
+  if(is("training-floored"))s.run.setFloor(7000);
+  s.page=Controls::Page::Menu;s.menu=Controls::TRAINING_ROW;s.tapA();
+  const bool own=is("training-moved") || is("training-hits") || is("targets-moved") || is("targets-reset");
+  if(own || is("training-eight") || is("training-short") || is("training-own-off") || prefix("targets")) {
+    s.tapA();  // the Targets page
+    if(own){turn(0,2);turn(1,2);}
+    if(is("training-eight"))turn(2,1);
+    if(is("training-short"))turn(2,1,true);
+    if(is("training-own-off") || is("targets-off"))turn(0,1,true),turn(0,3,true);
+    s.targetRow=is("targets-power") || is("targets-band") || is("targets-moved")?1:is("targets-launches")?2:is("targets-done") || is("targets-reset")?3:0;
+    if(prefix("targets")){TrainingUI::targets(g,s);ControlsUI::cornerBattery(g,detail::corner());return;}
+    s.holdB();
   }
-  if(prefix("training")){TrainingUI::home(g,progress,is("training-back")?Training::PLAYLISTS:is("training-progress")?1%Training::PLAYLISTS:0);ControlsUI::cornerBattery(g,detail::corner());return;}
   if(prefix("drills")) {
-    TrainingUI::drills(g,progress,0,is("drills-back")?Training::playlist(0).count:is("drills-progress")?1:0);ControlsUI::cornerBattery(g,detail::corner());return;
+    s.tapB();TrainingUI::drills(g,progress,s.drillRow);ControlsUI::cornerBattery(g,detail::corner());return;
   }
-  Training::Run run;
-  if(prefix("brief-")) {
-    const unsigned drill=(index-TRAINING_FIXED)/Training::Run::BRIEF_PAGES,page=(index-TRAINING_FIXED)%Training::Run::BRIEF_PAGES;
-    run.open(Training::drill(drill),base);for(unsigned i=0;i<page;++i)run.nextPage();
-    TrainingUI::brief(g,run,page==2?progress.stars(Training::drill(drill).id):0);return;
+  // Launches by what they do against the drill's target.
+  const Training::Target &t=s.run.target();const unsigned of=s.run.reps();
+  const float inTilt=float(t.tilt.min)+2.0f,least=t.power.scored()?float(t.power.min):60,inPower=base*(least+6)/100.0f;
+  auto launch=[&](float rpm,bool motion,float tilt){s.trainingLaunch({rpm,motion,tilt,4.0f},0);};
+  auto hit=[&](float more=0){launch(inPower+more,true,inTilt);};
+  auto tiltedOff=[&]{launch(inPower,true,float(t.tilt.max)+7.0f);};
+  auto next=[&]{s.run.advance();};
+  if(is("training-set")){hit();tiltedOff();next();}
+  else if(is("training-match-set")){hit();next();}
+  else if(is("training-eight")){for(unsigned i=0;i<4;++i)hit();tiltedOff();next();}
+  else if(is("training-again"))launch(inPower,false,0);
+  else if(is("training-under"))s.trainingUnderMin();
+  else if(is("training-hit")){hit();hit();hit(140);}
+  else if(is("training-miss")){hit();tiltedOff();}
+  else if(is("training-miss-power")){hit();launch(base*(least-12)/100.0f,true,inTilt);}
+  else if(is("training-miss-match")){hit();launch(inPower*0.88f,true,inTilt);}
+  else if(is("training-last"))for(unsigned i=0;i<of;++i)hit(float(i)*40);
+  else if(is("training-stars") || is("training-base") || is("training-one") || is("training-none") || is("training-hits") || is("training-short")) {
+    const unsigned hits=is("training-one")?3:is("training-none")?1:is("training-hits")?4:of;
+    for(unsigned i=0;i<of;++i){if(i<hits)hit(float(i)*90);else tiltedOff();}
+    next();
+    if(s.run.ranked())progress.finish(s.run.drill().id,s.run.stars());
   }
-  // The drills these pages show: the level one, the first that asks for a
-  // tilt off level, the first that matches its first launch, the one that sets the base.
-  unsigned level=0,tilted=0,match=0,power=0;
-  for(unsigned i=Training::DRILL_COUNT;i-->0;) {
-    const Training::Drill &d=Training::drill(i);
-    if(d.target.tilt.scored() && !d.target.tilt.min && d.target.power.scored() && !(d.flags&Training::SETS_BASE))level=i;
-    if(d.target.tilt.min)tilted=i;
-    if(d.target.match)match=i;
-    if(d.flags&Training::SETS_BASE)power=i;
-  }
-  const unsigned shown=is("drill-ready-tilted")?tilted:is("drill-ready-match")?match:is("drill-summary-base")?power:level;
-  const Training::Drill &d=Training::drill(shown);
-  run.open(d,base);run.begin();
-  // Launches by what they do against this drill's target.
-  const float inTilt=d.target.tilt.scored()?float(d.target.tilt.min)+2.0f:3.0f,inPower=base*float(d.target.power.min?d.target.power.min+6:60)/100.0f;
-  auto hit=[&]{run.launch({inPower,true,inTilt,4.0f},0);run.advance();};
-  auto tiltedOff=[&]{run.launch({inPower,true,float(d.target.tilt.max)+7.0f,6.0f},0);};
-  auto soft=[&]{run.launch({base*float(d.target.power.min>12?d.target.power.min-12:5)/100.0f,true,inTilt,3.0f},0);};
-  const auto shownLevel=[&](float degrees,float right,float down){return StickS3Level::forDisplay({StickS3Level::State::Valid,degrees,right,down},flip);};
-  if(prefix("drill-ready")) {
-    if(is("drill-ready-set")){hit();tiltedOff();run.advance();}
-    if(is("drill-ready-match"))hit();
-    if(is("drill-ready-again"))run.launch({inPower,false,0,0},0);
-    if(is("drill-ready-under"))run.underMin();
-    const bool off=is("drill-ready-off");
-    const float degrees=off?float(d.target.tilt.max)+9.0f:inTilt+0.4f;
-    const auto reading=shownLevel(degrees,.2f,-.35f);
-    TrainingUI::ready(g,run,!is("drill-ready-no-tilt"),degrees,reading.right,reading.down,!is("drill-ready-wait"));
-    return;
-  }
-  if(is("drill-paused")){hit();hit();run.review();TrainingUI::brief(g,run,0);return;}
-  if(is("drill-hit")){hit();hit();run.launch({inPower+140,true,inTilt+1,3.0f},0);TrainingUI::result(g,run);return;}
-  if(is("drill-miss")){hit();tiltedOff();TrainingUI::result(g,run);return;}
-  if(is("drill-miss-power")){hit();soft();TrainingUI::result(g,run);return;}
-  if(is("drill-last")){for(unsigned i=0;i+1<run.reps();++i)hit();run.launch({inPower,true,inTilt,2.0f},0);TrainingUI::result(g,run);return;}
-  // Summaries: every launch a hit; three hits of the set; the base's set.
-  for(unsigned i=0;i<run.reps();++i) {
-    if(is("drill-summary-one") && i>=3){tiltedOff();run.advance();}
-    else {run.launch({inPower+float(i)*90,true,inTilt+float(i%2),3.0f},0);run.advance();}
-  }
-  if(is("drill-summary-one"))progress.finish(d.id,2);
-  else progress.finish(d.id,run.stars());
-  TrainingUI::summary(g,run,progress.stars(d.id),!is("drill-summary-base"));
+  const bool off=is("training-off"),wait=is("training-wait") || is("training-last");
+  const float degrees=off?float(t.tilt.max)+9.0f:inTilt+0.4f;
+  const auto reading=StickS3Level::forDisplay({StickS3Level::State::Valid,degrees,.2f,-.35f},flip);
+  TrainingUI::training(g,s.run,s.training,progress,!is("training-no-tilt"),degrees,reading.right,reading.down,!wait);
 }
 // The Analysis page's screens, composed as LaunchLabMini.ino's draw() composes
 // them: pinned by the render check, and not in the theme preview.
 inline constexpr Screen ANALYSIS_SCREENS[]={
   {"analysis-ready","Analysis, ready"},{"analysis-warming","Analysis, mic warming up"},
-  {"analysis-early","Analysis, 6 s in"},{"analysis-early-forecast","Analysis, early mic forecast"},
-  {"analysis-forecast","Analysis, Fixed Riccati forecast"},{"analysis-word","Analysis, forecast with a word cue"},
+  {"analysis-early","Analysis, 6 s in"},{"analysis-early-forecast","Analysis, first forecast"},
+  {"analysis-unheard","Analysis, too little heard"},
+  {"analysis-forecast","Analysis, forecast"},{"analysis-word","Analysis, forecast with a word cue"},
+  {"analysis-overdue","Analysis, still up past the forecast"},
   {"analysis-mic-failed","Analysis, mic unavailable"},
   {"analysis-fitting","Analysis, fitting after stop"},{"analysis-fitted","Analysis, fitted"},
   {"analysis-timeout","Analysis, time limit"},{"analysis-save-pending","Analysis, save pending"},
   {"analysis-details","Analysis details"},{"analysis-details-more","Analysis details, second page"},
   {"analysis-details-fitting","Analysis details, fitting"},
+  {"analysis-spins-empty","Spins, none yet"},{"analysis-spins","Spins"},{"analysis-spins-last","Spins, last page"},
+  {"analysis-compare","Compare, too close to call"},{"analysis-compare-newer","Compare, newer spin held longer"},
+  {"analysis-compare-older","Compare, averages of five"},{"analysis-compare-reading","Compare, reading"},
+  {"analysis-compare-one","Compare, one spin"},{"analysis-compare-oldest","Compare, no older spin to compare with"},{"analysis-compare-unheard","Compare, nothing heard"},
 };
 constexpr unsigned ANALYSIS_COUNT=sizeof(ANALYSIS_SCREENS)/sizeof(ANALYSIS_SCREENS[0]);
 namespace detail {
-// A 7,300 RPM launch that topples near 600 RPM at 96 s: the shared drag shape.
-inline float demoSpin(float t){return t>=96?0.f:600.f+6700.f*std::pow(1.f-t/96.f,1.6f);}
+// A 7,300 RPM launch that topples at 578 RPM after 96 s.
+inline float demoSpin(float t){return t>=96?578.f:578.f+6722.f*std::pow(1.f-t/96.f,1.6f);}
+}
+// Analysis's past spins (spin_history_ui.h): made-up recordings, read as the
+// device reads its own. The archive holds one spoiled record, #120, so numbers
+// run on from there.
+inline void spinHistoryScreen(lgfx::LGFX_Sprite &g,const char *id,const Palette::Colors &c) {
+  using namespace SpinHistory;
+  auto is=[&](const char *name){return !std::strcmp(id,name);};
+  struct Archive {
+    bool spoiled;FlashLayout::Superblock::Image table;
+    bool read(uint32_t at,void *out,size_t n) {
+      std::memset(out,0xff,n);
+      if(at==FlashLayout::SUPER_OFFSET[0] && n==table.size())std::memcpy(out,table.data(),n);
+      if(spoiled && at==Calibration::Archive::BASE && n==Calibration::Archive::HEADER_BYTES) {
+        uint8_t h[Calibration::Archive::HEADER_BYTES];
+        FlashLayout::put32(h,0x3141434c);FlashLayout::put32(h+4,120);FlashLayout::put32(h+8,500);FlashLayout::put32(h+12,FlashLayout::crc32(h,12));
+        std::memcpy(out,h,n);
+      }
+      return true;
+    }
+    bool write(uint32_t,const void *,size_t){return false;}
+    bool erase(uint32_t,size_t){return false;}
+  } flash;
+  auto layout=FlashLayout::historyLayout(1);
+  layout.regions[layout.count++]={Calibration::Archive::KIND,0,Calibration::Archive::BASE,Calibration::Archive::BYTES};
+  layout.encode(flash.table);
+  flash.spoiled=!is("analysis-spins-empty") && !is("analysis-compare-one");
+  using SpinFixture::Made;
+  auto made=[](float launch,float scale,float hold,unsigned end=1){
+    Made m;m.launchRpm=launch;m.scale=scale;m.seconds=SpinFixture::crossing(m)+hold;m.end=end;m.jitter=70;m.wrong=40;m.hum=2450;return m;};
+  std::vector<Made> spins;
+  if(is("analysis-compare-one"))spins={made(8700,.95f,112)};
+  else if(is("analysis-compare-oldest"))spins={made(8400,1,32,2),made(8700,.95f,112)};
+  else if(is("analysis-compare-unheard")){spins={made(8700,.95f,112),made(9100,.95f,108)};spins[1].heard=false;}
+  else if(is("analysis-compare-newer"))spins={made(9400,.9f,106),made(8600,1.18f,162)};
+  else if(!is("analysis-spins-empty")) {
+    spins={made(9400,1.15f,163),made(8800,1.2f,158),made(10300,1.1f,161),made(9100,1.2f,156),made(9900,1.15f,164),
+           made(8300,.95f,122),made(9200,.9f,128),made(8900,.95f,119),made(8100,.98f,124),made(8600,.92f,131)};
+    if(is("analysis-spins") || is("analysis-spins-last")) {
+      spins.insert(spins.begin()+8,made(8400,1,32,2));spins.insert(spins.begin()+7,made(4400,1,98));
+      spins.insert(spins.begin()+6,made(11200,3,200,0));spins[6].seconds=300;
+    }
+  }
+  static Store store;
+  std::vector<std::vector<uint8_t>> packets;
+  for(const auto &m:spins)packets.push_back(SpinFixture::packet(m));
+  store.refresh(flash,[&](auto &&add){for(const auto &p:packets)add(0,p.data(),p.size());});
+  const bool reading=is("analysis-compare-reading");
+  while(!reading && store.step(flash)){}
+  Browser browser;
+  if(!std::strncmp(id,"analysis-compare",16)) {
+    browser.openCompare();
+    if(is("analysis-compare-older"))for(unsigned i=1;i<Sides::MOST;++i)browser.tapA(store);
+    if(reading)for(unsigned i=0;i<spins.size();++i)browser.tapB(store);
+  } else {
+    browser.openList();
+    for(unsigned i=0;i<(is("analysis-spins-last")?store.count()-1:is("analysis-spins")?1:0);++i)browser.tapB(store);
+  }
+  SpinHistoryUI::draw(g,c,&store,browser);
 }
 inline void analysisScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look) {
   using namespace MicTrace;
@@ -336,6 +403,7 @@ inline void analysisScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look)
   const char *id=ANALYSIS_SCREENS[index].id;
   auto is=[&](const char *name){return !std::strcmp(id,name);};
   g.fillScreen(c.background);g.setTextDatum(top_center);g.setTextColor(c.text,c.background);
+  if(!std::strncmp(id,"analysis-spins",14) || !std::strncmp(id,"analysis-compare",16)){spinHistoryScreen(g,id,c);return;}
   constexpr uint32_t LAUNCH=7;constexpr float RPM=7300;constexpr uint64_t START=1000000;
   AnalysisMode::Session session;
   static StoredTrace t;t.clear();
@@ -366,23 +434,29 @@ inline void analysisScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look)
     }
   };
   const MicView::Mic mic=is("analysis-warming")?MicView::Mic::Starting:is("analysis-mic-failed")?MicView::Mic::Failed:MicView::Mic::On;
-  const char *state="READY";bool ready=true,fitting=false,pending=false;float published=NAN;
-  const Decay::Results *fitIn=nullptr;const Decay::Session *inputIn=nullptr;const Decay::Curve *curveIn=nullptr;
   uint64_t now=START;
+  const char *state="READY";bool ready=true,fitting=false,pending=false;EarlySpin::Forecast published;
+  auto expect=[&](float seconds){published={unsigned((now-START)/1000),t.rawCount(),seconds,seconds*.88f,seconds*1.12f};};
+  const Decay::Results *fitIn=nullptr;const Decay::Session *inputIn=nullptr;const Decay::Curve *curveIn=nullptr;
   if(is("analysis-ready")){}
   else if(is("analysis-warming")){session.begin(LAUNCH,true,RPM,START);now=START+1200000;t.begin(LAUNCH,RPM);}
   else if(is("analysis-early")){session.begin(LAUNCH,true,RPM,START);now=START+6400000;spinTo(6.3f,true);}
-  else if(is("analysis-early-forecast")){session.begin(LAUNCH,true,RPM,START);now=START+12300000;spinTo(12.2f,true);published=EarlySpin::finish(t.earlyReadings(),12300);}
+  else if(is("analysis-early-forecast")){session.begin(LAUNCH,true,RPM,START);now=START+12300000;spinTo(12.2f,true);expect(101.f);}
+  else if(is("analysis-unheard")){session.begin(LAUNCH,true,RPM,START);now=START+24000000;t.begin(LAUNCH,RPM);}
+  else if(is("analysis-overdue")){
+    session.begin(LAUNCH,true,RPM,START);now=START+113500000;spinTo(94.f,true);
+    fitTo(42.4f,97.f,false);fitIn=&fit;curveIn=&curve;expect(97.f);
+  }
   else if(is("analysis-forecast")){
     session.begin(LAUNCH,true,RPM,START);now=START+42500000;spinTo(42.4f,true);
-    fitTo(42.4f,97.f,false);fitIn=&fit;curveIn=&curve;published=97.f;
+    fitTo(42.4f,97.f,false);fitIn=&fit;curveIn=&curve;expect(97.f);
   }
   else if(is("analysis-word")){
     // Into the last three seconds of a ten-second cue cycle: a word, settled.
     session.begin(LAUNCH,true,RPM,START);now=START+57800000;spinTo(57.7f,true);
-    fitTo(57.7f,97.f,false);fitIn=&fit;curveIn=&curve;published=97.f;
+    fitTo(57.7f,97.f,false);fitIn=&fit;curveIn=&curve;expect(97.f);
   }
-  else if(is("analysis-mic-failed")){session.begin(LAUNCH,true,RPM,START);now=START+18000000;published=94.131f;}
+  else if(is("analysis-mic-failed")){session.begin(LAUNCH,true,RPM,START);now=START+18000000;}
   else if(is("analysis-fitting")){session.begin(LAUNCH,true,RPM,START);session.stop(START+95400000);now=START+96000000;spinTo(95.f,true);fitting=true;}
   else if(is("analysis-fitted") || is("analysis-details") || is("analysis-details-more") || is("analysis-details-fitting")){
     session.begin(LAUNCH,true,RPM,START);session.stop(START+95400000);now=START+97000000;spinTo(95.f,true);
@@ -420,7 +494,7 @@ inline void draw(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip)
   if(diagnostics)ScreensUI::diagnosticsHeader(g,c,false,"Ready",true);
   g.setTextColor(c.text,c.background);
   if(tournament) {
-    ScreensUI::tournament(g,c,true,is("tournament"),true,7340);
+    ScreensUI::tournament(g,c,true,is("tournament"),true,is("tournament-rpm-high")?28888:7340);
     ControlsUI::footer(g,"B View  Hold A Exit");
   } else if(diagnostics) {
     ScreensUI::diagnostics(g,1,612,388,3410,50000);
@@ -456,25 +530,24 @@ inline void draw(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip)
     Controls::State state;
     // A new unit's settings: every value is its default.
     const uint8_t values[]={InactivityTimer::DEFAULT_MINUTES,uint8_t(RpmEstimator::DEFAULT_MODE),Brightness::DEFAULT_PERCENT,uint8_t(flip),0,uint8_t(look.theme),uint8_t(Appearance::Effect::Random),uint8_t(Milestones::DEFAULT_MODE),0,0,uint8_t(InactivityTimer::SHAKE_WAKE_DEFAULT),
-      0,0,uint8_t(Controls::BATTERY_ICON_DEFAULT),0,MinRpm::DEFAULT_STEPS};  // Wipe all and About have no value; Bluetooth is Off
+      0,0,uint8_t(Controls::BATTERY_ICON_DEFAULT),0,MinRpm::DEFAULT_STEPS,0};  // Wipe all and About have no value; Bluetooth is Off
     static_assert(sizeof(values)==Controls::SETTING_COUNT,"a default for every setting");
     static const Milestones::Config defaults;ControlsUI::milestones=&defaults;
     ControlsUI::runtime="0.20.8-sticks3-songs-pm";  // fixed, so a release number never moves a pinned frame
     if(is("bluetooth"))ControlsUI::bluetoothPage(g,0,false,false,"BEYBLADE_TOOL01",0);
-    else if(is("bluetooth-enable"))ControlsUI::enableBluetooth(g,true);
+    else if(is("bluetooth-enable"))ControlsUI::enableBluetooth(g);
     else if(is("bluetooth-on"))ControlsUI::bluetoothPage(g,1,true,true,"BEYBLADE_TOOL01",1);
+    else if(is("bluetooth-failed"))ControlsUI::bluetoothPage(g,0,true,false,"BEYBLADE_TOOL01",0,true);
     else if(is("bluetooth-forget"))ControlsUI::forgetPhones(g,false);
     else if(is("bluetooth-pair"))ControlsUI::comparison(g,123456,false);
     else if(is("bluetooth-beyblade-x") || is("bluetooth-beyblade-x-held")) {
       ControlsUI::PassView v;v.on=v.app=v.phone=true;v.button=is("bluetooth-beyblade-x-held");v.waiting=3;v.synced=2;
       ControlsUI::beybladeX(g,v);
     }
-    else if(prefix("menu")){state.menu=is("menu-settings")?Controls::SETTINGS_ROW:is("menu-wear-check")?Controls::WEAR_ROW:is("menu-bluetooth")?Controls::BLUETOOTH_ROW:0;ControlsUI::list(g,"Menu",ControlsUI::MENU,Controls::MENU_COUNT,state.menu,Controls::MENU_GROUPS);}
-    else if(is("history-menu"))ControlsUI::list(g,"History",ControlsUI::HISTORY,4,0);
-    else if(is("settings")){state.setting=0;ControlsUI::settings(g,state,values);}
-    else if(is("settings-appearance")){state.setting=uint8_t(Controls::rowAt(5));ControlsUI::settings(g,state,values);}
+    else if(prefix("menu")){state.menu=is("menu-settings")?Controls::SETTINGS_ROW:is("menu-wear-check")?Controls::WEAR_ROW:0;ControlsUI::list(g,"Menu",ControlsUI::MENU,Controls::MENU_COUNT,state.menu,Controls::MENU_GROUPS);}
+    else if(is("settings")){ControlsUI::settings(g,state,values);}
+    else if(is("settings-launches")){state.setting=uint8_t(Controls::rowAt(Controls::PAGE_ROWS));ControlsUI::settings(g,state,values);}
     else if(is("settings-more")){state.setting=unsigned(Controls::Setting::WipeAll);ControlsUI::settings(g,state,values);}
-    else if(is("about"))ControlsUI::about(g,"7C:E8:B1:12:34:56",128);
     else if(is("celebrate-editor")) {
       state.page=Page::Edit;state.setting=unsigned(Controls::Setting::Celebrate);state.draft=uint8_t(Milestones::Mode::Both);
       ControlsUI::editor(g,state,false,false);
@@ -489,13 +562,14 @@ inline void draw(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip)
       card.top=72;card.bottom=128;card.left=8;card.right=WIDTH-9;
       renderer.draw({static_cast<uint16_t *>(g.getBuffer()),WIDTH,HEIGHT},Appearance::Effect::Orbit,500,c.accent,card,c.background);
     }
+    // The demo's newest page, then one past the session's start.
+    else if(is("history-older"))PracticeUI::draw(g,detail::demoHistory(),PracticeUI::View::Recent,10,false,c);
     else if(is("history"))PracticeUI::draw(g,detail::demoHistory(),PracticeUI::View::Recent,0,true,c);
     else if(is("pull-trend"))PracticeUI::draw(g,detail::demoHistory(),PracticeUI::View::Pulls,0,true,c);
     else if(is("session-trend"))PracticeUI::draw(g,detail::demoHistory(),PracticeUI::View::Sessions,0,true,c);
     else if(is("history-empty")){static PracticeHistory empty;PracticeUI::draw(g,empty,PracticeUI::View::Recent,0,false,c);}
-    else if(is("battery"))ControlsUI::device(g,true,72,3984,true,true,{8388608,2200000,0x330000});
-    else if(is("battery-low"))ControlsUI::device(g,true,15,3512,true,false,{8388608,2200000,0x330000});
-    else if(is("new-session"))ControlsUI::session(g,false);
+    else if(is("battery"))ControlsUI::device(g,true,72,3984,true,true,{8388608,3011000,0x330000},"7C:E8:B1:12:34:56",128);
+    else if(is("battery-low"))ControlsUI::device(g,true,15,3512,true,false,{8388608,3011000,0x330000},"7C:E8:B1:12:34:56",128);
     else if(is("wipe")){static WipeConfirmation flow;flow.begin(0);ControlsUI::wipe(g,flow,0,false,false,false);}
     else if(prefix("wear-check"))wearCheck(g,id,flip);
   }
@@ -507,7 +581,7 @@ inline void draw(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip)
   // The corner battery (Battery icon, on by default) on the Menu and Settings
   // pages, where the unit draws it (Controls::showsCornerBattery); the Battery
   // icon editor previews Off.
-  if(prefix("menu") || is("history-menu") || prefix("settings") || is("about") || (std::strstr(id,"-editor") && !is("battery-icon-editor")))
+  if(prefix("menu") || prefix("settings") || (std::strstr(id,"-editor") && !is("battery-icon-editor")))
     ControlsUI::cornerBattery(g,detail::corner(is("menu-battery-low")?15:72,is("menu-charging")),prefix("menu"));
   // Main shows it only while charging (Controls::showsChargingBattery).
   if(is("main-charging") || is("main-idle-charging"))ControlsUI::cornerBattery(g,detail::corner(is("main-idle-charging")?100:72,true));

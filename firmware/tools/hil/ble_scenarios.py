@@ -174,7 +174,8 @@ def ble_tap(rig):
     shoot power is the stick's RPM and the curve is the recap's graph over the
     whole pull, in 32 equal time spans. The clear (0x75, 0.20.11): A1, a status
     counting 0 and an empty list; the launch number it confirmed is saved, so
-    after a restart the count is still 0 and the next pull lists alone. The
+    after a restart the count is still 0 and the next pull lists alone. A list
+    that a pull holds up is finished after it, before the launch's own set. The
     power-off (0x63) ends a radio link, which the tap does not have: here it
     must send nothing (the Beyblade X app and tools/ble_check test the link).
     LaunchLab profile: the launch event, Get info, Get curve and Get status,
@@ -369,6 +370,25 @@ def ble_tap(rig):
         rig.check('the next pull is listed alone and counted as 1',
                   fresh is not None and fresh['n'] == 1 and fresh['total'] == 1 and abs(fresh['latest'] - r5.rpm) <= 0.6 and parse_status(got[1])['total'] == 1,
                   f"{fresh} rpm {r5.rpm}")
+
+        # ---- A list asked for as a pull begins (its twelve packets take 120 ms, the
+        # pull starts after 60): the pull holds up the rest of it, which then goes
+        # out, and the launch's own set follows whole. Before 1.0.0 the rest was dropped.
+        optical, motion = signals.standard_pull(7300), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=96)
+        signals.program_optical(d, optical)
+        signals.program_imu(d, motion, 0)
+        mark = d.mark()
+        d.hil('blepass 74', expect='HIL_OK blepass')
+        r6 = rig.pull(optical, motion, program=False)
+        rig.check_pull(r6, tolerance=0.03)
+        wait_tap(d, mark, 'pass', lambda got: len(got) >= 26, 5)
+        time.sleep(0.4)
+        got = [data for _, _, data in tap_lines(d, mark, 'pass')]
+        listed, launched = (parse_set(got[:12]), parse_set(got[14:])) if len(got) == 26 else (None, None)
+        rig.check('a list a pull held up is finished, and the launch follows it whole',
+                  listed is not None and launched is not None and listed['n'] == 1 and launched['n'] == 2
+                  and abs(launched['latest'] - r6.rpm) <= 0.6 and [parse_status(g)['state'] for g in got[12:14]] == [4, 0],
+                  f"{[g[:1].hex() for g in got]} rpm {r6.rpm}")
 
         # ---- A connected phone holds the sleep off for 10 minutes after the last use, and no longer.
         for row, value in ((scenarios.SLEEP_ROW, 1), (scenarios.SHAKE_ROW, 1)):
@@ -814,6 +834,27 @@ def battle(rig):
                   result.f.get('match') == '3-0' and battle_status(d).get('view') == '3', result.text if result else 'no BATTLE_RESULT')
         rig.check('A puts the result away', press(rig, 'a', '0'))
 
+        # ---- A rival that then names somebody else was never in this battle:
+        # the stick takes it back, record and all.
+        scenarios.settle(rig)
+        before = rivals_reply(rig)
+        mark = d.mark()
+        r = rig.pull(signals.standard_pull(6150), signals.launch_motion(tilt_rate_dps=310, pull_g=4, seed=75))
+        rig.check_pull(r, tolerance=0.03)
+        launched = d.wait('BATTLE_LAUNCH', 2, since=mark)
+        mine = told(d, mark)
+        if launched is not None and mine:
+            began = launched.t - float(launched.f['pull_began_ms_ago']) / 1000
+            fickle = Rival(d, 6000, began + 0.1, tag=RIG_TAG + 2)
+            fickle.peer, fickle.peer_tag = mine[0][1]['id'], mine[0][1]['tag']
+            on = fickle.tell_until(lambda: battle_status(d).get('in_battle') == '1', 6)
+            fickle.peer, fickle.peer_tag = 0x0dd5711c, 0x5151
+            fickle.tell_until(lambda: battle_status(d).get('in_battle') == '0', 3)
+            rig.check('a rival that names another stick instead is given up within 2 s',
+                      on and d.wait('BATTLE_WITHDRAWN', 1, since=mark) is not None and battle_status(d).get('view') == '0', str(battle_status(d)))
+            after = rivals_reply(rig)
+            rig.check('and the record is as it was before that battle', before is not None and after == before, f'{before} -> {after}')
+
         # ---- Not battles: tournament mode and Auto battles off.
         scenarios.settle(rig)
         d.write('o\n')  # hold A: tournament mode
@@ -968,6 +1009,18 @@ def battle_air(rig):
         after = d.status()
         radio = after.get('BATTLE_RADIO_STATUS', {})
         rig.check('and advertises as itself again, for phones', ble.get('adv_active') == '1', str(ble))
+        # Unused for 30 s it goes out more slowly, and the next use hurries it (1.0.0). A status
+        # request is no use (an app asks all the time), a button is.
+        still = d.mark()
+        slow = d.wait('BLE_ADVERTISING slow=1', 36, since=still)
+        rig.check('left alone for 30 s it advertises more slowly, still on the air', slow is not None and slow.f.get('active') == '1',
+                  slow.text if slow else 'no BLE_ADVERTISING')
+        d.status()
+        used = d.mark()
+        d.write('h\n')
+        fast = d.wait('BLE_ADVERTISING slow=0', 3, since=used)
+        d.hil('home')
+        rig.check('a use brings the quick pace back', fast is not None and fast.f.get('active') == '1', fast.text if fast else 'no BLE_ADVERTISING')
         rig.check('with nothing refused on the way', radio.get('failures') == failures and radio.get('beacon') == '0' and radio.get('scan') == '0', str(radio))
         perf = after.get('PERF', {})
         rig.note(f"with the radio's windows: max_read_gap_us={perf.get('max_read_gap_us')} lost_events={perf.get('lost_events')} adc_stalls={perf.get('adc_stalls')} "

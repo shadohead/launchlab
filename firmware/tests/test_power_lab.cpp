@@ -31,15 +31,15 @@ int main() {
     assert(parse("c2 i40 d20 l5 r10 p1",k) && k.cpu==2 && k.imuMs==40 && k.dimS==20 && k.dimLevel==5 && k.restS==10 && k.push==1);
     assert(parse("i0",k) && k.imuMs==0);
     Knobs before=k;
-    for(const char *bad:{"b101","a3","c3","x1","b","f256","b-5x","i10","i41","l27","p2","s1","d256"})assert(!parse(bad,k) && k==before);
+    for(const char *bad:{"b101","a3","c3","x1","b","f256","b-5x","i10","i41","l27","p2","s2","v2","d256"})assert(!parse(bad,k) && k==before);
     char text[64];Knobs back;
-    assert(parse("b45 a1 c2 f7 i30 d15 l4 r12 p1",k) && format(k,text,sizeof(text))>0 && parse(text,back) && back==k);
-    assert(!std::strcmp(text,"b45 a1 c2 f7 i30 d15 l4 r12 p1"));
-    format(Knobs(),text,sizeof(text));assert(!std::strcmp(text,"b- a0 c0 f0 i0 d0 l0 r0 p0"));
+    assert(parse("b45 a1 c2 f7 i30 d15 l4 r12 p1 s1 v1",k) && k.pages==1 && k.advert==1 && format(k,text,sizeof(text))>0 && parse(text,back) && back==k);
+    assert(!std::strcmp(text,"b45 a1 c2 f7 i30 d15 l4 r12 p1 s1 v1"));
+    format(Knobs(),text,sizeof(text));assert(!std::strcmp(text,"b- a0 c0 f0 i0 d0 l0 r0 p0 s0 v0"));
   }
   {  // Every knob of every profile survives the header round trip.
     Header h=run(9,MAX_PROFILES);
-    for(unsigned i=0;i<MAX_PROFILES;++i)assert(parse("c2 i40 d20 l5 r10 p1",h.profiles[i]) && (h.profiles[i].dimS=uint8_t(i+1)));
+    for(unsigned i=0;i<MAX_PROFILES;++i)assert(parse("c2 i40 d20 l5 r10 p1 s1 v1",h.profiles[i]) && (h.profiles[i].dimS=uint8_t(i+1)));
     uint8_t b[Header::BYTES];h.encode(b);Header back;
     assert(back.decode(b) && back.count==MAX_PROFILES);
     for(unsigned i=0;i<MAX_PROFILES;++i)assert(back.profiles[i]==h.profiles[i] && back.profiles[i].dimS==i+1);

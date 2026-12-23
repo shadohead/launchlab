@@ -45,7 +45,7 @@ power_key = function("powerKeyOff")
 power_key = power_key[:power_key.index("  if(micListener.holdsSleep")] + "  ++sleepChecks;\n}\n"
 restart = function("restartForBluetooth")
 restart = restart[:restart.index("  if(flushForShutdown")] + "  ++restartChecks;\n}\n"
-pairing = function("answerPairing")
+pairing = function("answerPairing") + "\n" + function("gatePairing")
 
 # The restore guard must run before allocating, decoding, checkpointing, or
 # writing the replacement backup. The existing restore harness owns that tail.
@@ -63,6 +63,7 @@ prefix = r'''
 #include "settings_save.h"
 #include "controls.h"
 #include "power_status.h"
+#include "press_aim.h"
 #include "bluetooth_setting.h"
 #include "analog_tachometer.h"
 #include <cassert>
@@ -94,7 +95,7 @@ static Controls::State controls;
 static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static ShutdownSaveGuard shutdownSaves;
 static uint32_t lastShutdownTry=0;
 static bool dirty=false,saveError=false;
-static bool powerKeyRequested=true,wipeBlocked=false,motionPending=false;
+static bool powerKeyRequested=true,emptyBatteryOff=false,wipeBlocked=false,motionPending=false;
 static uint32_t powerKeyRequestedAt=1000;
 static constexpr uint32_t POWER_KEY_WAIT_MS=10000;
 static unsigned navigationSyncs=0,sleepChecks=0;
@@ -106,11 +107,12 @@ namespace BleLink {
   static bool connected(){return false;}
   static bool replyFlushed(uint32_t){return true;}
   static bool comparison(uint32_t&,bool&){return pending;}
-  static void answerComparison(bool accepted){assert(!accepted);pending=false;++rejected;}
+  static void answerComparison(bool accepted){assert(!accepted);if(pending)++rejected;pending=false;}
+  static void setPromptBusy(bool busy){if(busy)answerComparison(false);}
 }
-struct Button {bool wasClicked()const{return false;}};
+struct Button {bool wasClicked()const{return false;}bool wasPressed()const{return false;}};
 static struct {Button BtnA,BtnB;} M5;
-static struct Gesture {bool consumed=false;} gestureA,gestureB;
+static Controls::Gesture gestureA,gestureB;
 static void syncNavigation();
 static bool demo=false,diagnostics=false,historyPage=true,tournamentMode=false;
 static uint32_t newSessionAt=0,historyOffset=0;
@@ -233,11 +235,14 @@ int main(){
   check(latestCalibration,1,20000,2);
   assert(restartChecks==1 && controls.page==Controls::Page::Main);
 
-  // Dismiss a pairing already on screen without consuming either button;
-  // the same loop pass can still handle the user's manual stop.
+  // A pairing asked before a spin runs is refused before the frame, so the
+  // button that stops the spin is never its answer; so while a stopped one
+  // still waits for its copy.
   reset();seed();BleLink::pending=true;
-  assert(!answerPairing(true,event(1)) && BleLink::rejected==1);
-  assert(!gestureA.consumed && !gestureB.consumed && analysis.running());
+  gatePairing(event(1));assert(BleLink::rejected==1 && !answerPairing(true) && analysis.running());
+  gestureA.press(1);gestureA.aim(1);assert(!gestureA.consumed);
+  assert(analysis.stop(clockUs));calibrationCapturePending=true;BleLink::pending=true;
+  gatePairing(event(1));assert(BleLink::rejected==2 && !answerPairing(true));calibrationCapturePending=false;
   // A physical stop is captured once, including a queued reading, before
   // another launch can overwrite the raw trace or the acoustic metadata.
   reset();seed();

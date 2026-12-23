@@ -22,7 +22,7 @@ struct Log {
     // A delayed loop can miss a checkpoint. Record only the time actually evaluated.
     while (next + 1 < COUNT && forecast.atMs >= TIMES_MS[next + 1])
       ++next;
-    rows[next++] = {forecast.atMs, {EarlySpin::Source::Stamina, forecast.seconds}};
+    rows[next++] = {forecast.atMs, {EarlySpin::Source::SpinLaw, forecast.seconds}};
   }
 };
 } // namespace ForecastShadow

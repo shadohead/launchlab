@@ -115,6 +115,12 @@ def main():
     limit = constant(power, r'static constexpr uint8_t LIMIT=(\d+);\n  // One more refusal')
     if constant(scenarios, r'SAVE_REFUSALS = (\d+)') != limit:
         problems.append(f'scenarios.SAVE_REFUSALS is not ShutdownSaveGuard::LIMIT ({limit})')
+    hours = constant((FIRMWARE / 'LaunchLabMini/shake_wake.h').read_text(), r'HOST_RECHECK_US=(\d+)ULL\*3600')
+    if constant(scenarios, r'HOST_RECHECK_US = str\((\d+) \* 3600') != hours:
+        problems.append(f'scenarios.HOST_RECHECK_US is not StickS3ShakeWake::HOST_RECHECK_US ({hours} h)')
+    empty = constant((FIRMWARE / 'LaunchLabMini/low_battery.h').read_text(), r'OFF_MV=(\d+)')
+    if constant(scenarios, r'EMPTY_MV = (\d+)') != empty:
+        problems.append(f'scenarios.EMPTY_MV is not EmptyBattery::OFF_MV ({empty} mV)')
     if problems:
         print('FAIL: ' + '\n  '.join(problems))
         return 1

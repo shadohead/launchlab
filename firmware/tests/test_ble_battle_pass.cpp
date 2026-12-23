@@ -133,6 +133,20 @@ int main() {
     Outbox wrap;wrap.push(p);wrap.push(p);
     assert(wrap.take(UINT32_MAX-3,p) && !wrap.take(UINT32_MAX,p) && !wrap.take(5,p) && wrap.take(6,p));
   }
+  // A clear is for the launches the app had when it wrote it: a list is the
+  // app's once its last packet has left.
+  {
+    Outbox box;Requests r;Packet p{};
+    r.has=99;r.latest=20;r.subscribed(0);assert(r.has==20u);r.latest=21;assert(r.has==20u);
+    box.push(p);box.push(p,21);
+    r.command(CLEAR);assert(!box.left(0));r.has=std::max<uint32_t>(r.has,box.left(10));assert(r.has==21u);
+    assert(r.takeClear() && r.forgetTo==20u && !r.takeClear());
+    r.command(CLEAR);assert(r.takeClear() && r.forgetTo==21u);
+    // Written as the app arrives: what was there then, whatever is pulled before the loop looks.
+    r.clear();r.latest=30;r.subscribed(0);r.command(CLEAR);r.latest=31;assert(r.takeClear() && r.forgetTo==30u);
+    // A number does not stay with its slot.
+    for(unsigned i=0;i<Outbox::CAPACITY;++i){assert(box.push(p));assert(!box.left(20+i));}
+  }
   // What an app asks: 0x51 a status, 0x74 the set, anything else nothing. A
   // new subscription is greeted with a status GREETING_MS later.
   {

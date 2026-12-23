@@ -17,6 +17,8 @@ int main() {
   assert(!view.tick(4999) && view.tick(5000));
   view.show(0,R::Twice,3000);assert(!view.tick(2*3000+1499) && view.tick(2*3000+1500));
   view.toggle(0,true,1000);assert(view.shown() && view.replay()==R::Loop);
+  // A loop left open is not a pull's own recap: it dims, and lets the ADC rest (1.0.0).
+  assert(!view.automatic());view.show(0);assert(view.automatic());view.clear();assert(!view.automatic());view.toggle(0,true,1000);
   assert(view.position(2500)==1000 && view.position(3000)==0 && view.position(3600)==600 && !view.tick(3600000));
   // A loop holds automatic writes back only through its first pass.
   view.replayPresented(0,true,0);assert(view.protects(1499) && !view.protects(1500));

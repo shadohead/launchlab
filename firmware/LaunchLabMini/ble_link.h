@@ -5,12 +5,14 @@
 #include <esp_heap_caps.h>
 #include <esp_mac.h>
 #include <Preferences.h>
+#include <atomic>
 #include <esp_random.h>
 #include <host/ble_hs.h>
 #include <host/ble_store.h>
 #include <host/util/util.h>
 #include <memory>
 #include <services/gap/ble_svc_gap.h>
+#include "ble_advertising.h"
 #include "ble_battle_pass.h"
 #include "ble_security.h"
 #include "name_setting.h"
@@ -28,9 +30,9 @@
 // run in the loop, which owns all settings and history. Nothing is sent while
 // a pull is being measured, apart from what `busy` lets through afterwards.
 namespace BleLink {
-static constexpr uint32_t START_AFTER_MS=1500,ADVERTISE_RETRY_MS=2000,FRAME_GAP_MS=15,BANNER_MS=1500;
-static constexpr size_t REPLY_BYTES=4096,COMMAND_BYTES=17,MAX_FRAME_BYTES=180,FRAME_HEAD=3;
-static constexpr uint8_t FLAG_LAST=1,FLAG_ERROR=2;
+static constexpr uint32_t START_AFTER_MS=1500,ADVERTISE_RETRY_MS=2000,FRAME_GAP_MS=15,BANNER_MS=1500,BANNERS_MS=20000;
+static constexpr size_t REPLY_BYTES=4096,COMMAND_BYTES=17,MAX_FRAME_BYTES=180,FRAME_HEAD=3,LAUNCH_EVENT_BYTES=13;
+static constexpr uint8_t FLAG_LAST=1,FLAG_ERROR=2,HIDDEN=3;
 static constexpr char SERVICE[]="4c4c0001-6265-7977-6174-63686c61626c";
 static constexpr char EVENTS[]="4c4c0002-6265-7977-6174-63686c61626c";
 static constexpr char COMMAND[]="4c4c0003-6265-7977-6174-63686c61626c";
@@ -53,31 +55,40 @@ static BLECharacteristic *events=nullptr,*reply=nullptr,*passNotify=nullptr;
 // The Battle Pass profile: what an app asked (host task), and packets on their way (loop).
 static BattlePass::Requests passRequests;
 static BattlePass::Outbox passOutbox;
-static volatile bool passSubscribed=false;
+static volatile bool passSubscribed=false,eventsSubscribed=false,replySubscribed=false;
 static uint32_t passPackets=0;
 // A power-off (0x63): the link ends POWER_OFF_MS after it, once what waits has gone. 0 none.
 static uint32_t passOffAt=0;
 static Handler handler=nullptr;
 static uint8_t *replyBuffer=nullptr;
-static volatile bool linkUp=false,started=false,initFailed=false,commandWaiting=false;
+static volatile bool linkUp=false,started=false,initFailed=false;
 static volatile uint32_t connects=0,disconnects=0,commandsDropped=0;
+// A command from the phone: written by the host task, then the flag, which hands it to the loop.
 static uint8_t commandBytes[1+COMMAND_BYTES];
-static volatile size_t commandLength=0;
+static size_t commandLength=0;
+static std::atomic<bool> commandWaiting{false};
+// A launch the stack had no buffer for, told as soon as it has one.
+static uint8_t launchEvent[LAUNCH_EVENT_BYTES];
+static bool launchWaiting=false;
 static size_t replyLength=0,replySent=0;
 static uint8_t replyOp=0,replySeq=0,replyFlags=0;
 static bool replying=false,advertising=false;
 // A battle frame is being told (battle_radio.h): it has the stack's one
 // advertisement, also while a phone is connected.
 static bool battleBeacon=false;
-static uint32_t lastAdvertiseTry=0,lastFrame=0,notifies=0,startedAt=0;
+static BleAdvertising::Pace pace;  // the loop sets `unhurried` (ble_advertising.h)
+static bool unhurried=false;
+static uint32_t lastAdvertiseTry=0,lastFrame=0,notifies=0,notifyRetries=0,startedAt=0;
 static size_t heapBefore=0,heapAfter=0;
 static State shown=State::Off;
 static bool bannerShown=false,bannerConnected=false;
 static uint32_t bannerUntil=0;
+// When the last two banners went up: a third within BANNERS_MS stays away.
+static uint32_t banneredAt[2]={};static unsigned bannersShown=0;
 // Security state: written by the host task, read by the loop, under the mux.
 static BlePairing::Link securityLink;
 static portMUX_TYPE securityMux=portMUX_INITIALIZER_UNLOCKED;
-static volatile bool promptBusy=false;
+static volatile bool promptBusy=false,pairingPage=false;
 // Live orientation, owned by the loop: asked for by the paired phone, and forgotten with its link.
 static bool liveOrientation=false;
 static uint32_t disconnectsSeen=0;
@@ -88,7 +99,8 @@ static bool keyWasShown=false;
 using BondImage=BleBonds::Image<ble_store_value_sec>;
 static ble_store_write_fn *storeWrite=nullptr;
 static ble_store_delete_fn *storeDelete=nullptr;
-static volatile bool bondsChanged=false,bondsRestoring=false;
+static std::atomic<bool> bondsChanged{false};
+static volatile bool bondsRestoring=false;
 static bool bondsRestored=false;
 static Preferences *bondPrefs=nullptr;
 static constexpr const char *BONDS_KEY="ble_bonds";
@@ -122,7 +134,7 @@ static int gapEvents(ble_gap_event *event,void *arg) {
   const uint32_t code=event->passkey.params.numcmp,now=millis();
   int bonds=0;ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC,&bonds);
   portENTER_CRITICAL(&securityMux);
-  if(compare)securityLink.comparison(now,promptBusy,code,bonds>0);else securityLink.refuse();
+  if(compare)securityLink.comparison(now,promptBusy,code,bonds>0 || !pairingPage);else securityLink.refuse();
   portEXIT_CRITICAL(&securityMux);
   return 0;
 }
@@ -133,7 +145,7 @@ class ServerEvents:public BLEServerCallbacks {
   }
   void onConnect(BLEServer *owner,ble_gap_conn_desc *desc)override{ble_gap_set_event_cb(desc->conn_handle,gapEvents,owner);}
   void onDisconnect(BLEServer *)override{
-    linkUp=false;commandWaiting=false;passSubscribed=false;passRequests.clear();++disconnects;
+    linkUp=false;commandWaiting=false;passSubscribed=eventsSubscribed=replySubscribed=false;passRequests.clear();++disconnects;
     const uint32_t now=millis();
     portENTER_CRITICAL(&securityMux);securityLink.disconnected(now);portEXIT_CRITICAL(&securityMux);
   }
@@ -152,8 +164,8 @@ class CommandEvents:public BLECharacteristicCallbacks {
     const String value=c->getValue();
     const size_t length=value.length();
     // The characteristic's permissions already require the secured link.
-    if(!length || length>sizeof(commandBytes) || commandWaiting){++commandsDropped;return;}
-    memcpy(commandBytes,value.c_str(),length);commandLength=length;commandWaiting=true;
+    if(!length || length>sizeof(commandBytes) || commandWaiting.load(std::memory_order_acquire)){++commandsDropped;return;}
+    memcpy(commandBytes,value.c_str(),length);commandLength=length;commandWaiting.store(true,std::memory_order_release);
   }
 };
 // The Battle Pass profile's two characteristics: one-byte commands on either
@@ -170,6 +182,13 @@ class PassEvents:public BLECharacteristicCallbacks {
   }
 };
 
+// Whether the phone listens to the LaunchLab profile's two notifying characteristics.
+class ProfileEvents:public BLECharacteristicCallbacks {
+  void onSubscribe(BLECharacteristic *c,ble_gap_conn_desc *,uint16_t subscribed)override{
+    if(c==events)eventsSubscribed=subscribed&1;else if(c==reply)replySubscribed=subscribed&1;
+  }
+};
+
 static void initTask(void *) {
   heapBefore=heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   replyBuffer=static_cast<uint8_t *>(heap_caps_malloc(REPLY_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
@@ -180,6 +199,8 @@ static void initTask(void *) {
   // device's own name over its advertisement: the stick is this to every scan.
   // Its LaunchLab name is in Get info.
   BLEDevice::init(BattlePass::NAME);
+  // Too little memory for the stack, as a rule. Nothing below can be built on it.
+  if(!BLEDevice::getInitialized()){initFailed=true;vTaskDelete(nullptr);return;}
   BLEDevice::setMTU(MAX_FRAME_BYTES+3);
   // LE Secure Connections, numeric comparison only: the stick shows the number and A
   // confirms. MITM and Secure Connections only leave no Just Works or legacy way in.
@@ -193,11 +214,12 @@ static void initTask(void *) {
   server->setCallbacks(new ServerEvents());
   auto *service=server->createService(SERVICE);
   // The stack takes these flags as they are. Subscribing has no permission of its
-  // own, so these reads carry it, and the library then notifies encrypted links only;
-  // the loop also sends nothing until the link is secured.
+  // own, so these reads carry it; deliver() sends nothing until the link is secured.
   const uint32_t protectedRead=BLECharacteristic::PROPERTY_READ|(OPEN_FOR_RIG?0:BLECharacteristic::PROPERTY_READ_ENC|BLECharacteristic::PROPERTY_READ_AUTHEN);
   events=service->createCharacteristic(EVENTS,BLECharacteristic::PROPERTY_NOTIFY|protectedRead);
   reply=service->createCharacteristic(REPLY,BLECharacteristic::PROPERTY_NOTIFY|protectedRead);
+  auto *profileEvents=new ProfileEvents();
+  events->setCallbacks(profileEvents);reply->setCallbacks(profileEvents);
   auto *command=service->createCharacteristic(COMMAND,BLECharacteristic::PROPERTY_WRITE|(OPEN_FOR_RIG?0:BLECharacteristic::PROPERTY_WRITE_ENC|BLECharacteristic::PROPERTY_WRITE_AUTHEN));
   command->setCallbacks(new CommandEvents());
   service->start();
@@ -232,19 +254,33 @@ inline bool tapped(){return tap;}
 constexpr bool tapped(){return false;}
 #endif
 enum class Channel:uint8_t {Pass,Event,Reply};
-static void deliver(Channel channel,const uint8_t *data,size_t length) {
+inline bool secured();
+// Hands one packet to the stack. False only when it had no buffer for it: the
+// caller keeps the packet and tries again. With nobody subscribed there is
+// nobody to send it to.
+// Not through the library's setValue() and notify(): those go through the
+// characteristic's one value, which an app writing to it at that moment (the
+// Battle Pass apps write to the notifying one) replaces from the other core,
+// so the app got its own command back as a packet, or its command was lost.
+static bool deliver(Channel channel,const uint8_t *data,size_t length) {
 #if LAUNCHLAB_HIL
   if(tap) {
     static const char *const names[]={"pass","event","reply"};
     char text[2*MAX_FRAME_BYTES+1];size_t at=0;
     for(size_t i=0;i<length && i<MAX_FRAME_BYTES;++i)at+=snprintf(text+at,sizeof(text)-at,"%02x",data[i]);
     text[at]=0;Serial.printf("BLE_TAP %s %s\n",names[unsigned(channel)],text);
-    return;
+    return true;
   }
 #endif
   BLECharacteristic *c=channel==Channel::Pass?passNotify:channel==Channel::Event?events:reply;
-  if(!c)return;
-  c->setValue(const_cast<uint8_t *>(data),length);c->notify();++notifies;
+  if(!c || !(channel==Channel::Pass?passSubscribed:channel==Channel::Event?eventsSubscribed:replySubscribed))return true;
+  if(channel!=Channel::Pass && !secured())return true;
+  // Never handed over without a buffer: the stack would send the characteristic's value instead.
+  os_mbuf *packet=ble_hs_mbuf_from_flat(data,uint16_t(length));
+  const int rc=packet?ble_gatts_notify_custom(server->getConnId(),c->getHandle(),packet):BLE_HS_ENOMEM;
+  if(rc==BLE_HS_ENOMEM){++notifyRetries;return false;}
+  if(!rc)++notifies;
+  return true;
 }
 inline bool connected(){return (started && linkUp) || tapped();}
 inline bool secured() {
@@ -266,8 +302,21 @@ inline void answerComparison(bool accept) {
 }
 // A reply's last frame has had time to leave: a restart may follow it.
 inline bool replyFlushed(uint32_t now){return !replying && now-lastFrame>=300;}
-// No prompt during a pull, an editor, Wipe or tournament: refused, not queued.
-inline void setPromptBusy(bool busy){promptBusy=busy;}
+// Whether a prompt may show now (the sketch's gatePairing). While it may not a
+// request is refused, not queued, and so is one already waiting for A or B.
+inline void setPromptBusy(bool busy){promptBusy=busy;if(busy)answerComparison(false);}
+// The Bluetooth page is open. Only while it is does a stick that knows no phone
+// accept the first one by itself: elsewhere (on a table at an event) it takes
+// A, also for a request that came before the page was left.
+inline void setPairingPage(bool open){pairingPage=open;}
+// Tournament mode hides RPM: launches still on their way when it begins stay
+// here, and a reply that tells them ends as the refusal a new one would get.
+static bool launchesHidden=false;
+inline void setLaunchesHidden(bool hidden){launchesHidden=hidden;}
+// Get launches, Get sessions, Get curve and Get replay.
+inline bool tellsLaunches(uint8_t op){return op==5 || op==6 || op==8 || op==11;}
+// The radio was asked for and is not there.
+inline bool failed(){return initFailed;}
 inline int bondCount() {
   int bonds=0;
   if(started)ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC,&bonds);
@@ -281,7 +330,7 @@ inline int bondCount() {
   }
   return bonds;
 }
-inline bool takeBondsChanged(){const bool out=bondsChanged;bondsChanged=false;return out;}
+inline bool takeBondsChanged(){return bondsChanged.exchange(false);}
 // Forget phones: ends the link and empties the store; the caller queues the save.
 inline void forget() {
   if(!started)return;
@@ -340,29 +389,35 @@ inline State state(bool enabled) {
 // The Battle Pass profile, for the loop: whether an app listens, what it asked
 // for, and packets for it. A launch's set replaces whatever still waits.
 inline bool passListening(){return connected() && passSubscribed;}
+// How many packets more can wait. A request is taken once its whole answer fits.
+inline unsigned passRoom(){return passOutbox.room();}
+inline void askPassStatus(){passRequests.status=true;}
 inline bool takePassStatus(uint32_t now){return passRequests.takeStatus(now) && passListening();}
 inline bool takePassShots(){return passRequests.takeShots() && passListening();}
 inline bool takePassClear(){return passRequests.takeClear() && passListening();}
 inline bool takePassOff(){return passRequests.takeOff() && passListening();}
 // The pass switches itself off: the link ends shortly, as the real one's does.
 inline void passPowerOff(uint32_t now){passOffAt=(now+BattlePass::POWER_OFF_MS)|1;}
-inline void passClear(){passOutbox.clear();}
-inline void passSend(const BattlePass::Packet &packet){if(passListening())passOutbox.push(packet);}
+// `launch`: the packet ends a list up to that one, which the app has once it has left.
+inline void passSend(const BattlePass::Packet &packet,uint32_t launch=0){if(passListening())passOutbox.push(packet,launch);}
+inline void passLatest(uint32_t number){passRequests.latest=number;}
+// The last launch the app had when it wrote the clear just taken.
+inline uint32_t passClearedTo(){return passRequests.forgetTo;}
 
 // A typed event of the LaunchLab profile (docs/BLE_PROTOCOL.md, Events): the
 // way a new kind of live data reaches a paired phone. Byte 0 is the type.
-inline void publishEvent(const uint8_t *payload,size_t length) {
-  if(!secured())return;
-  deliver(Channel::Event,payload,length);
+// False when the stack had no buffer: a stream lets that one go.
+inline bool publishEvent(const uint8_t *payload,size_t length) {
+  return !secured() || deliver(Channel::Event,payload,length);
 }
 // Live orientation (event type 2): on only while the phone that asked is linked.
 inline void setLiveOrientation(bool on){liveOrientation=on && secured();}
 inline bool liveOrientationOn(){return liveOrientation && secured();}
 // Called with each accepted pull, after it has ended.
 inline void publishLaunch(uint32_t number,uint32_t session,float rpm) {
-  uint8_t payload[13];payload[0]=1;
-  memcpy(payload+1,&number,4);memcpy(payload+5,&session,4);memcpy(payload+9,&rpm,4);
-  publishEvent(payload,sizeof(payload));
+  launchEvent[0]=1;
+  memcpy(launchEvent+1,&number,4);memcpy(launchEvent+5,&session,4);memcpy(launchEvent+9,&rpm,4);
+  launchWaiting=!publishEvent(launchEvent,sizeof(launchEvent));
 }
 
 static size_t framePayload() {
@@ -376,12 +431,15 @@ static void sendFrame() {
   const size_t payload=std::min(framePayload(),replyLength-replySent);
   const bool last=replySent+payload>=replyLength;
   uint8_t frame[MAX_FRAME_BYTES];
-  frame[0]=replyOp;frame[1]=replySeq++;frame[2]=replyFlags|(last?FLAG_LAST:0);
+  frame[0]=replyOp;frame[1]=replySeq;frame[2]=replyFlags|(last?FLAG_LAST:0);
   memcpy(frame+FRAME_HEAD,replyBuffer+replySent,payload);
-  deliver(Channel::Reply,frame,FRAME_HEAD+payload);
-  replySent+=payload;lastFrame=millis();
+  if(!deliver(Channel::Reply,frame,FRAME_HEAD+payload))return;  // this frame again, next pass
+  ++replySeq;replySent+=payload;lastFrame=millis();
   if(last)replying=false;
 }
+
+// The reply is this error, or ends as it: its next frame is its last.
+static void refuseReply(uint8_t status){replyBuffer[0]=status;replyLength=1;replySent=0;replyFlags=FLAG_ERROR;}
 
 #if LAUNCHLAB_HIL
 // The tap, from the rig's commands (hil.h), in the loop.
@@ -420,7 +478,11 @@ inline bool tick(uint32_t now,bool enabled,bool busy) {
       // one compares. A Battle Pass app never does, and stays as it is.
       portENTER_CRITICAL(&securityMux);const bool end=securityLink.takeDrop(now);portEXIT_CRITICAL(&securityMux);
       if(end)server->disconnect(server->getConnId());
-      portENTER_CRITICAL(&securityMux);const bool confirm=securityLink.takeAutoAccept(now);portEXIT_CRITICAL(&securityMux);
+      portENTER_CRITICAL(&securityMux);
+      // The page was left with the request already there: it takes A now, as on any other page.
+      if(!pairingPage)securityLink.automatic=false;
+      const bool confirm=securityLink.takeAutoAccept(now);
+      portEXIT_CRITICAL(&securityMux);
       if(confirm) {
         ble_sm_io io{};io.action=BLE_SM_IOACT_NUMCMP;io.numcmp_accept=1;
         ble_sm_inject_io(server->getConnId(),&io);
@@ -434,6 +496,8 @@ inline bool tick(uint32_t now,bool enabled,bool busy) {
     } else if(!linkUp && !ble_gap_adv_active() && now-lastAdvertiseTry>=ADVERTISE_RETRY_MS) {
       lastAdvertiseTry=now;advertising=BLEDevice::getAdvertising()->start();
     }
+    if(pace.tick(*BLEDevice::getAdvertising(),unhurried,enabled && !linkUp && ble_gap_adv_active(),!busy && !battleBeacon))
+      Serial.printf("BLE_ADVERTISING slow=%d active=%d\n",pace.slow(),ble_gap_adv_active());
     // A Battle Pass power-off ends the link once its packets have gone; a new
     // link starts with none pending.
     if(!linkUp)passOffAt=0;
@@ -444,21 +508,27 @@ inline bool tick(uint32_t now,bool enabled,bool busy) {
   }
   // What the profiles send, to a phone on the radio link or to the rig's tap.
   const bool link=(started && enabled && linkUp) || tapped();
-  if(!link){replying=false;passOutbox.clear();}
+  if(launchesHidden) {
+    launchWaiting=false;passOutbox.clear();
+    if(replying && tellsLaunches(replyOp) && !(replyFlags&FLAG_ERROR))refuseReply(HIDDEN);
+  }
+  if(!link){replying=launchWaiting=false;passOutbox.clear();}
   else if(!busy) {
     // The Battle Pass profile's packets: to a subscribed app, never in a pull.
-    BattlePass::Packet packet;
     if(!passSubscribed)passOutbox.clear();
-    else if(passOutbox.take(now,packet)){deliver(Channel::Pass,packet.data(),packet.size());++passPackets;}
+    else if(const auto *packet=passOutbox.next(now)) {
+      if(deliver(Channel::Pass,packet->data(),packet->size())){if(const uint32_t launch=passOutbox.left(now))passRequests.has=launch;++passPackets;}
+    }
+    if(launchWaiting)launchWaiting=!publishEvent(launchEvent,sizeof(launchEvent));
     if(secured() && replyBuffer) {
       if(replying) {
         if(now-lastFrame>=FRAME_GAP_MS)sendFrame();
-      } else if(commandWaiting && handler) {
+      } else if(commandWaiting.load(std::memory_order_acquire) && handler) {
         const uint8_t op=commandBytes[0];
         const int32_t result=handler(op,commandBytes+1,commandLength-1,replyBuffer,REPLY_BYTES);
         commandWaiting=false;
         replyOp=op;replySeq=0;replySent=0;
-        if(result<0){replyBuffer[0]=uint8_t(-result);replyLength=1;replyFlags=FLAG_ERROR;}
+        if(result<0)refuseReply(uint8_t(-result));
         else {replyLength=size_t(result);replyFlags=0;}
         replying=true;sendFrame();
       }
@@ -467,10 +537,14 @@ inline bool tick(uint32_t now,bool enabled,bool busy) {
   const State now_shown=state(enabled);
   bool changed=now_shown!=shown;
   // The number's screen comes and goes with the pairing.
-  uint32_t code=0;bool automatic=false;const bool keyShown=comparison(code,automatic);
-  if(keyShown!=keyWasShown){keyWasShown=keyShown;changed=true;}
+  uint32_t code=0;bool automatic=false;const bool keyShown=comparison(code,automatic);automatic&=keyShown;
+  static bool automaticWasShown=false;
+  if(keyShown!=keyWasShown || automatic!=automaticWasShown){keyWasShown=keyShown;automaticWasShown=automatic;changed=true;}
   // Say so when a phone arrives or leaves; turning Bluetooth on or off is the user's own act.
-  if(changed && (now_shown==State::Connected || (shown==State::Connected && now_shown==State::Ready))) {
+  // One that keeps joining and leaving is not announced over and over.
+  if(changed && (now_shown==State::Connected || (shown==State::Connected && now_shown==State::Ready)) &&
+     (bannersShown<2 || now-banneredAt[bannersShown%2]>=BANNERS_MS)) {
+    banneredAt[bannersShown++%2]=now;
     bannerConnected=now_shown==State::Connected;bannerUntil=now+BANNER_MS;bannerShown=true;
   }
   if(bannerShown && int32_t(now-bannerUntil)>=0){bannerShown=false;changed=true;}
@@ -501,9 +575,9 @@ inline void drawIcon(Canvas &g,uint16_t readyColor,uint16_t connectedColor,uint1
 }
 
 inline void status() {
-  Serial.printf("BLE_STATUS started=%d init_failed=%d state=%u adv_active=%d connects=%lu disconnects=%lu dropped=%lu notifies=%lu mtu=%u heap_before=%u heap_after=%u secured=%d pass_subscribed=%d pass_packets=%lu\n",
+  Serial.printf("BLE_STATUS started=%d init_failed=%d state=%u adv_active=%d connects=%lu disconnects=%lu dropped=%lu notifies=%lu notify_retries=%lu mtu=%u heap_before=%u heap_after=%u secured=%d pass_subscribed=%d pass_packets=%lu\n",
     started,initFailed,unsigned(shown),started?ble_gap_adv_active():-1,(unsigned long)connects,(unsigned long)disconnects,(unsigned long)commandsDropped,
-    (unsigned long)notifies,unsigned(started && linkUp?server->getPeerMTU(server->getConnId()):0),unsigned(heapBefore),unsigned(heapAfter),
+    (unsigned long)notifies,(unsigned long)notifyRetries,unsigned(started && linkUp?server->getPeerMTU(server->getConnId()):0),unsigned(heapBefore),unsigned(heapAfter),
     secured(),bool(passSubscribed),(unsigned long)passPackets);
 }
 }

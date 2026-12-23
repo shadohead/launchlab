@@ -26,6 +26,9 @@ public:
     return false;
   }
   bool shown()const{return shown_;}
+  // A pull's own recap, not one opened with A and perhaps left open: the
+  // screen stays bright for it and the optical ADC keeps running.
+  bool automatic()const{return shown_ && replay_==Replay::Twice;}
   Replay replay()const{return replay_;}
   uint32_t elapsed(uint32_t now)const{return shown_?now-started_:0;}
   uint32_t replayElapsed(uint32_t now)const{return replayStarted_?elapsed(now):0;}

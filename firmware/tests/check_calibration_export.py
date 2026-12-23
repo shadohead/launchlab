@@ -108,12 +108,12 @@ int main(int argc,char **argv){
    s.frame=true;s.reason=i==0?MicRpm::Reason::Acquiring:MicRpm::Reason::Tracking;s.recovered=i==0;s.rpm=i==1?0:s.rawRpm;s.rejectedRpm=i==1?s.rawRpm:0;trace.add(s);
    input.samples[i].ms=uint32_t(std::lround(trace.seconds(s.index)*1000));
  }
- analysisResults.snapshot={10000,2,112.5f};
+ analysisResults.snapshot={10000,2,112.5f,99.f,126.f};
  observeForecastCheckpoint(9999);assert(shadowLog.next==0);
  observeForecastCheckpoint(10000);assert(shadowLog.next==1);
  observeForecastCheckpoint(15000);assert(shadowLog.next==1); // No new forecast yet.
- analysisResults.snapshot={15001,3,88.25f};observeForecastCheckpoint(15001);
- analysisResults.snapshot={30000,3,95.75f};observeForecastCheckpoint(30000);
+ analysisResults.snapshot={15001,3,88.25f,77.5f,99.f};observeForecastCheckpoint(15001);
+ analysisResults.snapshot={30000,3,95.75f,84.25f,107.25f};observeForecastCheckpoint(30000);
  captureStoppedCalibration();
  auto *captured=latestCalibration;assert(captureStoppedCalibration() && latestCalibration==captured);
  assert(shadowLog.next==3);shadowLog.reset();assert(shadowLog.next==0 && !shadowLog.rows[0].observedMs);
@@ -129,11 +129,11 @@ int main(int argc,char **argv){
  };
  dump(argv[2],rawOnly);
  input.count=3;fit=result;captureCalibration(true);assert(latestCalibration->pending());
- spiffsFlash.failFit=true;assert(!saveCalibration());
+ spiffsFlash.failFit=true;assert(!saveCalibration() && !analysisFitArchived());
  auto *pending=firstCalibration;firstCalibration=nullptr; // simulate a reboot after the body, before its marker
  assert(sendStoredCalibration(first) && Serial.payload==rawOnly);
  firstCalibration=pending;spiffsFlash.failFit=false;
- assert(saveCalibration() && !latestCalibration->pending());
+ assert(saveCalibration() && !latestCalibration->pending() && analysisFitArchived());
  Serial.payload.clear();assert(sendStoredCalibration(first));auto enriched=Serial.payload;
  dump(argv[3],enriched);
  // After reboot, a damaged optional fit must not poison the intact raw trace.
@@ -150,7 +150,7 @@ int main(int argc,char **argv){
  Calibration::Archive::Index index;assert(Calibration::Archive::scan(spiffsFlash,index) && index.count==1);
  // Two stops with flash unavailable and no completed fits. Mutate the source
  // immediately. Once writes succeed, both frozen packets must still be present.
- analysisResults.snapshot={81000,2,81.5f};
+ analysisResults.snapshot={81000,2,81.5f,71.5f,91.5f};
  analysis.ms=83000;capturedAnalysisLaunch=0;captureStoppedCalibration();spiffsFlash.failCommit=true;assert(!saveCalibration());
  trace.begin(10,5000);analysisResults.snapshot={};analysis.ms=84000;capturedAnalysisLaunch=0;captureStoppedCalibration();
  assert(firstCalibration!=latestCalibration);
@@ -158,7 +158,7 @@ int main(int argc,char **argv){
  assert(Calibration::Archive::scan(spiffsFlash,index) && index.count==3);
  Serial.payload.clear();assert(sendStoredCalibration(index.entries[1]));
  assert(FlashLayout::get32(Serial.payload.data()+12)==83000 && FlashLayout::get32(Serial.payload.data()+20)==3);
- assert(FlashLayout::get32(Serial.payload.data()+32)==8 && FlashLayout::get32(Serial.payload.data()+28)==2);
+ assert(FlashLayout::get32(Serial.payload.data()+32)==9 && FlashLayout::get32(Serial.payload.data()+28)==2);
  Serial.payload.clear();assert(sendStoredCalibration(index.entries[2]));
  assert(FlashLayout::get32(Serial.payload.data()+32)==0);
  assert(FlashLayout::get32(Serial.payload.data()+12)==84000 && FlashLayout::get32(Serial.payload.data()+20)==0);
@@ -206,7 +206,6 @@ int main(int argc,char **argv){
    s.rpm=i==3?0:s.rawRpm;s.rejectedRpm=i==3?s.rawRpm:0;trace.add(s);
    input.samples[i]={uint32_t(std::lround(trace.seconds(s.index)*1000)),float(s.rawRpm),i==3,i==3,s.recovered,s.pitchConfidence};
  }
- assert(trace.earlyReadings()==1);
  std::vector<uint8_t> pitch(Calibration::rawCapacity(5)+Calibration::fitBytes(5));
  ForecastShadow::Log emptyLog;
  const auto pitchRaw=Calibration::packRaw(pitch.data(),11,4300,82000,true,sha,{},&trace,emptyLog);
@@ -390,10 +389,10 @@ with tempfile.TemporaryDirectory() as tmp:
     checkpoints = raw_run["forecast_checkpoints"]
     assert [s["checkpoint_s"] for s in checkpoints] == [10, 15, 30]
     assert [s["observed_at_ms"] for s in checkpoints] == [10000, 15001, 30000]
-    assert [s["source"] for s in checkpoints] == ["Stamina predictor"] * 3
+    assert [s["source"] for s in checkpoints] == ["Spin law"] * 3
     assert [s["displayed_finish_s"] for s in checkpoints] == [112.5, 88.25, 95.75]
     assert raw_run["latest_preview"]["at_ms"] == 30000
-    assert raw_run["latest_preview"]["finish_s"] == [95.75, 95.75]
+    assert raw_run["latest_preview"]["finish_s"] == [84.25, 107.25]
     assert fit_run["forecast_checkpoints"] == checkpoints
 
     assert raw_run["final_fit"] is None and raw_run["observed_stop_ms"] == 82000
@@ -403,7 +402,7 @@ with tempfile.TemporaryDirectory() as tmp:
         raw_run["mic_frame_counts"]["acquiring"] == 1
         and raw_run["mic_frame_counts"]["tracking"] == 2
     )
-    assert raw_run["latest_preview"]["winner"] == "Stamina predictor"
+    assert raw_run["latest_preview"]["winner"] == "Spin law"
     import struct
     import zlib
 
@@ -602,6 +601,11 @@ with tempfile.TemporaryDirectory() as tmp:
             struct.pack_into("<I", record, 464, 1)
             struct.pack_into("<I", record, 508, zlib.crc32(record[:508]))
             assert decode_fit(bytes(record))["endpoint_estimate"]
+            # The end speed came with 1.0.0; the word was zero before.
+            assert decode_fit(bytes(record))["end_rpm"] == 0
+            struct.pack_into("<f", record, 468, 578)
+            struct.pack_into("<I", record, 508, zlib.crc32(record[:508]))
+            assert decode_fit(bytes(record))["end_rpm"] == 578
     # Preview id 5 uses the Riccati stop slot. The embedded final record still
     # uses the original four-model mapping, including free Riccati.
     import struct

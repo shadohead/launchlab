@@ -66,6 +66,9 @@ public:
     // The latest burst was such a result (0.21.1): the screen says so while
     // the detector rearms after it, instead of REARM.
     bool belowMinLatest=false;
+    // The latest burst began with String wear check open: its result is the
+    // string's, whatever page is open when the UI takes its event.
+    bool wearCheck=false;
     const char *stateName() const {
       if(suspended)return resting?"RESTING":"EXPORT";
       if(!ready)return "ADC ERROR";
@@ -121,6 +124,11 @@ public:
   // into the launcher (owner captures, 2026-10-27: retractions measured
   // 3,515-3,991 rpm), so a pull slower than the floor goes the same way.
   // Requests carry the published launch count, as the snapshot gives it.
+  // WEAR_CHECK: String wear check is open, every result is the string's. A
+  // burst goes by what was set as its first turn began: the page can open or
+  // close before the burst is confirmed, has ended or its event is taken,
+  // which made a retraction a launch and lost a pull (1.0.0).
+  static constexpr float WEAR_CHECK=-1;
   void setLaunchFloor(float rpm){uint32_t bits;std::memcpy(&bits,&rpm,4);launchFloor_.store(bits,std::memory_order_relaxed);}
   bool request(Action action,uint32_t value=0) {
     if(hook_ && !hook_(action,false,false))return false;
@@ -141,7 +149,7 @@ public:
   }
   const uint16_t *storage() const{return storage_;}
   // Recorder markers describe the first acquired batch consumed after each UI
-  // boundary (about 5 ms resolution). They do not invoke the Waveshare's
+  // boundary (one DMA frame, about 20 ms resolution). They do not invoke the Waveshare's
   // empirically measured 2.5-14 ms electrical blanking on a different board.
   void displayBoundary(bool start) {
     portENTER_CRITICAL(&marksMux_);pendingMarks_|=start?0x8000:0x4000;portEXIT_CRITICAL(&marksMux_);
@@ -166,9 +174,12 @@ private:
   SampleRing ring_{nullptr,0};
   AnalogTachometer detector_;
   std::atomic<uint32_t> startFloor_{0},launchFloor_{0};
+  // The floor in force, the one before it and the detector's time of the
+  // change, and the floor the latest burst began under.
+  float floor_=0,floorBefore_=0,burstFloor_=0;uint64_t floorSince_=0;
   // Min RPM: results judged so far (by the detector's revision), how many it
   // kept back, whether the detector's latest result is one of them, and the
-  // result fields last published, which the snapshot shows meanwhile.
+  // last launch's result fields, which the snapshot shows meanwhile.
   uint32_t judgedRevision_=0,hidden_=0;bool hidingLatest_=false;float hiddenRpm_=0;
   struct Shown {
     bool valid=false;AnalogTachometer::End ended=AnalogTachometer::End::None;uint32_t revolutions=0;
@@ -195,7 +206,7 @@ private:
     if(detector_.resultRevision==judgedRevision_)return;
     judgedRevision_=detector_.resultRevision;
     const float rpm=RpmEstimator::select(estimator_,detector_.sustainedPeakRpm,detector_.singlePeakRpm);
-    hidingLatest_=detector_.resultValid && rpm>0 && rpm<launchFloor();
+    hidingLatest_=detector_.resultValid && rpm>0 && rpm<burstFloor_;
     if(hidingLatest_){++hidden_;hiddenRpm_=rpm;}
   }
   // The detector's count for a launch count the UI read from a snapshot.
@@ -361,6 +372,7 @@ private:
   }
   void process(const uint8_t *buffer,uint32_t bytes,int64_t frameEndUs) {
     {const uint32_t bits=startFloor_.load(std::memory_order_relaxed);std::memcpy(&detector_.startFloor,&bits,4);}
+    if(const float floor=launchFloor();floor!=floor_){floorBefore_=floor_;floor_=floor;floorSince_=detector_.nowUs;}
     // Reject malformed/foreign frames as sample loss, rather than silently
     // compressing timestamps by skipping samples and inventing faster RPM.
     if(!bytes || bytes%SOC_ADC_DIGI_RESULT_BYTES){++invalidFrames_;discontinuity(true);return;}
@@ -372,6 +384,7 @@ private:
     }
     const int64_t started=esp_timer_get_time();
     const uint32_t attempts=detector_.attempts,revision=detector_.resultRevision;
+    uint32_t begun=attempts;
     uint16_t marks=takeMarks();
 #if LAUNCHLAB_HIL
     // Test builds may replace the values of this real DMA frame (cadence kept).
@@ -387,6 +400,8 @@ private:
         reinterpret_cast<const adc_digi_output_data_t *>(buffer+i)->type2.data;
       ring_.record(value|marks);marks=0;
       detector_.feed(value);
+      // Before judge(): a short pull is confirmed and over inside one frame.
+      if(detector_.attempts!=begun){begun=detector_.attempts;burstFloor_=detector_.firstTurnUs()<floorSince_?floorBefore_:floor_;}
       if(detector_.resultRevision!=judgedRevision_)judge();
       last_=value;sum_+=value;++count_;++samples_;
       minimum_=std::min(minimum_,uint32_t(value));maximum_=std::max(maximum_,uint32_t(value));
@@ -394,8 +409,9 @@ private:
     // Map optical sample time to the consumed DMA frame's host clock once,
     // preserving event times across later flash/export gaps. Alignment is
     // approximate at DMA-frame/IMU-poll resolution, not a hardware sync pulse.
-    if(detector_.attempts!=attempts && detector_.nowUs>=detector_.burstStartUs)
+    if(detector_.attempts!=attempts && detector_.nowUs>=detector_.burstStartUs) {
       burstStartHostUs_=uint64_t(frameEndUs)-(detector_.nowUs-detector_.burstStartUs);
+    }
     if(detector_.resultRevision!=revision && (detector_.ended==AnalogTachometer::End::Slowdown || detector_.ended==AnalogTachometer::End::Gap) &&
        detector_.nowUs>=detector_.burstEndUs) {
       burstEndHostUs_=uint64_t(frameEndUs)-(detector_.nowUs-detector_.burstEndUs);burstEndRevision_=detector_.resultRevision;
@@ -536,11 +552,14 @@ private:
     s.startFloor=detector_.startFloor;s.startMark=detector_.startMark;s.soundHeld=detector_.soundHeldWindows;
     s.contrast=detector_.signalContrast;s.hysteresis=detector_.hysteresis;
     // A kept-back result: the published count and revision skip it, and
-    // after its burst the result before it shows again.
+    // after its burst the result before it shows again. The string's is
+    // published for String wear check, but the screens keep the last launch.
     s.revision=detector_.resultRevision-hidden_;s.launches=detector_.launches-hidden_;
-    if(detector_.phase!=AnalogTachometer::Phase::Launch){if(hidingLatest_)shown_.give(s);else shown_.take(s);}
-    s.minRpm=launchFloor();s.belowMin=hidden_;s.belowMinRpm=hiddenRpm_;s.belowMinLatest=hidingLatest_;
-    portENTER_CRITICAL(&snapshotMux_);snapshot_=s;portEXIT_CRITICAL(&snapshotMux_);
+    s.wearCheck=burstFloor_<0;
+    const bool measured=detector_.phase!=AnalogTachometer::Phase::Launch,string=measured && s.valid && s.wearCheck;
+    if(measured && !string){if(hidingLatest_)shown_.give(s);else shown_.take(s);}
+    s.minRpm=std::max(0.0f,launchFloor());s.belowMin=hidden_;s.belowMinRpm=hiddenRpm_;s.belowMinLatest=hidingLatest_;
+    portENTER_CRITICAL(&snapshotMux_);snapshot_=s;if(string)shown_.give(snapshot_);portEXIT_CRITICAL(&snapshotMux_);
     // A change the queue cannot take is held and sent in order on the next
     // publish (every batch); dropping it lost a counted launch's record.
     if(changed && (heldCount_ || xQueueSend(events_,&s,0)!=pdTRUE))hold(s);

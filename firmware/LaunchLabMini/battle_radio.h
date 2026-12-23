@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <BLEDevice.h>
 #include <host/ble_hs.h>
+#include "battle_air.h"
 #include "battle_session.h"
 #include "ble_link.h"
 
@@ -13,7 +14,7 @@
 //
 // The stack has one advertisement. While a frame is told and no phone is
 // connected, the frame and the stick's own advertisement (the one phones and
-// Battle Pass apps find it by) take turns, SHARE_MS each, so a phone can find
+// Battle Pass apps find it by) take turns (battle_air.h), so a phone can find
 // and connect to the stick in the middle of a battle. Once a phone is
 // connected the stick advertises nothing of its own, and the frame has the
 // air to itself. A connected phone stays connected throughout.
@@ -21,21 +22,9 @@
 // The scan's callback runs on the NimBLE host task and only queues what
 // arrived; the loop takes it from there.
 namespace BattleRadio {
+using namespace Battle::Air;  // how often to tell and to listen
 static constexpr unsigned QUEUE=8;
-// A frame is told every 30 ms; it is rebuilt (its age moves) every 100 ms,
-// and every fourth time the name goes out in its place.
-static constexpr uint16_t BEACON_ITVL=48;                       // 0.625 ms units
-static constexpr uint32_t REFRESH_MS=100,RETRY_MS=500;
-// Each turn of the shared advertisement. Another stick listening half the
-// time still hears several frames in every frame's turn.
-static constexpr uint32_t SHARE_MS=200;
-// The frame's turn, and the stick's own: from the clock, so it needs no state.
-inline bool ownTurn(uint32_t now){return (now/SHARE_MS)%2==1;}
-static constexpr unsigned NAME_EVERY=4;
-// Listening for a launch made together: half the time. For a result, while a
-// battle is open: a tenth, which still catches a frame told every 30 ms
-// within a second.
-static constexpr uint16_t DETECT_ITVL=160,DETECT_WINDOW=80,LISTEN_ITVL=640,LISTEN_WINDOW=64;
+static constexpr uint32_t RETRY_MS=500;
 
 struct Heard {uint8_t bytes[Battle::MAX_FRAME];uint8_t length=0;int8_t rssi=0;uint32_t at=0;};
 static Heard queue[QUEUE];
@@ -52,13 +41,15 @@ static bool beaconTried=false,scanTried=false;
 
 // A frame from the air (or the rig). A newer frame of the same kind from the
 // same stick replaces the one still waiting, so a slow pass of the loop
-// cannot crowd out another stick.
+// cannot crowd out another stick. It keeps the stronger signal of the two
+// (standingRssi): how near a stick is, its strongest frame says.
 inline void push(const uint8_t *frame,size_t n,int rssi,uint32_t now) {
   if(n<6 || n>Battle::MAX_FRAME)return;
   portENTER_CRITICAL(&mux);
   Heard *slot=nullptr;
   for(unsigned i=0;i<queued;++i)if(queue[i].bytes[1]==frame[1] && !memcmp(queue[i].bytes+2,frame+2,4))slot=&queue[i];
-  if(!slot && queued<QUEUE)slot=&queue[queued++];
+  if(slot)rssi=Battle::standingRssi(slot->bytes,slot->length,slot->rssi,frame,n,rssi);
+  else if(queued<QUEUE)slot=&queue[queued++];
   if(slot){memcpy(slot->bytes,frame,n);slot->length=uint8_t(n);slot->rssi=int8_t(std::max(-127,std::min(0,rssi)));slot->at=now;++heardFrames;}
   else ++droppedFrames;
   portEXIT_CRITICAL(&mux);

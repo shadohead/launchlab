@@ -79,36 +79,53 @@ public:
   // ended it. Each point is one turn: its end, in ms after the first turn
   // began, and its RPM. A pull longer than POINTS turns
   // folds its points in pairs, each keeping the faster turn so the peak
-  // survives, and later points then span `stride` turns. Nothing in the
-  // detector reads it.
+  // survives, and later points then span `stride` turns. The graph agrees
+  // with the result (1.0.0): the turn the single-turn peak came from is drawn
+  // at the peak's speed, a weak mark's turn too, and a launch's end takes off
+  // the turns faster than that, which the peak refused (a turn before the
+  // launch, a split or misshapen mark). Every other strong turn stays. Nothing
+  // in the detector reads it.
   struct Curve {
     static constexpr unsigned POINTS=96;
     uint16_t ms[POINTS]={},rpm[POINTS]={};
     uint16_t count=0,stride=1;
-    // Turns gathered toward the next point while stride>1.
-    uint16_t pendingTurns=0,pendingRpm=0;
+    // Turns gathered toward the next point while stride>1, and the last's end.
+    uint16_t pendingTurns=0,pendingRpm=0,pendingMs=0;
     void clear(){count=pendingTurns=pendingRpm=0;stride=1;}
+    static uint16_t turnRpm(uint32_t period){return uint16_t(std::min<uint32_t>(65535,(60000000u+period/2)/period));}
     void add(uint32_t endMs,uint32_t period) {
-      const uint16_t turn=uint16_t(std::min<uint32_t>(65535,(60000000u+period/2)/period));
-      pendingRpm=std::max(pendingRpm,turn);
+      pendingRpm=std::max(pendingRpm,turnRpm(period));pendingMs=uint16_t(std::min<uint32_t>(65535,endMs));
       if(++pendingTurns<stride)return;
       if(count==POINTS) {
         for(unsigned i=0;i<POINTS/2;++i){ms[i]=ms[2*i+1];rpm[i]=std::max(rpm[2*i],rpm[2*i+1]);}
         count=POINTS/2;stride*=2;
       }
-      ms[count]=uint16_t(std::min<uint32_t>(65535,endMs));rpm[count++]=pendingRpm;
+      ms[count]=pendingMs;rpm[count++]=pendingRpm;
       pendingTurns=pendingRpm=0;
     }
     // A partial point at the end of a folded pull.
-    void flush(uint32_t endMs) {
+    void flush() {
       if(!pendingTurns)return;
-      if(count==POINTS){ms[POINTS-1]=uint16_t(std::min<uint32_t>(65535,endMs));rpm[POINTS-1]=std::max(rpm[POINTS-1],pendingRpm);}
-      else{ms[count]=uint16_t(std::min<uint32_t>(65535,endMs));rpm[count++]=pendingRpm;}
+      if(count==POINTS){ms[POINTS-1]=pendingMs;rpm[POINTS-1]=std::max(rpm[POINTS-1],pendingRpm);}
+      else{ms[count]=pendingMs;rpm[count++]=pendingRpm;}
       pendingTurns=pendingRpm=0;
     }
     uint16_t peak() const {uint16_t best=0;for(unsigned i=0;i<count;++i)best=std::max(best,rpm[i]);return best;}
+    // The launch's peak, `top`, is the turn that ended at endMs: the point it
+    // is in reads `top` at that time, also folded with later turns, and other
+    // points above that go. Those kept keep their times, so the line runs
+    // across the gap, and the last one always does: the pull's end. A folded
+    // point cannot tell a refused turn from the turns it shares with and goes
+    // whole.
+    void settle(uint32_t endMs,uint16_t top) {
+      unsigned at=0,kept=0;while(at+1<count && ms[at]<endMs)++at;
+      for(unsigned i=0;i<count;++i)if(i==at || rpm[i]<=top){ms[kept]=i==at && i+1<count?uint16_t(endMs):ms[i];rpm[kept++]=i==at?top:rpm[i];}
+      count=kept;
+    }
   };
   Curve curve;
+  // When the latest launch's first turn began, the first the curve draws.
+  uint64_t firstTurnUs()const {return curveOriginUs;}
   uint64_t nowUs=0, resultUs=0, burstStartUs=0, burstEndUs=0;
   uint32_t quietMs() const {return uint32_t((nowUs-quietSince)/1000);}
   uint64_t servedQuietUs() const {return nowUs-quietSince;}
@@ -138,7 +155,7 @@ public:
     resultValid=false;resultRpm=peakRpm=sustainedPeakRpm=singlePeakRpm=sustainedPeakAmplitude=singlePeakAmplitude=0;resultRevision++;ended=End::DataLoss;
     phase=enabled?Phase::Settling:Phase::Paused;quietSince=nowUs;
     clearSequence();rise=fall=0;initialized=false;sum=0;count=index=group=0;
-    diffCount=diffIndex=0;clearMotion();railSince=0;signalFault=false;swingCount=swingNext=0;swingThrough=UINT64_MAX;rankedSwing=0;
+    diffCount=diffIndex=clippedRun=0;clearMotion();railSince=0;signalFault=false;swingCount=swingNext=0;swingThrough=UINT64_MAX;rankedSwing=0;
     rewindPending=false;lastStrongEdge=0;resumeUntil=0;edgeWarmup=true;curve.clear();leadCount=0;
   }
   void feed(uint16_t raw) {
@@ -150,11 +167,20 @@ public:
     if(!initialized){initialized=true;extreme=swingExtreme=swingPivot=previous=value;high=swingHigh=false;return;}
     // Median slope rejects optical transitions and isolated interference when
     // estimating the background jitter of the 0.5 ms rolling mean.
-    diffs[diffIndex]=fabsf(value-previous);diffIndex=(diffIndex+1)%128;
-    if(diffCount<128)diffCount++;
     const float before=previous;
     previous=value;
-    if(diffCount==128 && diffIndex%32==0) {
+    // A mark clipped at the ADC's top reads without jitter, which is no
+    // measure of the noise: with the dark half of each turn there, the median
+    // fell to nothing, noise edges filled the swing history and the hysteresis
+    // dropped from most of a mark to a few counts, losing or misreading the
+    // pull (1.0.0). A shaft resting there still settles to the smallest band.
+    clippedRun=value>=CLIPPED && before>=CLIPPED?std::min(clippedRun+1,CLIPPED_REST):0;
+    const bool measured=!clippedRun || clippedRun==CLIPPED_REST;
+    if(measured) {
+      diffs[diffIndex]=fabsf(value-before);diffIndex=(diffIndex+1)%128;
+      if(diffCount<128)diffCount++;
+    }
+    if(measured && diffCount==128 && diffIndex%32==0) {
       float sorted[128];std::copy(diffs,diffs+128,sorted);
       std::nth_element(sorted,sorted+64,sorted+128);
       noiseBand=fmaxf(3.0f,20.0f*sorted[64]);
@@ -194,7 +220,7 @@ public:
       if(high) {
         extreme=fmaxf(extreme,value);
         if(extreme-value>=hysteresis) {
-          signalHigh=extreme;
+          signalHigh=extreme;fallBefore=fall;
           fall=crossing(before,value,extreme-hysteresis)-260;
           high=false;extreme=value;
           if(minMark>0 && signalHigh-signalLow>=minMark)lastStrongEdge=nowUs;
@@ -237,7 +263,10 @@ private:
   }
   uint16_t smooth[25]={};uint32_t sum=0;unsigned count=0,index=0,group=0;
   float diffs[128]={},previous=0,extreme=0;
-  unsigned diffCount=0,diffIndex=0;
+  unsigned diffCount=0,diffIndex=0,clippedRun=0;
+  // 60 ms at the top: longer than the dark part of any turn a launch can have.
+  static constexpr float CLIPPED=4094;
+  static constexpr unsigned CLIPPED_REST=600;
   bool initialized=false,high=false;
   // Every reversal larger than the noise band, independent of the edge
   // hysteresis. A pulse's size comes from these swings rather than an overall
@@ -273,7 +302,7 @@ private:
     }
     return rankedSwing=top[2];
   }
-  uint64_t rise=0,fall=0,railSince=0,quietSince=0,lastCycle=0,slowStartUs=0,lastStrongCycle=0,lastStrongEdge=0,resumeUntil=0;
+  uint64_t rise=0,fall=0,fallBefore=0,railSince=0,quietSince=0,lastCycle=0,slowStartUs=0,lastStrongCycle=0,lastStrongEdge=0,resumeUntil=0;
   uint32_t rewindRun=0,rewindPeriods[2]={};
   // The last rise was judged against an established swing history. Right
   // after a reset or checkpoint restore, possibly mid-pull, the first edges
@@ -283,12 +312,19 @@ private:
   // first turns: they are slow, and a sharp pull needs them to confirm.
   bool riseSettled=true,edgeWarmup=false;
   uint64_t gapBoundary=0;uint32_t gapPeriod=0,slowPeriod=0,strongPeriod=0;uint8_t gapStage=0;
-  uint32_t evictedPeriod=0;float evictedAmplitude=0;
-  // Where the curve's first turn began, and the end of its last turn.
-  uint64_t curveOriginUs=0,lastCurveTurn=0;
+  uint32_t evictedPeriod=0;float evictedAmplitude=0,evictedDuty=0;
+  // Where the curve's first turn began, and the end and length of the last
+  // turn, drawn once the next one ends: the peak can still take it at another
+  // length. 0: its mark is weak, so it is drawn only if it is the peak.
+  uint64_t curveOriginUs=0,lastCurveTurn=0;uint32_t lastCurvePeriod=0;
+  uint32_t curveMs(uint64_t stamp)const {return uint32_t((stamp-curveOriginUs)/1000);}
+  void drawCurveTurn() {
+    if(lastCurvePeriod)curve.add(curveMs(lastCurveTurn),lastCurvePeriod);
+    lastCurvePeriod=0;
+  }
   void addCurveTurn(uint64_t stamp,uint32_t period) {
     if(stamp<=curveOriginUs)return;
-    curve.add(uint32_t((stamp-curveOriginUs)/1000),period);lastCurveTurn=stamp;
+    drawCurveTurn();lastCurveTurn=stamp;lastCurvePeriod=period;
   }
   // The strong turns in Ready, each beginning where the one before ended:
   // the launch's three confirming turns and up to LEAD before them. A lead
@@ -302,15 +338,16 @@ private:
     leadEnd[leadCount]=stamp;leadPeriod[leadCount++]=period;
   }
   void startCurve(uint64_t stamp) {
-    curve.clear();curveOriginUs=burstStartUs;lastCurveTurn=0;
-    // The lead turns end where the confirming window begins.
-    unsigned first=leadCount,last=leadCount;
+    curve.clear();curveOriginUs=burstStartUs;lastCurveTurn=0;lastCurvePeriod=0;
+    // The lead turns end where the confirming window begins. Without one
+    // ending there the turns held are the window's own, and it adds those.
+    unsigned first=0,last=0;
     for(unsigned i=0;i<leadCount;++i)if(leadEnd[i]==burstStartUs){first=last=i+1;break;}
     while(first && last-first<LEAD && leadPeriod[first-1]<=LEAD_MAX_PERIOD_US)--first;
     if(first<last)curveOriginUs=leadEnd[first]-leadPeriod[first];
     for(unsigned i=first;i<last;++i)addCurveTurn(leadEnd[i],leadPeriod[i]);
     const uint32_t a=periods[nPeriods%3],b=periods[(nPeriods+1)%3];
-    addCurveTurn(burstStartUs+a,a);addCurveTurn(burstStartUs+a+b,b);addCurveTurn(stamp,periods[(nPeriods+2)%3]);
+    addCurveTurn(burstStartUs+a,startTurn(0));addCurveTurn(burstStartUs+a+b,startTurn(1));addCurveTurn(stamp,periods[(nPeriods+2)%3]);
     leadCount=0;
   }
   uint64_t blankFrom=0,blankUntil=0;
@@ -318,13 +355,22 @@ private:
   float motionDuty=0,motionAmplitude=0;
   uint64_t motionStamp=0;
   void clearMotion(){motionPeriod=motionPreviousPeriod=0;motionStamp=0;clearSinglePending();}
+  // A malformed turn ends the context of the ones before it, and its own fall
+  // proves nothing: a peak three turns confirmed, waiting for it, stands.
+  bool heldForFalls()const {return peakPending && peakArrivalChecked && !pendingPreviousPeriod;}
+  void malformedTurn(){nPeriods=0;if(heldForFalls())commitSinglePending();clearMotion();}
   float duties[3]={},amplitudes[3]={};
+  uint32_t falls[3]={};  // fallTurn() as each of these turns ended
+  struct Turn {uint32_t length=0;float duty=0;uint32_t falls=0;};
+  Turn windowTurn(unsigned turn)const {const unsigned at=(nPeriods+turn)%3;return {periods[at],duties[at],falls[at]};}
   float validatedDuty=0,validatedAmplitude=0;
   bool peakPending=false;
   bool peakArrivalChecked=false,splitPending=false;
+  bool edgeMoved=false;  // this burst had a turn read from its falls
   uint64_t peakPendingSince=0;
   float pendingRpm=0,pendingAmplitude=0;
   uint32_t pendingPeriod=0,pendingPreviousPeriod=0;
+  uint64_t pendingFall=0,pendingEnd=0;Turn pendingTurn,pendingBefore;
   // Optical edges are evaluated on a 100-us grid. Comparing two adjoining
   // intervals with the preceding one uses three edge timestamps, with up to
   // 200 us of quantization error. This is not an allowed speed-jump limit.
@@ -336,21 +382,80 @@ private:
     peakPending=peakArrivalChecked=splitPending=false;
     pendingPeriod=pendingPreviousPeriod=0;pendingRpm=pendingAmplitude=0;
   }
-  void singlePeak(float rpm,float amplitude) {
+  uint64_t singlePeakEnd=0;  // when the peak's turn ended
+  void singlePeak(float rpm,float amplitude,uint64_t end) {
     if(rpm>singlePeakRpm) {
-      singlePeakRpm=rpm;singlePeakAmplitude=amplitude;singlePeakUpdates++;
+      singlePeakRpm=rpm;singlePeakAmplitude=amplitude;singlePeakEnd=end;singlePeakUpdates++;
       if(singleTurnPeak){peakRpm=rpm;peakAmplitude=amplitude;}
     }
   }
-  void commitSinglePending() {
-    if(peakPending && peakArrivalChecked)singlePeak(pendingRpm,pendingAmplitude);
+  // Each turn is timed twice, from rise to rise and from fall to fall. When the
+  // light level shifts mid-pull one rising edge can cross its threshold
+  // milliseconds late or early, and a turn beside it then reads short: a
+  // recorded 5,600 rpm pull published 7,454 (1.0.0). Neither fall-to-fall turn
+  // overlapping it is as fast, and the faster of those two is then its length.
+  // A real surge outruns its falls too, so the edge must show as well: moved
+  // by the difference, it leaves the turn's other part whole and stretches the
+  // turn on its other side as much. Every other peak in the recordings was
+  // within 5% of its falls.
+  static constexpr float FALLS_MARGIN=1.07f;
+  uint32_t fallTurn()const {return fallBefore && fall>fallBefore?uint32_t(std::min<uint64_t>(UINT32_MAX,fall-fallBefore)):0;}
+  // Falls are evidence only while they agree: a missed or merged mark puts
+  // the next one far too late.
+  static bool agree(uint32_t a,uint32_t b){return uint64_t(std::max(a,b))*4<=uint64_t(std::min(a,b))*5;}
+  // Whether a part that is `share` of a turn as read is nearer the share it
+  // should have once the turn is `change` us longer, the part itself unmoved.
+  static bool fits(float share,float expected,float length,float change) {
+    return std::fabs(share*length/(length+change)-expected)<std::fabs(share-expected);
+  }
+  // The turn's length by its falls, or 0 when they bear its rises out. before:
+  // the turn before it, null when none can tell; other: a turn that does not
+  // share the edge in doubt, for the shape of the mark.
+  static uint32_t lengthByFalls(const Turn *before,const Turn &turn,const Turn &after,uint32_t fallsBefore,const Turn &other) {
+    const uint32_t fast=std::min(fallsBefore,after.falls);
+    if(fast<=FALLS_MARGIN*turn.length || !agree(fallsBefore,after.falls))return 0;
+    const float moved=float(fast)-turn.length;
+    const auto stretched=[moved](float share,float expected,const Turn &t){return fits(share,expected,t.length,-std::min(moved,.5f*t.length));};
+    // Its first edge late: its low part is whole, the low part before it long.
+    if(fits(1-turn.duty,1-other.duty,turn.length,moved) && (!before || stretched(before->duty,other.duty,*before)))return fast;
+    // Its last edge early: its high part is whole, the high part after it long.
+    const float duty=before?before->duty:other.duty;
+    return fits(turn.duty,duty,turn.length,moved) && stretched(1-after.duty,1-duty,after)?fast:0;
+  }
+  // The turn from `rise` that has just ended.
+  void noteTurn(uint32_t length,float duty,const Turn &before){pendingFall=fall;pendingEnd=rise+length;pendingTurn={length,duty,fallTurn()};pendingBefore=before;}
+  // after: a credible turn that came after the pending one, so the falls
+  // around it count; null without one.
+  void commitSinglePending(const Turn *after=nullptr) {
+    if(peakPending && peakArrivalChecked) {
+      const uint32_t length=after && fallBefore==pendingFall?lengthByFalls(&pendingBefore,pendingTurn,*after,pendingTurn.falls,*after):0;
+      singlePeak(length?60000000.0f/length:pendingRpm,pendingAmplitude,pendingEnd);if(length)edgeMoved=true;
+      if(lastCurveTurn==pendingEnd)lastCurvePeriod=length?length:pendingTurn.length;
+    }
     clearSinglePending();
   }
-  void resolveSingleNeighbor(uint32_t period,bool credible) {
+  // The length of a turn that started the launch, by the same rule: turn 0 or
+  // 1 of the three, the third being judged as every later turn is. Before the
+  // first the gear is still coming up to speed, so the fall-to-fall turn that
+  // began there need not be a whole turn at speed, and the one after it
+  // decides. From rest, or from a turn half as fast, the turn before it cannot
+  // show a late edge; no gear surges and slows again within one turn of that,
+  // and none did in the recordings.
+  uint32_t startTurn(unsigned turn)const {
+    const Turn first=windowTurn(0),second=windowTurn(1),third=windowTurn(2),before{evictedPeriod,evictedDuty,0};
+    const uint32_t length=turn?lengthByFalls(&first,second,third,second.falls,third):
+      lengthByFalls(evictedPeriod && evictedPeriod<2*first.length?&before:nullptr,first,second,
+        agree(first.falls,second.falls)?first.falls:second.falls,third);
+    return length?length:(turn?second:first).length;
+  }
+  void resolveSingleNeighbor(uint32_t period,float duty,bool credible) {
     if(!peakPending)return;
     if(!peakArrivalChecked || !credible) {
-      singlePeakRejected++;clearSinglePending();return;
+      if(heldForFalls())commitSinglePending();
+      else {singlePeakRejected++;clearSinglePending();}
+      return;
     }
+    const Turn after{period,duty,fallTurn()};
     if(splitPending) {
       // A subdivided mark rejoins the preceding full-turn cadence. Preserve
       // continuing acceleration; only this near-exact split/recovery pattern
@@ -358,22 +463,22 @@ private:
       // identical optical waveform is necessarily ambiguous.
       if(nearPeriod(period,pendingPreviousPeriod)) {
         singlePeakRejected++;clearSinglePending();
-      } else commitSinglePending();
+      } else commitSinglePending(&after);
     } else if(pendingPreviousPeriod && pendingPeriod<pendingPreviousPeriod &&
               period<pendingPreviousPeriod &&
               nearPeriod(uint64_t(pendingPeriod)+period,pendingPreviousPeriod)) {
       splitPending=true;
       const float rpm=60000000.0f/period;
-      if(rpm>pendingRpm){pendingRpm=rpm;pendingAmplitude=signalContrast;}
+      if(rpm>pendingRpm){pendingRpm=rpm;pendingAmplitude=signalContrast;noteTurn(period,duty,pendingTurn);}
       // Validate the second interval's arrival too, even if the first was
       // faster. Neither half may become a committed peak before recovery.
       peakArrivalChecked=false;peakPendingSince=nowUs;
-    } else commitSinglePending();
+    } else commitSinglePending(&after);
   }
-  void offerSingle(float rpm,float amplitude,uint32_t period,uint32_t previousPeriod,uint32_t olderPeriod=0) {
+  void offerSingle(float rpm,float amplitude,uint32_t period,const Turn &before,uint32_t previousPeriod,uint32_t olderPeriod=0) {
     if(rpm>singlePeakRpm && (!peakPending || rpm>pendingRpm || (!previousPeriod && rpm==pendingRpm))) {
       peakPending=true;peakPendingSince=nowUs;pendingRpm=rpm;pendingAmplitude=amplitude;
-      peakArrivalChecked=splitPending=false;pendingPeriod=period;pendingPreviousPeriod=previousPeriod;
+      peakArrivalChecked=splitPending=false;pendingPeriod=period;pendingPreviousPeriod=previousPeriod;noteTurn(period,motionDuty,before);
       // The first half may be slower than an earlier genuine peak, so it need
       // not have created a candidate. Keep cycle context independently and
       // recognize a split when its second half first sets a new maximum.
@@ -394,7 +499,11 @@ private:
     // Commit before revision/launch publication; never revise a saved result.
     if(splitPending){singlePeakRejected++;clearSinglePending();}
     commitSinglePending();
-    if(lastCurveTurn>curveOriginUs)curve.flush(uint32_t((lastCurveTurn-curveOriginUs)/1000));
+    // An average of three turns cannot beat the fastest of them. It does when
+    // one was read from an edge that its falls then showed had moved.
+    if(!singleTurnPeak && edgeMoved && singlePeakRpm>0 && sustainedPeakRpm>singlePeakRpm)peakRpm=sustainedPeakRpm=singlePeakRpm;
+    drawCurveTurn();curve.flush();
+    if(singlePeakRpm>0)curve.settle(curveMs(singlePeakEnd),Curve::turnRpm(uint32_t(lroundf(60000000.0f/singlePeakRpm))));
     burstEndUs=boundary?boundary:reason==End::Slowdown?slowStartUs:lastCycle;
     ended=reason;phase=Phase::Hold;resultUs=nowUs;
     resultValid=peakRpm>0;resultRpm=peakRpm;resultRevision++;
@@ -412,8 +521,9 @@ private:
         arrival<=validatedAmplitude*2.5f && validatedAmplitude<=arrival*2.5f) {
         peakArrivalChecked=true;
         // This peak has already passed three-turn confirmation. Retain its
-        // original arrival-only check, even if later activity is malformed.
-        if(!pendingPreviousPeriod)commitSinglePending();
+        // original arrival-only check, even if later activity is malformed,
+        // unless its edges are in doubt: the next fall settles that.
+        if(!pendingPreviousPeriod && pendingTurn.falls<=FALLS_MARGIN*pendingTurn.length)commitSinglePending();
       }
       else {singlePeakRejected++;clearSinglePending();}
     }
@@ -464,20 +574,21 @@ private:
   }
   void cycle(uint64_t stamp,uint32_t highUs,bool settled=true) {
     opticalEdges++;
-    if(!settled && minMark>0){rejectedShape++;nPeriods=0;clearMotion();return;}
+    if(!settled && minMark>0){rejectedShape++;malformedTurn();return;}
     const uint64_t wide=stamp-rise;
-    if(wide<MIN_PERIOD_US || wide>MAX_PERIOD_US) {rejectedPeriods++;nPeriods=0;clearMotion();return;}
+    if(wide<MIN_PERIOD_US || wide>MAX_PERIOD_US) {rejectedPeriods++;malformedTurn();return;}
     const uint32_t period=uint32_t(wide);
     // Both colors must occupy a meaningful part of the cycle. Narrow electrical
     // dips repeated by display updates are not complete shaft revolutions.
     if(highUs<300 || period-highUs<300 || highUs*20<period || (period-highUs)*20<period) {
-      rejectedShape++;nPeriods=0;clearMotion();return;
+      rejectedShape++;malformedTurn();return;
     }
     const float duty=float(highUs)/period;
     if(minMark>0 && signalContrast>=minMark)strongTurns++;
     const uint32_t previousPeriod=motionPeriod;
     const uint32_t olderPeriod=motionPreviousPeriod;
     const float previousDuty=motionDuty,previousAmplitude=motionAmplitude;
+    const Turn before{motionPeriod,motionDuty,0};
     candidateRpm=60000000.0f/period;
     if(!enabled || signalFault)return;
     // Rewind needs adjacent, similar full cycles. Never join a pulse to one
@@ -496,7 +607,7 @@ private:
       fabsf(duty-validatedDuty)<=0.20f &&
       signalContrast<=validatedAmplitude*2.5f &&
       validatedAmplitude<=signalContrast*2.5f;
-    resolveSingleNeighbor(period,credible);
+    resolveSingleNeighbor(period,duty,credible);
     if(adjacent && matching && signalContrast>=minMark && motionAmplitude>=minMark) {
       if(phase==Phase::Hold){quietSince=nowUs;rearmExtensions++;}
       else if(phase==Phase::Launch)quietSince=nowUs;
@@ -530,12 +641,11 @@ private:
       gapStage=0;
       if((stamp-lastCycle)*3>uint64_t(gapPeriod)*4){finish(End::Gap,gapBoundary);return;}
     }
-    // A weak mark sets neither the peak nor the end, and its turn is not
-    // drawn: only strong turns trace the pull.
-    if(minMark<=0 || signalContrast>=minMark) {
-      if(phase==Phase::Launch)addCurveTurn(stamp,period);
-      else if(phase==Phase::Ready)noteLead(stamp,period);
-    }
+    // Only strong turns trace the pull: a weak mark never sets its end, and
+    // the peak only between strong ones.
+    const bool strongTurn=minMark<=0 || signalContrast>=minMark;
+    if(phase==Phase::Launch)addCurveTurn(stamp,strongTurn?period:0);
+    else if(phase==Phase::Ready && strongTurn)noteLead(stamp,period);
     if(lastCycle && stamp-lastCycle>uint64_t(period)*3/2) {
       const uint64_t strongCycle=lastStrongCycle;
       clearSequence();
@@ -566,12 +676,12 @@ private:
       // Timing, full-cycle shape and neighboring optics passed above. Defer
       // a new maximum for the narrow split/recovery check, without an RPM cap
       // or a three-turn speed-consistency requirement on genuine acceleration.
-      if(credible){offerSingle(candidateRpm,signalContrast,period,previousPeriod,olderPeriod);if(singleTurnPeak)quietSince=nowUs;}
+      if(credible){offerSingle(candidateRpm,signalContrast,period,before,previousPeriod,olderPeriod);if(singleTurnPeak)quietSince=nowUs;}
       else singlePeakRejected++;
     }
     lastPeriod=period;
-    evictedPeriod=nPeriods>=3?periods[nPeriods%3]:0;evictedAmplitude=nPeriods>=3?amplitudes[nPeriods%3]:0;
-    periods[nPeriods%3]=period;duties[nPeriods%3]=duty;
+    evictedPeriod=nPeriods>=3?periods[nPeriods%3]:0;evictedAmplitude=nPeriods>=3?amplitudes[nPeriods%3]:0;evictedDuty=duties[nPeriods%3];
+    periods[nPeriods%3]=period;duties[nPeriods%3]=duty;falls[nPeriods%3]=fallTurn();
     amplitudes[nPeriods%3]=signalContrast;nPeriods++;
     if(phase==Phase::Launch)revolutions++;
     if(nPeriods<3)return;
@@ -630,23 +740,21 @@ private:
     validatedAmplitude=medianAmplitude;
     if(singleTurnPeak || trackSingleTurnPeak) {
       if(starting) {
-        const unsigned fastest=unsigned(bounds.first-periods);
-        if(fastest==(nPeriods-1)%3) {
-          // The other two qualified periods have complete arrival marks.
-          // Keep their fastest peak while the latest arrival is checked.
-          unsigned completed=(fastest+1)%3;
-          const unsigned other=(fastest+2)%3;
-          if(periods[other]<periods[completed])completed=other;
-          singlePeak(60000000.0f/periods[completed],amplitudes[completed]);
-          offerSingle(60000000.0f/periods[fastest],amplitudes[fastest],period,0);
-        } else singlePeak(60000000.0f/periods[fastest],amplitudes[fastest]);
+        // The first two qualified periods have complete arrival marks: the
+        // faster is the peak, while a faster third's arrival is checked.
+        const uint32_t first=startTurn(0),second=startTurn(1);
+        edgeMoved=first!=windowTurn(0).length || second!=windowTurn(1).length;
+        const bool later=second<first;
+        singlePeak(60000000.0f/std::min(first,second),amplitudes[(nPeriods+later)%3],
+          burstStartUs+windowTurn(0).length+(later?windowTurn(1).length:0));
+        offerSingle(candidateRpm,signalContrast,period,before,0);
       } else if(adjacent && previousAmplitude>=minMark &&
         fabsf(previousDuty-validatedDuty)<=0.20f && fabsf(duty-validatedDuty)<=0.20f &&
         previousAmplitude<=validatedAmplitude*2.5f && validatedAmplitude<=previousAmplitude*2.5f &&
         signalContrast<=validatedAmplitude*2.5f && validatedAmplitude<=signalContrast*2.5f) {
         // A newly validated optical shape can establish fresh context. Do not
         // retroactively promote an earlier edge next to a malformed mark.
-        offerSingle(candidateRpm,signalContrast,period,0);
+        offerSingle(candidateRpm,signalContrast,period,before,0);
       }
     }
     if(!singleTurnPeak && rpm>peakRpm){peakRpm=rpm;peakAmplitude=*ampBounds.first;}

@@ -31,6 +31,7 @@ public:
 #include "../LaunchLabMini/motion_ui.h"
 #include "../LaunchLabMini/theme_library.h"
 #include "../LaunchLabMini/launch_feedback.h"
+#include "../LaunchLabMini/controls.h"
 #include "../LaunchLabMini/celebration_pacing.h"
 #include "../LaunchLabMini/appearance_store.h"
 #include "../LaunchLabMini/milestones.h"
@@ -89,6 +90,7 @@ static PracticeUI::View historyView=PracticeUI::View::Other;
 namespace BleLink {static bool pairing=false;static bool comparison(uint32_t &,bool &){return pairing;}}
 namespace Battle {struct Session {enum class View {None,Pick,Result,Versus};};}
 static struct {Battle::Session::View card;auto view(){return card;}}battle;
+namespace BleCommands {template<class S>static void gatePairing(const S &){}}
 namespace BattleFeed {static bool cardShown(){return battle.view()!=Battle::Session::View::None;}}
 static bool deferDraw=false;
 static LaunchFeedback launchFeedback;
@@ -100,6 +102,8 @@ static Appearance::Effect celebrationEffect(){return appearance.effect==Appearan
 static const Appearance::Effect *milestonePicks(){return nullptr;}
 static Palette::Colors ui(){return Themes::builtIn(appearance.theme);}
 static StickS3Level level;static StickS3Level::Reading drawnLevel;
+#include "../LaunchLabMini/bey_compass.h"
+static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;static bool drawnArrow=false;
 static uint64_t motionStart=0,motionEnd=0;
 static uint32_t motionDrops=0,lastAcceptedAt=0,historyPendingSince=0,lastSaveTry=0,maxSaveUs=0,saveCount=0,saveErrors=0,lastDraw=0,newSessionAt=0;
 static bool motionPending=false,motionDemo=false,historyPage=false,diagnostics=false,demo=false,tournamentMode=false,dirty=false,stress=false,saveError=false,screenReady=true;
@@ -108,7 +112,9 @@ static bool displayFlipped=false;
 static bool visibleDisplayFlipped(){return displayFlipped;}
 static bool restorePreview=false;static uint32_t tournamentHintUntil=0;
 static void previewSetting(){}
-struct {struct {bool isPressed(){return false;}} BtnA,BtnB;} M5;
+struct FakeButton {bool down=false;uint32_t changedMs=0;bool isPressed(){return down;}uint32_t lastChange(){return changedMs;}void set(bool d,uint32_t ms){down=d;changedMs=ms;}};
+struct {FakeButton BtnA,BtnB;} M5;
+static Controls::Gesture gestureA,gestureB;static Controls::State controls;
 static void pollBattery(uint32_t,const Snapshot&){}
 // This rendering fixture has a healthy owner. Missing-owner recovery is
 // exercised with the actual startup/retry functions in check_imu_startup.py.
@@ -124,11 +130,12 @@ static void tickSound(const Snapshot&){}
 static struct {bool streaming()const{return false;}} soundPlayer;
 // Settings saves and orphaned-checkpoint release have their own production
 // harness with the actual ADC owner (check_save_paths.py).
-static void saveSettings(uint32_t,const Snapshot&){}static void releaseOrphanCheckpoint(uint32_t,const Snapshot&){}
+static void saveSettings(uint32_t,const Snapshot&){}static void tickSpinHistory(const Snapshot&){}static void releaseOrphanCheckpoint(uint32_t,const Snapshot&){}
 // The battle records' save has its own check (check_save_paths).
 static void saveRivals(uint32_t,const Snapshot&){}
 // Training marks a launch once its motion is in (check_training_pipeline): counted here.
-static unsigned trainingLaunches=0;static void trainingLaunch(){++trainingLaunches;}
+static unsigned trainingLaunches=0;static uint32_t trainingNumber=0;static void trainingLaunch(){++trainingLaunches;trainingNumber=latestMotion.number;}
+static struct {uint64_t endUs=0;void pull(uint64_t us){endUs=us;}} trainingWindow;
 static int actualSourceTime(const LaunchMotion::Trace&,float);
 static float actualProgress(uint32_t);
 struct Frame {uint64_t drawnUs,presentedUs;int sourceMs;bool replay,pending,unavailable;std::string reason;std::vector<int> body;std::string label;};
@@ -143,7 +150,7 @@ static unsigned failures=0,cases=0;
 static void require(bool ok,const char *s){if(!ok){++failures;std::cerr<<"FAIL: "<<s<<'\n';}}
 static void reset(uint64_t startUs=5000000) {
   hostUs=startUs;acquisition={};launchFeedback={};bestEffect={};personalBests={};bestStore={};effectWasMoving=false;completedTrace=pipelineTrace();latestMotion={};practiceStore={};
-  milestones={};appearance={};
+  milestones={};appearance={};controls={};
   motionPending=motionDemo=historyPage=diagnostics=demo=tournamentMode=dirty=stress=saveError=false;screenReady=true;
   drawCostUs=24000;lastDraw=millis();lastSaveTry=maxSaveUs=saveCount=saveErrors=motionDrops=newSessionAt=lastAcceptedAt=historyPendingSince=0;frames.clear();
 }
@@ -186,7 +193,24 @@ int main() {
   require(frames.size()==1,"at 49 ms the effect is not due");
   advance(1000);productionStep();
   require(frames.size()==2 && frames[1].drawnUs-frames[0].drawnUs==50000,"30 ms celebration frames start 50 ms apart");
-  editorEffect.clear();reset();level.feed(.5f,0,.866f,millis());advance(100000);
+  // A tap draws nothing for the hold it never became; a hold's bar grows from
+  // 250 ms, and letting go (or its action) gives the footer back once.
+  editorEffect.clear();
+  for(FakeButton *button:{&M5.BtnA,&M5.BtnB}) {
+    reset();drawCostUs=1000;auto &gesture=button==&M5.BtnA?gestureA:gestureB;gesture={};
+    button->set(true,millis());for(unsigned i=0;i<24;++i){advance(10000);productionStep();}
+    button->set(false,millis());for(unsigned i=0;i<10;++i){advance(10000);productionStep();}
+    require(frames.empty(),"a 240 ms tap must not redraw for a hold");
+    button->set(true,millis());for(unsigned i=0;i<60;++i){advance(10000);productionStep();}
+    require(frames.size()>=6 && frames.size()<=8 && frames.front().drawnUs-uint64_t(button->changedMs)*1000>=250000,"a hold's bar is redrawn every 50 ms from 250 ms");
+    const size_t shown=frames.size();button->set(false,millis());for(unsigned i=0;i<10;++i){advance(10000);productionStep();}
+    require(frames.size()==shown+1,"letting go of a hold redraws the footer once");
+    button->set(true,millis());advance(300000);productionStep();gesture.consumed=true;
+    const size_t acted=frames.size();for(unsigned i=0;i<20;++i){advance(10000);productionStep();}
+    require(frames.size()==acted+1,"a hold that has acted stops redrawing while it stays down");
+    button->set(false,millis());gesture={};productionStep();
+  }
+  reset();level.feed(.5f,0,.866f,millis());advance(100000);
   for(auto card:{Battle::Session::View::Pick,Battle::Session::View::Result,Battle::Session::View::Versus}) {
     battle.card=card;productionStep();
     require(frames.size()==unsigned(card==Battle::Session::View::Versus),"only a visible battle gauge follows tilt");
@@ -219,6 +243,17 @@ int main() {
     hostUs=e.burstEndHostUs+MOTION_CAPTURE_RETRY_US+1;productionStep();
     require(!motionPending && !latestMotion.valid(),"capture abandoned only after the retention deadline");imuAcquisition.failCaptures=0;
     require(trainingLaunches==marked+1,"an abandoned capture still reaches Training, as a launch without its tilt");}
+  // A second pull while the first one's motion is still out: the first goes to
+  // Training as it is, before the second takes its place.
+  reset();{auto e=event();practice.record.number=463;prepareMotion(e);imuAcquisition.failCaptures=1000;
+    hostUs=e.burstEndHostUs+1100000;productionStep();require(motionPending,"the first pull's capture is still being retried");
+    const unsigned marked=trainingLaunches;
+    auto second=event();practice.record.number=464;prepareMotion(second);
+    require(trainingLaunches==marked+1 && trainingNumber==463 && motionDrops==1,"the pull a new one displaces reaches Training first");
+    require(motionPending && latestMotion.number==464 && trainingWindow.endUs==second.burstEndHostUs,"the new pull's motion is the one awaited");
+    imuAcquisition.failCaptures=0;advance(300000);productionStep();
+    require(!motionPending && trainingLaunches==marked+2 && trainingNumber==464,"and it reaches Training once it is in");
+    practice.record.number=463;}
   reset();readyAfter(300,false);makeSaveDue();advance(50000);productionStep();
   require(practiceStore.attempts==0,"next-frame history write must be deferred through active replay");completeReplay();checkTimeline();require(practiceStore.attempts==1,"next-frame deferred write eventually completes");++cases;
   // External scheduling stalls skip ahead at 1x, rather than slowing playback.
@@ -272,6 +307,23 @@ int main() {
     require(!motionPending && latestMotion.valid(),"hidden page must still finish tilt recording");
     require(historyPage==(page==0) && diagnostics==(page==1) && tournamentMode==(page==2),"accepted pull must preserve navigation and tournament");
     require(!launchFeedback.shown() && replayFrames().empty(),"hidden page must never auto-open recap or reveal tournament results");++cases;
+  }
+  // The Beyblade X page shows a pull's result as Main does: its replay plays
+  // twice, then the page is back (0.20.11's page never opened it).
+  {
+    reset();controls.page=Controls::Page::BeybladeX;historyPage=true;auto e=event();prepareMotion(e);productionStep();
+    require(launchFeedback.shown() && !frames.empty() && frames.back().pending,"a pull on the Beyblade X page opens its result");
+    hostUs+=300000;productionStep();
+    require(!motionPending && launchFeedback.shown() && frames.back().replay,"the Beyblade X page shows the pull's replay once its trace is in");
+    completeReplay();checkTimeline();
+    std::set<int> poses;for(const auto &f:replayFrames())poses.insert(f.sourceMs);
+    require(poses.size()>10,"the replay moves on the Beyblade X page");
+    require(!launchFeedback.shown() && historyPage && controls.page==Controls::Page::BeybladeX,"the result closes by itself and leaves the page as it was");
+    ++cases;
+    for(unsigned hidden=0;hidden<2;++hidden) {
+      reset();controls.page=Controls::Page::BeybladeX;historyPage=true;(hidden?tournamentMode:diagnostics)=true;prepareMotion(event());
+      require(!launchFeedback.shown(),"diagnostics and tournament still hide a result");++cases;
+    }
   }
   // Real per-profile records and presentation token through exact sketch
   // prepare/finish/loop/save handlers, with flash faults and another pull.

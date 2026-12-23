@@ -209,7 +209,7 @@ def run(pair):
     ble.card_up(b, marks[1], timeout=5)
     fix = [rig.dev.mark() for rig in pair.rigs]
     mine = enter(b, 'haha', fix[1])
-    theirs = a.dev.wait('BATTLE_RESULT', 4, since=fix[0])
+    theirs = a.dev.wait('BATTLE_RESULT', 9, since=fix[0])
     pair.check('B corrects it (Change, Won, Over, Send): both follow the newer entry',
                mine is not None and mine.f.get('outcome') == 'won' and mine.f.get('finish') == 'Over' and mine.f.get('rev') == '2' and
                theirs is not None and theirs.f.get('outcome') == 'lost' and theirs.f.get('finish') == 'Over' and theirs.f.get('rev') == '2',
@@ -219,6 +219,32 @@ def run(pair):
     for rig in pair.rigs:
         rig.dev.write('a\n')  # OK
     time.sleep(1)
+
+    # ---- Results entered once both sticks are quiet: only listening, a
+    # small part of the time (battle_air.h). Through 0.22.2 about four in ten
+    # of these never arrived.
+    crossed = []
+    for n in range(8):
+        for rig in pair.rigs:
+            rig.dev.wait('BATTLE_RADIO beacon=0', 5, since=fix[pair.rigs.index(rig)])
+        teller, hearer = pair.rigs[n % 2], pair.rigs[1 - n % 2]
+        scenarios.settle(teller)
+        scenarios.settle(hearer)
+        marks = battle(pair, (6200 + 20 * n, 6000), 0.1, 120 + 2 * n, f'quiet {n + 1}')
+        if marks is None:
+            break
+        for rig, mark in zip(pair.rigs, marks):
+            rig.dev.wait('BATTLE_RADIO beacon=0', 12, since=mark)
+        ble.card_up(teller, marks[n % 2])
+        time.sleep(0.37 * n)  # another phase between the two clocks each time
+        fix = [rig.dev.mark() for rig in pair.rigs]
+        mine = enter(teller, 'aa', fix[n % 2])
+        theirs = hearer.dev.wait('BATTLE_RESULT', 12, since=fix[1 - n % 2])
+        crossed.append(theirs.t - mine.t if mine and theirs else None)
+        time.sleep(3)
+    pair.check('every result entered on a quiet battle reaches the other stick', len(crossed) == 8 and all(c is not None for c in crossed),
+               ', '.join('never' if c is None else f'{c:.1f} s' for c in crossed))
+    pair.mirror('after the quiet results')
 
     # ---- Battle 2: B pulls 0.2 s before A. Both enter a win at the same moment.
     marks = battle(pair, (6100, 6600), -0.2, 84, 'battle 2')

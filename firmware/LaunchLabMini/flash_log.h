@@ -112,6 +112,7 @@ public:
   static constexpr uint32_t ERASED=0xffffffffu;
   static constexpr unsigned MAX_SECTORS=32,TYPES=Types,READY_AHEAD=3;
   static constexpr uint32_t MAX_PAYLOAD=SECTOR-HEADER-RECORD_HEADER;
+  static constexpr unsigned READ_TRIES=3;
   struct Located {bool found=false;uint32_t offset=0,length=0,sequence=0;};
 
   enum class Open:uint8_t {Ready,Formatted,Unsupported,Failed};
@@ -146,8 +147,11 @@ public:
   void close(){open_=false;}
   // The newest committed record of `type`, if any.
   Located newest(uint16_t type)const{return type<TYPES?newest_[type]:Located{};}
+  // The scan already read this record whole, so a read that fails now is tried again.
   bool readPayload(const Located &r,void *out,uint32_t n)const {
-    return r.found && n<=r.length && flash_->read(r.offset+RECORD_HEADER,out,n);
+    if(!r.found || n>r.length)return false;
+    for(unsigned k=0;k<READ_TRIES;++k)if(flash_->read(r.offset+RECORD_HEADER,out,n))return true;
+    return false;
   }
   // Appends a committed record. A full sector moves the log to the next ready
   // sector (erasing one first only when none is ready, which readyAhead()
@@ -162,8 +166,13 @@ public:
     uint32_t crc=FlashLayout::crc32(h,2);crc=FlashLayout::crc32(h+4,4,crc);crc=FlashLayout::crc32(payload,length,crc);
     FlashLayout::put32(h+8,crc);
     // The header first (state still erased), then the payload, then commit.
-    tail_+=need;  // whatever happens next, this space is spent
-    if(!flash_->write(at,h,sizeof(h)) || !flash_->write(at+RECORD_HEADER,payload,length))return false;
+    // Whatever happens next, this space is spent. The scan steps over a record
+    // by its header's length, so nothing after a header that did not go in
+    // would be found at boot: the rest of that sector is spent too.
+    tail_=SECTOR;
+    if(!flash_->write(at,h,sizeof(h)))return false;
+    tail_=at-sectorOffset(unsigned(active_))+need;
+    if(!flash_->write(at+RECORD_HEADER,payload,length))return false;
     const uint8_t committed[2]={0,0};
     unverified_[type]=true;  // from the commit on, a boot may read this record
     if(!flash_->write(at+2,committed,2))return false;
@@ -192,16 +201,18 @@ private:
   static uint32_t align(uint32_t n){return (n+15)&~15u;}
   uint32_t sectorOffset(unsigned i)const{return base_+i*SECTOR;}
   unsigned sectorOf(uint32_t offset)const{return (offset-base_)/SECTOR;}
-  bool readRecord(uint32_t at,Located &out)const {
+  // `unread` is set when the flash did not answer: that says nothing about the record.
+  bool readRecord(uint32_t at,Located &out,bool *unread=nullptr)const {
     uint8_t h[RECORD_HEADER];
-    if(!flash_->read(at,h,sizeof(h)) || FlashLayout::get16(h+2)!=0)return false;
+    if(!flash_->read(at,h,sizeof(h))){if(unread)*unread=true;return false;}
+    if(FlashLayout::get16(h+2)!=0)return false;
     const uint16_t type=FlashLayout::get16(h);const uint32_t length=FlashLayout::get32(h+4);
     if(!type || type>=TYPES || length>MAX_PAYLOAD)return false;
     uint32_t crc=FlashLayout::crc32(h,2);crc=FlashLayout::crc32(h+4,4,crc);
     uint8_t chunk[256];
     for(uint32_t done=0;done<length;) {
       const uint32_t n=std::min<uint32_t>(sizeof(chunk),length-done);
-      if(!flash_->read(at+RECORD_HEADER+done,chunk,n))return false;
+      if(!flash_->read(at+RECORD_HEADER+done,chunk,n)){if(unread)*unread=true;return false;}
       crc=FlashLayout::crc32(chunk,n,crc);done+=n;
     }
     if(crc!=FlashLayout::get32(h+8))return false;
@@ -224,6 +235,7 @@ private:
       state_[i]=SectorState::Used;sequence_[i]=seq;
       if(active_<0 || int32_t(seq-best)>0){best=seq;active_=int(i);}
     }
+    lastSequence_=best;
     // Records, oldest sector first, so a later record of a type wins.
     unsigned order[MAX_SECTORS];unsigned used=0;
     for(unsigned i=0;i<sectors_;++i)if(state_[i]==SectorState::Used)order[used++]=i;
@@ -236,9 +248,10 @@ private:
         bool blank=true;for(uint8_t v:h)blank=blank && v==0xff;
         if(blank)break;
         const uint32_t length=FlashLayout::get32(h+4);
-        Located r;
+        Located r;bool unread=false;
         if(length>MAX_PAYLOAD || at+RECORD_HEADER+align(length)>SECTOR){clean=false;break;}
-        if(readRecord(sectorOffset(i)+at,r)){r.sequence=sequence_[i];newest_[FlashLayout::get16(h)]=r;}
+        if(readRecord(sectorOffset(i)+at,r,&unread)){r.sequence=sequence_[i];newest_[FlashLayout::get16(h)]=r;}
+        else if(unread)return false;  // perhaps the newest: never open on an older one
         else clean=false;  // torn or uncommitted: the log continues in a new sector
         at+=RECORD_HEADER+align(length);
       }
@@ -287,16 +300,17 @@ private:
       if(victim<0 || !eraseSector(unsigned(victim)))return false;
       next=victim;
     }
-    uint32_t seq=1;
-    if(active_>=0)seq=sequence_[unsigned(active_)]+1;
-    else for(unsigned i=0;i<sectors_;++i)if(state_[i]==SectorState::Used && int32_t(sequence_[i]+1-seq)>0)seq=sequence_[i]+1;
+    // Never a sequence tried before: a write that failed may have gone in
+    // whole, and boot cannot order two sectors with one sequence.
+    const uint32_t seq=++lastSequence_;
     uint8_t s[8];FlashLayout::put32(s,seq);FlashLayout::put32(s+4,~seq);
-    if(!flash_->write(sectorOffset(unsigned(next))+12,s,sizeof(s)))return false;
+    // Perhaps half a sequence: erase it before use, and take another sector meanwhile.
+    if(!flash_->write(sectorOffset(unsigned(next))+12,s,sizeof(s))){state_[next]=SectorState::Dirty;return false;}
     sequence_[next]=seq;state_[next]=SectorState::Used;active_=next;tail_=HEADER;return true;
   }
   Flash *flash_=nullptr;bool open_=false;
   uint32_t base_=0;unsigned sectors_=0;
   SectorState state_[MAX_SECTORS]={};uint32_t erases_[MAX_SECTORS]={},sequence_[MAX_SECTORS]={};
-  int active_=-1;uint32_t tail_=0;
+  int active_=-1;uint32_t tail_=0,lastSequence_=0;  // the last sequence any sector was given, or was to be
   Located newest_[TYPES]={};bool unverified_[TYPES]={};
 };

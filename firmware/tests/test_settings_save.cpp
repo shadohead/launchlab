@@ -21,5 +21,29 @@ int main() {
   save.wrote(SettingsSave::Bluetooth | SettingsSave::PassConfirmed);
   assert(!save.pending() && !save.failed());
   assert(SettingsSave::item(14) == SettingsSave::Bluetooth);
-  std::puts("PASS: Analysis and upstream save flags remain independent through retries");
+  // A write that never succeeds: an hour of it must not stop sampling every
+  // five seconds, nor keep the sensor awake. A new choice is tried at the
+  // usual pace, and success puts everything back.
+  SettingsSave stuck;
+  stuck.mark(SettingsSave::AnalysisResult);
+  unsigned tries = 0;
+  for (uint32_t now = 0; now < 3600000; now += 100)
+    if (stuck.due(now)) {
+      ++tries;
+      stuck.attempted(now);
+      stuck.wrote(0);
+      assert(stuck.failed() && stuck.pending() && stuck.blocksIdle() == (tries < 3));
+    }
+  std::printf("  a save that keeps failing: %u tries in an hour\n", tries);
+  assert(tries >= 12 && tries < 25);
+  assert(stuck.retryMs() == SettingsSave::LONGEST_RETRY_MS);
+  stuck.mark(SettingsSave::AnalysisResult);
+  assert(stuck.retryMs() == SettingsSave::LONGEST_RETRY_MS && !stuck.blocksIdle());
+  stuck.mark(SettingsSave::Brightness);
+  assert(stuck.blocksIdle() && stuck.retryMs() == SettingsSave::FAILED_RETRY_MS);
+  stuck.wrote(SettingsSave::Brightness);
+  assert(stuck.failed() && stuck.retryMs() == SettingsSave::FAILED_RETRY_MS);
+  stuck.wrote(SettingsSave::AnalysisResult);
+  assert(!stuck.pending() && !stuck.blocksIdle() && stuck.retryMs() == SettingsSave::RETRY_MS);
+  std::puts("PASS: Analysis and upstream save flags remain independent through retries, and a save that keeps failing backs off");
 }

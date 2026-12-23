@@ -36,20 +36,26 @@ PAGES = names(r'enum class Page:uint8_t \{(.*?)\};')
 SETTINGS = names(r'enum class Setting:uint8_t \{(.*?)\};')
 ORDER = [SETTINGS.index(n.replace('Setting::', '')) for n in names(r'ORDER\[ROWS\]=\{(.*?)\};')]
 COUNT = int(re.search(r'SETTING_COUNT=(\d+)[,;]', CONTROLS).group(1))
+PAGE_ROWS = int(re.search(r'PAGE_ROWS=(\d+);', CONTROLS).group(1))
 MENU_SETTINGS = scenarios.MENU_ROWS.index('Settings')  # Controls::SETTINGS_ROW
 
 
 class Unit:
-    """Controls::State's Main, Menu, Settings, Edit and About pages as the
-    USB buttons drive them (tapA, tapB, holdB), with the rows in `order` and
-    the Settings cursor left on `setting`."""
+    """Controls::State's Main, Menu, Settings, Edit, Device and History pages
+    as the USB buttons drive them (tapA, tapB, holdA, holdB), with the rows in
+    `order` and the Settings cursor left on `setting`."""
     def __init__(self, setting, order=ORDER):
         self.page, self.menu, self.setting, self.draft, self.saves = 'Main', 0, setting, 0, 0
         self.order = order
+        self.history = 0
 
     def next_row(self):
         rows = self.order + [COUNT]
         return rows[(rows.index(self.setting) + 1) % len(rows)]
+
+    def next_page(self):
+        rows = self.order + [COUNT]
+        return rows[(rows.index(self.setting) // PAGE_ROWS + 1) * PAGE_ROWS % len(rows)]
 
     def write(self, text):
         letter = text.strip()
@@ -65,15 +71,24 @@ class Unit:
         elif letter == 'a':
             if self.page == 'Menu' and self.menu == MENU_SETTINGS:
                 self.page = 'Settings'
+            elif self.page == 'Menu' and self.menu == scenarios.HISTORY_MENU_ROW:
+                self.page, self.history = 'History', 0
+            elif self.page == 'History':
+                self.history = (self.history + 1) % 3
             elif self.page == 'Settings':
                 name = SETTINGS[self.setting] if self.setting < COUNT else 'Back'
-                self.page = {'About': 'About', 'WipeAll': 'Wipe', 'Back': 'Menu'}.get(name, 'Edit')
+                self.page = {'About': 'Battery', 'Bluetooth': 'Bluetooth', 'WipeAll': 'Wipe', 'Back': 'Menu'}.get(name, 'Edit')
             elif self.page == 'Edit':
                 self.page, self.saves = 'Settings', self.saves + 1
-            elif self.page == 'About':
+            elif self.page == 'Battery':
                 self.page = 'Settings'
+        elif letter == 'o':
+            if self.page == 'Settings':
+                self.setting = self.next_page()
+            elif self.page == 'Edit':
+                self.draft = 1 - self.draft
         elif letter == 'b':
-            self.page = {'Edit': 'Settings', 'About': 'Settings', 'Settings': 'Menu', 'Menu': 'Main'}.get(self.page, self.page)
+            self.page = {'Edit': 'Settings', 'Battery': 'Settings', 'Settings': 'Menu', 'History': 'Menu', 'Menu': 'Main'}.get(self.page, self.page)
 
     def hil(self, command, expect=None, timeout=5):
         word, *args = command.split()
@@ -89,7 +104,8 @@ class Unit:
         raise AssertionError(f'unexpected !{command}')
 
     def status(self):
-        return {'UI_STATUS': {'page': str(PAGES.index(self.page)), 'setting': str(self.setting)},
+        return {'UI_STATUS': {'page': str(PAGES.index(self.page)), 'setting': str(self.setting),
+                              'draft': str(self.draft), 'history': str(self.history)},
                 'SETTINGS_SAVE_STATUS': {'saves': str(self.saves), 'pending': '0x000'}}
 
 
@@ -124,14 +140,15 @@ class SettingsWalk(unittest.TestCase):
 
     def test_rows_and_pages_follow_controls(self):
         self.assertEqual(scenarios.SETTINGS_ORDER, [str(row) for row in ORDER + [COUNT]])
+        self.assertEqual(scenarios.SETTINGS_PAGE_ROWS, PAGE_ROWS)
         self.assertEqual(scenarios.ABOUT_ROW, str(SETTINGS.index('About')))
         self.assertEqual(scenarios.BATTERY_ICON_ROW, str(SETTINGS.index('BatteryIcon')))
         # The Menu's rows, top to bottom, are the device's (Controls::MenuRow and ControlsUI::MENU).
         rows = names(r'enum MenuRow:uint8_t \{(.*?)\};')
-        self.assertEqual(rows, [r.upper().replace('STRING WEAR CHECK', 'WEAR').replace('MIC RPM', 'MIC').replace('DEVICE', 'BATTERY').replace(' ', '_') + '_ROW' for r in scenarios.MENU_ROWS])
+        self.assertEqual(rows, [r.upper().replace('STRING WEAR CHECK', 'WEAR').replace(' ', '_') + '_ROW' for r in scenarios.MENU_ROWS])
         labels = re.search(r'MENU\[\]=\{(.*?)\};', (FIRMWARE / 'LaunchLabMini/controls_ui.h').read_text()).group(1)
         self.assertEqual([l.strip().strip('"') for l in labels.split(',')], scenarios.MENU_ROWS)
-        for constant, page in (('ABOUT_PAGE', 'About'), ('SETTINGS_PAGE', 'Settings'), ('EDIT_PAGE', 'Edit'), ('BATTERY_PAGE', 'Battery'), ('MENU_PAGE', 'Menu')):
+        for constant, page in (('SETTINGS_PAGE', 'Settings'), ('HISTORY_PAGE', 'History'), ('EDIT_PAGE', 'Edit'), ('BATTERY_PAGE', 'Battery'), ('MENU_PAGE', 'Menu')):
             self.assertEqual(getattr(scenarios, constant), str(PAGES.index(page)), constant)
 
     def test_about_page_from_any_row(self):

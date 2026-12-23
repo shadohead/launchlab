@@ -12,7 +12,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
-from history_log_glue import glue
+from history_log_glue import glue, result_page
 
 parser = argparse.ArgumentParser()
 parser.add_argument('firmware', nargs='?', type=pathlib.Path,
@@ -53,11 +53,6 @@ def shutdown_flush():
     return source[enum:source.index('};', source.index('enum class ShutdownWhy')) + 2] + '\n' + body(source.index('static ShutdownFlush flushForShutdown('))
 
 
-def boot_from():
-    start = source.index('static struct {HistoryLog::Source history')
-    return source[start:source.index('} bootFrom;', start) + len('} bootFrom;')]
-
-
 prefix = r'''
 static bool saveAnalysisResult(){return true;}
 static bool calibrationWritable=true;
@@ -86,6 +81,8 @@ static bool calibrationNeedsSave(){return !calibrationWritable;}
 #include "training_setting.h"
 #include "shake_wake_setting.h"
 #include "battery_icon_setting.h"
+#include "compass_setting.h"
+static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;
 #include "min_rpm_setting.h"
 #include "display_orientation.h"
 #include "sensor_profile_setting.h"
@@ -96,10 +93,18 @@ static bool calibrationNeedsSave(){return !calibrationWritable;}
 #include "launch_feedback.h"
 #include "settings_save.h"
 #include "theme_store.h"
+#include "tournament_logo_setting.h"
 #include "device_backup.h"
 #include <cassert>
 #include <iostream>
+#include <new>
 #define LOOP_HELPER
+// The next `failNews` allocations that may fail do.
+static unsigned failNews=0;
+void *operator new(std::size_t n,const std::nothrow_t &) noexcept {if(failNews){--failNews;return nullptr;}return std::malloc(n);}
+void operator delete(void *p) noexcept {std::free(p);}
+void operator delete(void *p,std::size_t) noexcept {std::free(p);}
+void *operator new(std::size_t n){if(void *p=std::malloc(n))return p;std::abort();}
 using Action=StickS3Acquisition::Action;using Snapshot=StickS3Acquisition::Snapshot;using D=AnalogTachometer;
 static StickS3Acquisition acquisition;static std::array<uint16_t,4096> storage{};
 static ShutdownSaveGuard shutdownSaves;
@@ -141,7 +146,8 @@ static Controls::State controls;static SettingsSave settingsSave;
 static bool motionPending=false,settingsSaveError=false,restorePreview=false,displayFlipped=false,dirty=false,extPower=false,shakeToWake=ShakeWakeSetting::DEFAULT_ON,
   batteryIcon=BatteryIconSetting::DEFAULT_ON,bluetoothOn=BluetoothSetting::DEFAULT_ON,battlesOn=BattlesSetting::DEFAULT_ON;
 static uint8_t battleMatchTo=Battle::MATCH_SHORT;
-static Training::Progress trainingProgress;
+static Training::Progress trainingProgress;static Training::Setup savedTraining;
+[[maybe_unused]] static uint8_t trainingProgressWaits=0,trainingSetupWaits=0;
 static uint32_t passConfirmed=0;static constexpr const char *PASS_CONFIRMED_KEY="bp_confirmed";
 static bool saveError=false,wipeCheckpointHeld=false,orphanSeen=false;
 static uint8_t brightnessPercent=Brightness::DEFAULT_PERCENT;static uint32_t orphanSince=0;
@@ -161,16 +167,17 @@ static StickS3Level level;static StickS3Level::Reading drawnLevel;static uint64_
 static uint8_t backlightValue(){return (unsigned(brightnessPercent)*255+50)/100;}
 static void syncNavigation(){dirty=true;}
 // Custom theme requests (USB T): the real receiver and store; free NVS entries are set by the test.
-static ThemeStore themeStore;static DeviceBackup::LineReceiver<(Themes::Request::BYTES+2)/3*4> themeRx;
+static ThemeStore themeStore;static DeviceBackup::LineReceiver<TournamentLogo::CHARS> themeRx;
+static TournamentLogo::Record tournamentLogo;
 // Milestone requests (USB U): the real receiver, record and store.
 static Milestones::Config milestones;static MilestoneStore milestoneStore;
 static DeviceBackup::LineReceiver<(Milestones::Request::BYTES+2)/3*4> milestoneRx;
 // Effect set requests (USB U op 3): the same receiver, the real record and store.
 static EffectSet::Config effectSet;static AppearanceStore<EffectSet::Config> effectSetStore;
 static Appearance::Effect upcomingEffect=Appearance::Effect::Off;
-static unsigned freeEntries=158;static bool nvsAvailable(unsigned &available){available=freeEntries;return true;}
+static unsigned freeEntries=158,statsFails=0;static bool nvsAvailable(unsigned &available){if(statsFails){--statsFails;return false;}available=freeEntries;return true;}
 static void cancelSettingEdit(){if(controls.page==Controls::Page::Edit)controls.page=Controls::Page::Settings;}
-static void prepareMotion(const Snapshot&,bool=true){lastAcceptedAt=millis();}static void logLaunchMetrics(const Snapshot&){}
+static void prepareMotion(const Snapshot&,bool=true){lastAcceptedAt=millis();if(!historyPendingSince)historyPendingSince=lastAcceptedAt;}static void logLaunchMetrics(const Snapshot&){}
 // What the shared launch event handler (routeEvent) reads besides the above.
 static struct {void launch(uint32_t,bool,float,uint64_t,uint64_t){}}micListener;
 template<class E> static void followAnalysisLaunch(const E &e){micListener.launch(e.launches,e.valid,e.resultRpm,e.burstStartHostUs,e.burstEndHostUs);}  // Analysis closed
@@ -195,8 +202,7 @@ static void optical(unsigned us,int value=1000) {
 // One UI loop pass in loop()'s order for the save paths, then 5 ms of signal.
 static void pass(int value=1000) {
   Snapshot event;
-  while(acquisition.takeEvent(event))
-    if(practice.accept(event.launches,event.valid,event.resultRpm,millis())){lastAcceptedAt=millis();if(!historyPendingSince)historyPendingSince=lastAcceptedAt;}
+  while(acquisition.takeEvent(event))routeEvent(event,millis(),true);
   const uint32_t now=millis();Snapshot s=acquisition.snapshot();
   saveHistory(now,s);s=acquisition.snapshot();
   saveRivals(now,s);
@@ -218,8 +224,9 @@ static void boot() {
   assert(acquisition.initAdc());ownerPump=pump;acquisition.setRequestHook(quietImuForFlash);
   dropReplies=dropCommands=false;imuAcquisition={};controls={};settingsSave={};
   motionPending=settingsSaveError=restorePreview=displayFlipped=dirty=extPower=saveError=wipeCheckpointHeld=orphanSeen=false;shakeToWake=ShakeWakeSetting::DEFAULT_ON;
+  compassMode=BeyCompass::Mode::Right;
   batteryIcon=BatteryIconSetting::DEFAULT_ON;bluetoothOn=BluetoothSetting::DEFAULT_ON;battlesOn=BattlesSetting::DEFAULT_ON;battleMatchTo=Battle::MATCH_SHORT;minRpmSteps=MinRpm::DEFAULT_STEPS;
-  rivals={};loggedRivals=0;
+  rivals={};loggedRivals=0;trainingProgress={};savedTraining={};
   brightnessPercent=Brightness::DEFAULT_PERCENT;orphanSince=lastSaveTry=saveCount=saveErrors=maxSaveUs=lastAcceptedAt=historyPendingSince=0;
   inactivity={};launchFeedback={};practice={};appearance={};personalBests={};
   rpmEstimator=RpmEstimator::DEFAULT_MODE;sensorProfile=StickS3SensorProfile::DEFAULT_MODE;
@@ -268,6 +275,13 @@ static void shakeWakeSave() {
 }
 // Battery icon (0.20.8) the same way: Apply shows or hides the corner battery
 // at once and its own key follows in the next checkpoint.
+static void compassSave() {
+  boot();apply(unsigned(Controls::Setting::Compass),1);
+  assert(compassMode==BeyCompass::Mode::Left && SettingsSave::item(unsigned(Controls::Setting::Compass))==SettingsSave::Compass);
+  passes(1000);assert(!settingsSave.pending() && stored(CompassSetting::KEY)==1 && running());
+  apply(unsigned(Controls::Setting::Compass),2);passes(1000);
+  assert(!settingsSave.pending() && stored(CompassSetting::KEY)==2 && running());
+}
 static void batteryIconSave() {
   using S=Controls::Setting;
   boot();freeEntries=0;apply(unsigned(S::BatteryIcon),0);
@@ -390,6 +404,11 @@ static void startMarkSaves() {
   StartMarkReference::Image image;assert(prefs.getBytes("start_marks",image,sizeof(image))==sizeof(image));
   StartMarkReference::Reference back;assert(back.decode(image,sizeof(image)) && back.count==3 && back.floor(80)==400);
   assert(acquisition.request(Action::CheckpointEnd));
+  // Refused once at the next power-off: tried again there.
+  pulls({700});Preferences::failWrites=1;
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && !startMarksDirty && !Preferences::failWrites);
+  assert(prefs.getBytes("start_marks",image,sizeof(image))==sizeof(image) && back.decode(image,sizeof(image)) && back.count==4);
+  assert(acquisition.request(Action::CheckpointEnd));
   // A sensor profile change removes it, with the setting.
   apply(unsigned(Controls::Setting::Sensor),uint8_t(StickS3SensorProfile::Mode::Tcrt));
   assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && !prefs.isKey("start_marks"));
@@ -415,6 +434,41 @@ static void themeRequest(Themes::Request::Op op,uint8_t argument,const Palette::
 // A copy of `theme` renamed; the name stays NUL padded, as a valid slot requires.
 static Palette::Custom renamed(Palette::Custom theme,const char *name) {
   std::memset(theme.name,0,sizeof(theme.name));std::strcpy(theme.name,name);return theme;
+}
+static void logoRequests() {
+  using namespace TournamentLogo;
+  auto send=[](bool put,bool corrupt=false,uint8_t ink=128){
+    Record r;std::memcpy(r.data,"LLI1",4);r.data[4]=put;r.data[8]=put?ink:0;
+    uint32_t hash=2166136261u;
+    for(unsigned i=0;i<BYTES-4;++i)hash=(hash^r.data[i])*16777619u;
+    for(unsigned i=0;i<4;++i)r.data[BYTES-4+i]=uint8_t(hash>>(8*i));
+    if(corrupt)r.data[8]^=1;
+    std::string encoded;DeviceBackup::base64Lines(r.data,sizeof(r.data),96,[&](const char *line){encoded+=line;encoded+='\n';});
+    themeRx.start(millis());
+    for(char c:encoded+".\n")themeRx.feed(c,millis());
+    assert(themeRx.received()==400 && !themeRx.active());finishLogoRequest(snap());
+  };
+  boot();freeEntries=158;
+  tournamentMode=true;send(true);tournamentMode=false;
+  send(true,true);freeEntries=99;send(true);freeEntries=158;
+  imuAcquisition.veto=true;send(true);imuAcquisition.veto=false;
+  assert(!prefs.isKey(KEY) && !tournamentLogo.present() && !guardedWrites);
+  send(true);Record loaded;
+  assert(running() && tournamentLogo.present() && loaded.load(prefs) && loaded.data[8]==128);
+  send(false,true);assert(tournamentLogo.present() && loaded.load(prefs));
+  Preferences::failWrite=true;send(false);Preferences::failWrite=false;
+  assert(running() && tournamentLogo.present() && loaded.load(prefs));
+  send(false);assert(running() && !tournamentLogo.present() && !loaded.load(prefs) && !prefs.isKey(KEY));
+  // A logo NVS took that did not read back: reported failed, and the stick
+  // shows what the next start will load, not the logo before it.
+  send(true);Record before=tournamentLogo;
+  Preferences::failReadPrefix=std::string("launchlab-mini")+KEY;Preferences::failReads=1;
+  send(true,false,64);
+  assert(!Preferences::failReads);Preferences::failReadPrefix.clear();
+  assert(loaded.load(prefs) && loaded.data[8]==64 && before.data[8]==128);
+  if(std::memcmp(loaded.data,tournamentLogo.data,BYTES))std::cerr<<"after a failed readback the stick shows logo "<<unsigned(tournamentLogo.data[8])<<" and loads "<<unsigned(loaded.data[8])<<" at the next start\n";
+  assert(running() && !std::memcmp(loaded.data,tournamentLogo.data,BYTES));
+  std::cout<<"PASS: Tournament logo requests write inside a checkpoint only; a refused one leaves the logo, and what is shown is what storage holds\n";
 }
 static void themeRequests() {
   using Op=Themes::Request::Op;
@@ -791,6 +845,23 @@ static void historyLogSaves() {
   std::cout<<"PASS: with the history log open, a coalesced save writes the log only, the ADC sampling throughout (no checkpoint, no NVS); power-off writes the NVS mirror\n";
 }
 
+// A best is saved though the history beside it is refused, to the log and to NVS.
+static void bestBesideRefusedHistory() {
+  using Log=HistoryLog::Store<NorFlash>;
+  for(bool open:{true,false}) {
+    boot();spiffsFlash=NorFlash{};historyLog=Log{};if(open)assert(historyLog.open(spiffsFlash)==Log::Log::Open::Formatted);
+    loggedHistory=practice.generation();loggedBests=personalBests.generation();
+    pull();passes(1700);personalBests.observe(0,0,true,99100);assert(bestsUnsaved());
+    if(open)spiffsFlash.failWriteIn=1;else Preferences::failWrites=1;
+    while(!saveErrors)pass();
+    if(bestsUnsaved())std::cout<<"history refused by "<<(open?"the log":"NVS")<<": the new best was not saved either\n";
+    assert(historyUnsaved() && !bestsUnsaved() && saveError);
+    passes(HISTORY_SAVE_RETRY_MS+1000);assert(!historyUnsaved() && !saveError);
+  }
+  historyLog=Log{};
+  std::cout<<"PASS: a new best is saved though the history beside it is refused once, and history at the next try\n";
+}
+
 // The battle records are saved to the history log alone, in a pause
 // after the pull, with the ADC sampling throughout: no checkpoint, no IMU
 // quiet window, no NVS write. A write the log refuses is tried again later,
@@ -866,8 +937,130 @@ static void battleRecordSaves() {
    directWrites=true;assert(prefs.putBytes(TrainingSetting::KEY,later,sizeof(later))==sizeof(later));directWrites=false;
    Training::Progress read;read.setBase(5000);assert(!TrainingSetting::load(prefs,read) && !read.base);
    uint8_t kept[sizeof(later)];assert(prefs.getBytes(TrainingSetting::KEY,kept,sizeof(kept))==sizeof(kept) && !memcmp(kept,later,sizeof(later)));}
+  // A backup restore or a rollback leaves that record at 35 bytes under its own key:
+  // the player's setup is another record, which 0.22 does not know.
+  assert(std::strcmp(TrainingSetting::KEY,TrainingSetupSetting::KEY));
   std::cout<<"PASS: battle records go to the history log alone, in a pause after the pull with the ADC sampling throughout (no checkpoint, no NVS); "
              "a refused write is retried and never holds up power-off; with the log closed nothing is saved or waited for\n";
+}
+
+// Training's setup (1.0.0: the last drill, the player's targets): a record of
+// its own beside the 35 bytes 0.22 keeps, written in a checkpoint like every
+// setting, and with whatever else is being saved, so a power-off straight
+// from the armed page keeps it. With NVS nearly full it gives way to history.
+static void trainingSetupSaves() {
+  const auto length=[]{return prefs.getBytesLength(TrainingSetupSetting::KEY);};
+  const auto loaded=[]{Training::Setup read;read.last=9;assert(TrainingSetupSetting::load(prefs,read));return read;};
+  boot();assert(loaded()==Training::Setup{});  // never saved: the drills as they are
+  const auto &flat=Training::drill(1);
+  // Asked for (tickTraining, away from the page): saved in the next checkpoint, once.
+  controls.training.last=flat.id;controls.training.stepTilt(flat,false,true);settingsSave.mark(SettingsSave::TrainingSetup);
+  passes(1000);assert(!settingsSave.pending() && length()==Training::Setup::IMAGE_BYTES && loaded()==controls.training && loaded().moved(flat) && !trainingSetupChanged() && running());
+  assert(!prefs.isKey(TrainingSetting::KEY));  // 0.22's record is not touched by it
+  // With another setting's save.
+  controls.training.stepPower(flat,false);assert(trainingSetupChanged());apply(unsigned(Controls::Setting::ShakeWake),0);
+  passes(1000);assert(!settingsSave.pending() && loaded()==controls.training && !trainingSetupChanged());
+  // Powered off on the armed page, nothing else to save: kept.
+  controls.training.last=7;
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && loaded()==controls.training && loaded().last==7);
+  assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd) && running());
+  // Refused once at a power-off, which has no later try: tried again there.
+  controls.training.last=4;Preferences::failWrites=1;
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready);Preferences::failWrites=0;
+  if(loaded().last!=4)std::cout<<"one refused write at power-off lost the drill the player had open\n";
+  assert(loaded().last==4 && !settingsSave.pending() && acquisition.request(StickS3Acquisition::Action::CheckpointEnd) && running());
+  // Unchanged, no write at all: neither a loop's nor a power-off's.
+  {const unsigned writes=guardedWrites;passes(2000);
+   assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && guardedWrites==writes);assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd));}
+  // NVS did not say how much room it has: not saved, and not taken for saved.
+  controls.training.stepPower(flat,false);settingsSave.mark(SettingsSave::TrainingSetup);statsFails=3;passes(1000);
+  if(!statsFails && !settingsSave.pending() && !(loaded()==controls.training))std::cout<<"a target was dropped as NVS did not say how much room it has\n";
+  assert(!statsFails);passes(SettingsSave::FAILED_RETRY_MS+1000);assert(!settingsSave.pending() && loaded()==controls.training && !trainingSetupChanged() && running());
+  // One question NVS fails at a power-off, which has no later try: the room
+  // asked for once, and the record looked for once in an NVS with room to
+  // write it over but not to add it.
+  for(bool lookup:{false,true}) {
+    controls.training.last=uint8_t(lookup?5:6);
+    if(lookup){Preferences::lostPrefix=std::string("launchlab-mini")+TrainingSetupSetting::KEY;Preferences::lostLookups=1;
+      freeEntries=NvsBudget::blobEntries(PracticeHistory::IMAGE_BYTES)+NvsBudget::blobEntries(Training::Setup::IMAGE_BYTES);}
+    else statsFails=1;
+    assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready);statsFails=0;Preferences::lostLookups=0;freeEntries=158;
+    if(!(loaded()==controls.training))std::cout<<(lookup?"a failed lookup took the setup for a new record":"one unanswered question about the room")<<": the last drill was lost at power-off\n";
+    assert(loaded()==controls.training);assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
+  }
+  // No room beside history's own copy: refused, said, and never in the way of a power-off.
+  boot();controls.training.last=3;freeEntries=NvsBudget::blobEntries(PracticeHistory::IMAGE_BYTES)+NvsBudget::RESERVE_ENTRIES;
+  settingsSave.mark(SettingsSave::TrainingSetup);passes(1000);
+  assert(!settingsSave.pending() && !length() && controls.training.last==3 && running());
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && !length());assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
+  freeEntries=158;
+  // A later release's record: played from the defaults and kept until something is changed.
+  {uint8_t later[Training::Setup::IMAGE_BYTES]={};later[0]=Training::Setup::VERSION+1;
+   directWrites=true;assert(prefs.putBytes(TrainingSetupSetting::KEY,later,sizeof(later))==sizeof(later));directWrites=false;
+   Training::Setup read;read.last=5;assert(!TrainingSetupSetting::load(prefs,read) && read==Training::Setup{});
+   uint8_t kept[sizeof(later)];assert(prefs.getBytes(TrainingSetupSetting::KEY,kept,sizeof(kept))==sizeof(kept) && !memcmp(kept,later,sizeof(later)));}
+  std::cout<<"PASS: Training's setup saves in a checkpoint of its own or another setting's, survives a power-off from the armed page, is written only when it changed and gives way to history in a full NVS\n";
+}
+
+// Training's records there at boot but giving nothing when read (Preferences
+// answers 0 for every NVS error). One failed read is asked again. When they
+// all fail Training starts empty, and the first save reads the record again
+// before writing over it: what was played meanwhile joins it.
+static void trainingUnread() {
+  const auto &flat=Training::drill(1),&power=Training::drill(2);
+  Training::Progress stars;stars.setBase(9000);stars.finish(3,3);stars.finish(3,1);stars.finish(4,2);
+  Training::Setup targets;targets.last=2;targets.stepTilt(flat,false,true);targets.stepPower(power,false);
+  const std::string progressKey=std::string("launchlab-mini")+TrainingSetting::KEY,setupKey=std::string("launchlab-mini")+TrainingSetupSetting::KEY;
+  const auto turnOn=[&](unsigned failed) {
+    boot();prefs.begin("launchlab-mini",false);directWrites=true;
+    assert(TrainingSetting::save(prefs,stars) && TrainingSetupSetting::save(prefs,targets));directWrites=false;
+    for(const auto &key:{progressKey,setupKey}) {
+      Preferences::failReadPrefix=key;Preferences::failReads=key==progressKey || failed<2?failed:0;
+      if(failed>1)Preferences::zeroLengthKeys.insert(key);
+      if(key==progressKey)loadTrainingProgress();else loadTrainingSetup();
+      Preferences::failReads=0;Preferences::failReadPrefix.clear();
+    }
+  };
+  const auto play=[&]{trainingProgress.finish(3,1);trainingProgress.finish(5,1);controls.openDrill(Training::drillIndex(7));
+    settingsSave.mark(SettingsSave::Training|SettingsSave::TrainingSetup);};
+  const auto kept=[&](const char *what) {
+    Training::Progress p;Training::Setup s;assert(TrainingSetting::load(prefs,p) && TrainingSetupSetting::load(prefs,s));
+    if(p.stars(3)!=3 || p.base!=9000)std::cout<<what<<": the stars are "<<p.stars(3)<<" of 3, the power base "<<p.base<<" of 9000\n";
+    if(!s.moved(flat) || !s.moved(power))std::cout<<what<<": the targets the player chose are gone\n";
+    assert(p.stars(3)==3 && p.sets[3]==3 && p.stars(4)==2 && p.stars(5)==1 && p.base==9000 && p==trainingProgress);
+    assert(s.moved(flat) && s.moved(power) && s.last==7 && s==controls.training && !settingsSave.pending());
+  };
+  turnOn(1);play();passes(1000);kept("one failed read at boot");
+  // Every read at boot fails; by the first save NVS answers again.
+  turnOn(9);assert(trainingProgress==Training::Progress{} && controls.training==Training::Setup{});
+  Preferences::zeroLengthKeys.clear();play();passes(1000);kept("no read at boot");
+  // Still not at the first save: that one waits, at a power-off too, and nothing is written over the record.
+  turnOn(9);play();passes(1000);assert(settingsSave.pending() && running());
+  {const auto before=Preferences::data;assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && Preferences::data==before);
+   assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd));}
+  Preferences::zeroLengthKeys.clear();passes(SettingsSave::FAILED_RETRY_MS+1000);kept("no read at the first save");
+  // A record that never answers is damaged: what is played is saved in its place.
+  turnOn(9);play();
+  for(unsigned n=0;n<3;++n)passes(SettingsSave::FAILED_RETRY_MS+1000);
+  Preferences::zeroLengthKeys.clear();
+  {Training::Progress p;assert(TrainingSetting::load(prefs,p) && p.stars(5)==1 && !p.base);
+   Training::Setup s;assert(TrainingSetupSetting::load(prefs,s) && s.last==7 && !s.moved(flat));}
+  // What the player chose is theirs when it is what the drills come with, too:
+  // Full power opened, a target moved and put back, three launches a set.
+  turnOn(9);controls.openDrill(Training::drillIndex(7));controls.openDrill(0);
+  controls.training.stepTilt(flat,false,true);controls.training.stepTilt(flat,true,true);controls.training.stepLaunches(true);
+  Preferences::zeroLengthKeys.clear();settingsSave.mark(SettingsSave::TrainingSetup);passes(1000);
+  {Training::Setup s;assert(TrainingSetupSetting::load(prefs,s) && s==controls.training && !settingsSave.pending());
+   if(s.last)std::cout<<"Training opens on "<<Training::drill(Training::drillIndex(s.last)).name<<", not on Full power as the player left it\n";
+   if(s.moved(flat))std::cout<<"the target the player put back is moved again\n";
+   assert(s.last==0 && s.launches==3 && !s.moved(flat) && s.moved(power));}
+  // Full power opened and nothing else, over a setup that did not read: nothing asks for the save but the choice itself.
+  turnOn(9);assert(controls.training==Training::Setup{} && !trainingSetupChanged());
+  controls.openDrill(Training::drillIndex(7));controls.openDrill(0);
+  if(!trainingSetupChanged())std::cout<<"opening Full power, the only choice made, counts as none\n";
+  assert(trainingSetupChanged());Preferences::zeroLengthKeys.clear();settingsSave.mark(SettingsSave::Brightness);passes(1000);
+  {Training::Setup s;assert(TrainingSetupSetting::load(prefs,s) && !s.last && s.moved(flat) && s.moved(power) && s==controls.training && !trainingSetupChanged());}
+  std::cout<<"PASS: Training's stars, power base and targets that could not be read at boot are read again before a save, and joined by what was played meanwhile\n";
 }
 
 // With the history log open, NVS holds a copy of what the log holds. A copy
@@ -928,15 +1121,23 @@ static void historyLogNvsRefused() {
 // choice (pickLoggedBests, pickLoggedHistory).
 // NVS without a namespace (Preferences::spaces empty) is virgin: the log is
 // opened and its records disowned before any store opens one, as setup() does.
-static void restartKeepingStorage() {
+static void (*beforeBestsPick)()=nullptr,(*beforeHistoryPick)()=nullptr;  // a fault that starts once the log was scanned
+static const std::set<std::string> *beforeZero=nullptr;  // NVS keys that give nothing at this boot
+static unsigned beforeOpens=0;  // failed opens of Preferences::failOpenSpace at this boot
+static void restartKeepingStorage(bool writesAtBoot=false) {
   using Log=HistoryLog::Store<NorFlash>;
-  const auto nvs=Preferences::data;const auto spaces=Preferences::spaces;boot();Preferences::data=nvs;Preferences::spaces=spaces;
+  const auto nvs=Preferences::data;const auto spaces=Preferences::spaces;boot();directWrites=writesAtBoot;Preferences::data=nvs;Preferences::spaces=spaces;
   historyLog=Log{};assert(historyLog.open(spiffsFlash)==Log::Log::Open::Ready);
   disownLostNvs(Preferences::spaces.empty());
+  if(beforeZero)Preferences::zeroLengthKeys=*beforeZero;
+  Preferences::failOpens=beforeOpens;
   practice={};personalBests={};practiceStore=PracticeStore{};bestStore={};
   saveError=!practiceStore.begin(practice);
-  const bool bestsInNvs=bestStore.begin(personalBests,"ll-bests","best0","best1") && bestStore.present();
-  pickLoggedBests(bestsInNvs);pickLoggedHistory();
+  if(beforeBestsPick)beforeBestsPick();
+  loadBests();
+  if(beforeHistoryPick)beforeHistoryPick();
+  pickLoggedHistory();
+  directWrites=false;
 }
 // The Arduino core at boot after NO_FREE_PAGES or NEW_VERSION_FOUND: the whole partition erased.
 static void coreErase(){Preferences::data.clear();Preferences::spaces.clear();}
@@ -970,16 +1171,16 @@ static void historyLogNvsErased() {
   // Rolled back, a newer pull there is NVS's: it wins on the upgrade, as before.
   {const auto nvs=Preferences::data;PracticeHistory older=practice;assert(older.accept(77,true,8800,clockUs/1000));
    PracticeStore other;PracticeHistory read;directWrites=true;assert(other.begin(read) && other.save(older));directWrites=false;
-   restartKeepingStorage();assert(bootFrom.history==Source::Nvs && practice.size()==records+1);
+   restartKeepingStorage();assert(bootFrom.history.from==Source::Nvs && practice.size()==records+1);
    Preferences::data=nvs;}
   // Rolled back, Wipe all there, upgraded again: nothing comes back.
   eraseSpace("ll-practice");eraseSpace("ll-bests");
   restartKeepingStorage();
   if(practice.size())std::cout<<"wiped history resurrected: "<<practice.size()<<" records after Wipe all on the older firmware\n";
-  assert(bootFrom.history==Source::None && bootFrom.bests==Source::None && practice.size()==0 && personalBests.rpm[0]==0);
+  assert(bootFrom.history.from==Source::None && bootFrom.bests.from==Source::None && practice.size()==0 && personalBests.rpm[0]==0);
   // The empty records went over the wiped ones: the next boot loads nothing either.
   restartKeepingStorage();
-  assert(bootFrom.history==Source::Log && bootFrom.bests==Source::Log && practice.size()==0 && personalBests.rpm[0]==0);
+  assert(bootFrom.history.from==Source::Log && bootFrom.bests.from==Source::Log && practice.size()==0 && personalBests.rpm[0]==0);
   // NVS refuses the copies from the start (full): the log, saying NVS holds none, still loads.
   boot();spiffsFlash=NorFlash{};historyLog=Log{};assert(historyLog.open(spiffsFlash)==Log::Log::Open::Formatted);
   loggedHistory=practice.generation();loggedBests=personalBests.generation();
@@ -987,7 +1188,7 @@ static void historyLogNvsErased() {
   Preferences::failWrite=true;assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready);Preferences::failWrite=false;
   assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
   restartKeepingStorage();
-  assert(bootFrom.history==Source::Log && bootFrom.bests==Source::Log && practice.size()==1 && personalBests.rpm[0]>=9200);
+  assert(bootFrom.history.from==Source::Log && bootFrom.bests.from==Source::Log && practice.size()==1 && personalBests.rpm[0]>=9200);
   // An older copy in NVS and the next refused: NVS still at the mirrored generation, the log loads.
   assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready);  // NVS takes it now
   assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
@@ -995,7 +1196,7 @@ static void historyLogNvsErased() {
   Preferences::failWrite=true;assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready);Preferences::failWrite=false;
   assert(acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
   restartKeepingStorage();
-  assert(bootFrom.history==Source::Log && practice.size()==2 && personalBests.rpm[0]>=9300);
+  assert(bootFrom.history.from==Source::Log && practice.size()==2 && personalBests.rpm[0]>=9300);
   // A store holding no NVS copy says generation 0 (the log's NOT_MIRRORED), and a real first one is never 0.
   {PracticeStore p;PracticeHistory h;Appearance::Bests b;AppearanceStore<Appearance::Bests> bs;coreErase();
    assert(p.begin(h) && !p.found() && p.savedGeneration()==HistoryLog::NOT_MIRRORED);
@@ -1025,18 +1226,297 @@ static void historyLogNvsLost() {
   coreErase();
   restartKeepingStorage();
   if(practice.size()!=records)std::cout<<"history lost with NVS: "<<practice.size()<<" of "<<records<<" records after the core erased NVS\n";
-  assert(bootFrom.nvsLost && bootFrom.history==Source::Log && bootFrom.bests==Source::Log && practice.size()==records && personalBests.rpm[0]>=9400);
+  assert(bootFrom.nvsLost && bootFrom.history.from==Source::Log && bootFrom.bests.from==Source::Log && practice.size()==records && personalBests.rpm[0]>=9400);
   // The next boot (NVS no longer virgin, still without the copies) loads them too: they say NOT_MIRRORED now.
   restartKeepingStorage();
-  assert(!bootFrom.nvsLost && bootFrom.history==Source::Log && practice.size()==records && personalBests.rpm[0]>=9400);
+  assert(!bootFrom.nvsLost && bootFrom.history.from==Source::Log && practice.size()==records && personalBests.rpm[0]>=9400);
   // Power-off gives NVS its copies again, logged at once; an old firmware's Wipe all after that is noticed again.
   assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
   eraseSpace("ll-practice");eraseSpace("ll-bests");
   restartKeepingStorage();
-  assert(bootFrom.history==Source::None && bootFrom.bests==Source::None && practice.size()==0);
+  assert(bootFrom.history.from==Source::None && bootFrom.bests.from==Source::None && practice.size()==0);
   historyLog=Log{};
   std::cout<<"PASS: NVS erased whole by the core at boot (no namespace left) loads history and bests from the log, that boot and after; "
              "an old firmware's Wipe all, which leaves its namespaces, still loads none\n";
+}
+
+static void powerOff() {
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::SideKey)==ShutdownFlush::Ready && acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
+}
+// The log opened blank, two sessions with a power-off after each (one in each
+// NVS slot), then a third that only the log holds.
+static void threeSessions() {
+  using Log=HistoryLog::Store<NorFlash>;
+  boot();spiffsFlash=NorFlash{};historyLog=Log{};assert(historyLog.open(spiffsFlash)==Log::Log::Open::Formatted);
+  loggedHistory=practice.generation();loggedBests=personalBests.generation();
+  loggedSession(9100);powerOff();loggedSession(9200);powerOff();loggedSession(9300);
+  assert(practice.size()==3 && personalBests.rpm[0]>=9300 && prefs.isKey("bright_pct")==false);
+}
+static bool holds(const char *when,unsigned pulls,float best) {
+  if(practice.size()==pulls && personalBests.rpm[0]>=best)return true;
+  std::cout<<when<<": "<<practice.size()<<" of "<<pulls<<" pulls, best "<<personalBests.rpm[0]<<" of "<<best<<"\n";return false;
+}
+// NVS does not answer for a slot at boot, once or for the whole boot. The slot
+// it does read is an older copy than the log's mirror stamp, not an older
+// firmware's newer one: the log loads, and what is saved on that boot is still
+// the newest at the next, when the slot reads again.
+static void historyNvsUnread() {
+  using HistoryLog::Source;
+  threeSessions();
+  const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  for(const std::string record:{"ll-practicehistory0","ll-practicehistory1","ll-practicehistory","ll-bestsbest0","ll-bestsbest1","ll-bestsbest"})
+    for(unsigned fails:{1u,1000u})for(bool empties:{false,true}) {
+      const auto restart=[&]{Preferences::failReadPrefix=record;Preferences::failReads=fails;restartKeepingStorage();Preferences::failReads=0;};
+      const std::string when="NVS "+record+" unread "+(fails==1?"once":"all boot");
+      directWrites=true;for(const char *space:{"ll-practice","ll-bests"})prefs.begin(space,false);prefs.begin("launchlab-mini",false);
+      Preferences::data=nvs;spiffsFlash=flash;directWrites=false;
+      restart();assert(holds(when.c_str(),3,9300));
+      if(empties)passes(HISTORY_COALESCE_MS+1000);  // idle only: nothing older may go over the log's
+      else loggedSession(9400);
+      const unsigned pulls=empties?3:4;const float best=empties?9300:9400;
+      restartKeepingStorage();assert(holds((when+", the next boot").c_str(),pulls,best));
+      powerOff();restartKeepingStorage();assert(holds((when+", after a power-off").c_str(),pulls,best));
+    }
+  // An older firmware's pull after a rollback is newer than the stamp: NVS, though the slot beside it does not read.
+  Preferences::data=nvs;spiffsFlash=flash;
+  {PracticeStore other;PracticeHistory older;directWrites=true;assert(other.begin(older) && older.size()==2 && older.accept(77,true,8800,1000) && other.save(older));directWrites=false;}
+  Preferences::failReadPrefix="ll-practicehistory0";Preferences::failReads=1000;restartKeepingStorage();Preferences::failReads=0;
+  assert(bootFrom.history.from==Source::Nvs && practice.size()==3 && practice.recent()->rpm==8800);
+  Preferences::failReadPrefix.clear();historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: an NVS slot that does not read at boot, once or all boot, never puts its older neighbour's history or bests over the log's\n";
+}
+
+// NVS erased by the core, and the flash refuses the writes that say so: the
+// records load all the same, nothing empty goes over them, and the next boot
+// has them too, whether power goes at once, after an idle save or at a power-off.
+static void historyDisownRefused() {
+  threeSessions();const auto flash=spiffsFlash;
+  for(unsigned fails:{1u,1000u})for(unsigned then:{0u,1u,2u}) {
+    spiffsFlash=flash;coreErase();
+    spiffsFlash.failWrites=fails;restartKeepingStorage(true);
+    assert(bootFrom.nvsLost && holds("NVS erased, the log refusing a write",3,9300));
+    if(then==2)powerOff();  // the log still refusing: NVS holds the copies
+    spiffsFlash.failWrites=0;
+    if(then==1){passes(HISTORY_COALESCE_MS+1000);assert(!historyUnsaved() && !bestsUnsaved());}
+    restartKeepingStorage();assert(!bootFrom.nvsLost && holds("NVS erased, the log refusing a write, the next boot",3,9300));
+  }
+  historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: NVS erased by the core while the log refuses writes: its history and bests load, that boot and the next\n";
+}
+
+// The log's history is there (the scan read it) but does not load: no memory,
+// or the flash stops answering. NVS's older copy shows meanwhile; nothing is
+// saved over the log's until it loads, and pulls taken meanwhile go after it.
+static void historyLogUnread() {
+  threeSessions();const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  const auto again=[&](void (*fault)()){Preferences::data=nvs;spiffsFlash=flash;beforeHistoryPick=fault;restartKeepingStorage();beforeHistoryPick=nullptr;};
+  const auto rpms=[]{std::vector<float> v;for(unsigned i=0;i<practice.size();++i)v.push_back(practice.recent(i)->rpm);return v;};
+  // No memory for it, once.
+  again([]{failNews=1;});failNews=0;passes(HISTORY_COALESCE_MS+1000);
+  assert(holds("no memory to load the log's history",3,9300));
+  restartKeepingStorage();assert(holds("no memory to load the log's history, the next boot",3,9300));
+  // The flash not answering, then again: loaded at the next idle moment.
+  again([]{spiffsFlash.failReads=1000;});assert(practice.size()==2);
+  spiffsFlash.failReads=0;passes(HISTORY_COALESCE_MS+1000);assert(holds("the log's history unread at boot",3,9300));
+  restartKeepingStorage();assert(holds("the log's history unread at boot, the next boot",3,9300));
+  // With pulls before it answers: the log's three, then these two, in a session of their own.
+  again([]{spiffsFlash.failReads=1000;});
+  pull();passes(1700);pull();passes(1700);assert(practice.size()==4);const auto taken=rpms();
+  spiffsFlash.failReads=0;passes(HISTORY_COALESCE_MS+1000);assert(holds("pulls while the log's history was unread",5,9300));
+  {const auto all=rpms();assert(all[0]==taken[0] && all[1]==taken[1] && practice.recent()->number==5);
+   assert(practice.session()->count==2 && practice.session(1)->count==3);}
+  pull();passes(1700);assert(practice.size()==6);passes(HISTORY_COALESCE_MS+1000);
+  restartKeepingStorage();assert(holds("pulls while the log's history was unread, the next boot",6,9300));
+  // Never answering: a power-off is held back as for any refused save, then goes ahead; NVS keeps the
+  // copy the log's stamp names, so the next boot still loads the log's.
+  again([]{spiffsFlash.failReads=100000;});shutdownSaves={};
+  powerOff();  // nothing new: nothing to wait for
+  pull();passes(1700);
+  for(unsigned n=1;n<ShutdownSaveGuard::LIMIT;++n)assert(flushForShutdown(millis(),snap(),ShutdownWhy::Sleep)==ShutdownFlush::SaveFailed);
+  assert(flushForShutdown(millis(),snap(),ShutdownWhy::Sleep)==ShutdownFlush::Ready && acquisition.request(StickS3Acquisition::Action::CheckpointEnd));
+  spiffsFlash.failReads=0;shutdownSaves={};
+  restartKeepingStorage();assert(holds("the log's history unread to the end, the next boot",3,9300));
+  historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: a history in the log that does not load at boot is never saved over; it loads at the next idle moment, before the pulls taken meanwhile\n";
+}
+
+// NVS looks as if it held nothing for a while: lookups that fail say so. That
+// is no Wipe all: the log's records stay, and so do Training's.
+static void nvsLookupsFail() {
+  using HistoryLog::Source;
+  threeSessions();const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  for(const char *space:{"ll-practice","ll-bests"})for(bool allBoot:{false,true}) {
+    boot();Preferences::data=nvs;spiffsFlash=flash;
+    Preferences::lostPrefix=space;Preferences::lostLookups=100000;restartKeepingStorage(true);
+    if(!allBoot)Preferences::lostLookups=0;
+    const std::string when=std::string(space)+" lookups failing "+(allBoot?"all boot":"at boot");
+    assert(holds(when.c_str(),3,9300));
+    loggedSession(9400);powerOff();Preferences::lostLookups=0;
+    restartKeepingStorage();assert(holds((when+", the next boot").c_str(),4,9400));
+  }
+  // The same boot after a Wipe all on an older firmware loads none, as before.
+  Preferences::data=nvs;spiffsFlash=flash;eraseSpace("ll-practice");eraseSpace("ll-bests");
+  restartKeepingStorage();assert(bootFrom.history.from==Source::None && bootFrom.bests.from==Source::None && !practice.size());
+  historyLog=HistoryLog::Store<NorFlash>{};
+  // Training's stars and targets, looked up in vain at boot.
+  boot();directWrites=true;
+  const auto &flat=Training::drill(1);Training::Progress stars;stars.setBase(9000);stars.finish(3,3);Training::Setup targets;targets.stepTilt(flat,false,true);
+  assert(TrainingSetting::save(prefs,stars) && TrainingSetupSetting::save(prefs,targets));directWrites=false;
+  Preferences::lostPrefix="launchlab-minitraining";Preferences::lostLookups=100000;loadTrainingProgress();loadTrainingSetup();Preferences::lostLookups=0;
+  trainingProgress.finish(5,1);controls.openDrill(Training::drillIndex(7));settingsSave.mark(SettingsSave::Training|SettingsSave::TrainingSetup);passes(1000);
+  {Training::Progress p;Training::Setup s;assert(TrainingSetting::load(prefs,p) && TrainingSetupSetting::load(prefs,s) && !settingsSave.pending());
+   if(p.stars(3)!=3 || !s.moved(flat))std::cout<<"Training lookups failing at boot: "<<p.stars(3)<<" of 3 stars, targets "<<(s.moved(flat)?"kept":"gone")<<"\n";
+   assert(p.stars(3)==3 && p.base==9000 && p.stars(5)==1 && s.moved(flat) && s.last==7);}
+  std::cout<<"PASS: NVS lookups that fail at boot are not taken for a wipe: history, bests, stars and targets stay\n";
+}
+
+// The last pull before a quick power-off is in NVS alone. Its slot does not
+// read at boot: it is asked again before the next pull gets its number, and
+// before anything is saved, so neither goes over the other.
+static void takePull(){const uint32_t before=practice.generation();pull();while(practice.generation()==before)pass();}  // as it is numbered, before anything else runs
+static void lastPullNvsUnread() {
+  threeSessions();
+  pull();passes(1700);assert(personalBests.observe(0,0,true,99400) && practice.size()==4);const float last=practice.recent()->rpm;
+  powerOff();const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  for(const char *slot:{"0","1"})for(bool closed:{false,true})for(unsigned then:{0u,1u,2u}) {
+    const std::string when=std::string("the last pull's NVS slot ")+slot+(closed?" unread, no log":" unread")+(then==0?", then a pull":then==1?", then idle":", then a power-off");
+    boot();Preferences::data=nvs;spiffsFlash=flash;
+    // One slot of each record, for as long as the boot lasts.
+    for(const char *key:{"ll-practicehistory","ll-bestsbest"})Preferences::zeroLengthKeys.insert(std::string(key)+slot);
+    if(closed){practice={};personalBests={};practiceStore=PracticeStore{};bestStore={};practiceStore.begin(practice);loadBests();pickLoggedHistory();}
+    else {const auto zero=Preferences::zeroLengthKeys;beforeZero=&zero;restartKeepingStorage();beforeZero=nullptr;}
+    Preferences::zeroLengthKeys.clear();
+    if(then==0) {
+      takePull();
+      if(practice.recent()->number!=5)std::cout<<when<<": the pull is number "<<practice.recent()->number<<" of 5\n";
+      assert(practice.recent()->number==5 && practice.recent(1)->rpm==last);passes(1700);
+    }
+    else if(then==1){personalBests.observe(1,1,true,5000);passes(HISTORY_COALESCE_MS+1000);}
+    powerOff();
+    if(closed){practice={};personalBests={};practiceStore=PracticeStore{};bestStore={};assert(practiceStore.begin(practice));loadBests();}
+    else restartKeepingStorage();
+    assert(holds(when.c_str(),then?4:5,99400));
+  }
+  historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: the last pull and best before a quick power-off, in an NVS slot that does not read at boot, are there before the next pull is numbered and after it is saved\n";
+}
+
+// NVS does not open one of the namespaces at boot, for a try or for all of
+// setup: what it holds alone is there before the next pull is numbered.
+static void storeDoesNotOpen() {
+  threeSessions();
+  pull();passes(1700);assert(personalBests.observe(0,0,true,99400) && practice.size()==4);const float last=practice.recent()->rpm;
+  powerOff();const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  for(const char *space:{"ll-practice","ll-bests"})for(unsigned fails:{1u,1000u}) {
+    const std::string when=std::string(space)+" not opening "+(fails==1?"once":"at boot");
+    boot();Preferences::data=nvs;spiffsFlash=flash;
+    Preferences::failOpenSpace=space;beforeOpens=fails;restartKeepingStorage();beforeOpens=0;
+    // A single failure is nothing the player sees.
+    assert(fails>1 || holds(when.c_str(),4,99400));
+    Preferences::failOpens=0;takePull();
+    if(practice.recent()->number!=5)std::cout<<when<<": the pull is number "<<practice.recent()->number<<" of 5\n";
+    assert(practice.recent()->number==5 && practice.recent(1)->rpm==last && personalBests.rpm[0]==99400);
+    passes(1700);powerOff();restartKeepingStorage();assert(holds((when+", the next boot").c_str(),5,99400));
+  }
+  historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: an NVS namespace that does not open at boot is opened again before the next pull is numbered\n";
+}
+
+// Wipe all on an older firmware, and NVS does not say at once that it is
+// empty: what loads meanwhile goes again, but not the pulls taken since.
+static void wipeConfirmedLate() {
+  using HistoryLog::Source;
+  threeSessions();powerOff();const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  const auto wiped=[&](unsigned fails) {
+    boot();Preferences::data=nvs;spiffsFlash=flash;eraseSpace("ll-practice");eraseSpace("ll-bests");
+    Preferences::failCounts=fails;restartKeepingStorage();Preferences::failCounts=0;
+  };
+  const auto gone=[](const char *when,unsigned pulls,float best) {
+    if(practice.size()!=pulls || personalBests.rpm[0]!=best)std::cout<<when<<": "<<practice.size()<<" pulls and a best of "<<personalBests.rpm[0]<<" after a Wipe all\n";
+    assert(practice.size()==pulls && personalBests.rpm[0]==best);
+  };
+  wiped(1);gone("one count that fails",0,0);restartKeepingStorage();gone("one count that fails, the next boot",0,0);
+  for(unsigned pulls:{0u,1u}) {
+    wiped(1000);assert(bootFrom.history.from==Source::Log && practice.size()==3);
+    // One before NVS answers, one that asks it.
+    if(pulls) {
+      Preferences::failCounts=1000;pull();passes(1700);personalBests.observe(1,1,true,8000);assert(practice.size()==4 && personalBests.rpm[3]==8000);
+      Preferences::failCounts=0;pull();passes(1700);
+    }
+    else assert(resolveUnread());
+    const unsigned all=pulls?2:0;const float set=pulls?8000:0;
+    gone("the wipe confirmed later",all,0);assert(personalBests.rpm[3]==set && (!pulls || practice.recent()->number==2));
+    restartKeepingStorage();gone("the wipe confirmed later, the next boot",pulls,0);  // power lost before a save: the log had the first
+    if(pulls)continue;
+    takePull();powerOff();restartKeepingStorage();gone("a pull after it",1,0);
+  }
+  wiped(1000);Preferences::failCounts=1000;takePull();Preferences::failCounts=0;powerOff();
+  gone("the wipe confirmed at a power-off",1,0);restartKeepingStorage();gone("the wipe confirmed at a power-off, the next boot",1,0);
+  historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: a Wipe all on an older firmware that NVS confirms only later still leaves nothing but the pulls since\n";
+}
+
+// The power log at boot: a lookup or a read NVS fails once does not put the
+// history log's older copy over its newer one, and a copy it cannot read is kept.
+static void powerLogAtBoot() {
+  using Log=HistoryLog::Store<NorFlash>;using HistoryLog::Source;
+  boot();spiffsFlash=NorFlash{};historyLog=Log{};assert(historyLog.open(spiffsFlash)==Log::Log::Open::Formatted);
+  PowerDiagnostics::Image older,newer;PowerDiagnostics::fresh(older);older.boots=3;older.checksum=PowerDiagnostics::hash(older);newer=older;
+  PowerDiagnostics::append(newer,PowerDiagnostics::Sample,3700,0,100,240);
+  assert(historyLog.savePower(older,older.checksum));
+  directWrites=true;powerPrefs.begin("ll-power",false);assert(powerPrefs.putBytes("log",&newer,sizeof(newer))==sizeof(newer));directWrites=false;
+  const auto start=[&](const char *what) {
+    powerLogReady=false;powerMirror=0;powerPrefs=Preferences{};loadPowerLog();
+    Preferences::lostLookups=Preferences::failReads=0;Preferences::failReadPrefix.clear();
+    if(powerLog.checksum!=newer.checksum)std::cout<<what<<": the older power log is used, and would be written over the newer one\n";
+    assert(powerLogReady && powerLog.checksum==newer.checksum && powerMirror==newer.checksum && bootFrom.power==Source::Nvs);
+  };
+  start("no fault");
+  for(unsigned n:{1u,2u}){Preferences::lostPrefix="ll-powerlog";Preferences::lostLookups=n;start("a lookup that fails");}
+  Preferences::failReadPrefix="ll-powerlog";Preferences::failReads=1;start("a read that fails");
+  // Never readable: the log's shows, and nothing is written over NVS's.
+  Preferences::zeroLengthKeys.insert("ll-powerlog");powerPrefs=Preferences{};powerMirror=0;loadPowerLog();
+  assert(!powerLogReady && powerLog.checksum==older.checksum && bootFrom.power==Source::Log);
+  Preferences::zeroLengthKeys.clear();
+  // None in NVS, and it says so: the log's is used and NVS may be written.
+  Preferences::data.erase("ll-powerlog");assert(historyLog.savePower(older,HistoryLog::NOT_MIRRORED));
+  powerPrefs=Preferences{};powerMirror=0;loadPowerLog();assert(powerLogReady && powerLog.checksum==older.checksum && bootFrom.power==Source::Log);
+  historyLog=Log{};
+  std::cout<<"PASS: the power log NVS holds is read again before the history log's older copy is used\n";
+}
+
+// The log's bests are there and do not load at boot: NVS's older ones show,
+// and never go over them.
+static void bestsLogUnread() {
+  threeSessions();const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  for(unsigned then:{0u,1u,2u}) {
+    Preferences::data=nvs;spiffsFlash=flash;
+    beforeBestsPick=[]{spiffsFlash.failReads=3;};restartKeepingStorage();beforeBestsPick=nullptr;
+    assert(practice.size()==3 && personalBests.rpm[0]<9300);
+    if(then==1)personalBests.observe(1,1,true,99000);  // set meanwhile, by another sensor and method
+    if(then==2)powerOff();else passes(HISTORY_COALESCE_MS+1000);
+    restartKeepingStorage();assert(holds("the log's bests unread at boot",3,9300));
+    assert(then!=1 || personalBests.rpm[3]==99000);
+  }
+  historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: bests in the log that do not load at boot are never saved over by the older ones in NVS\n";
+}
+
+// The log's history unread at boot, the flash answering soon after.
+static void historyLogAnswersLate() {
+  threeSessions();const auto nvs=Preferences::data;const auto flash=spiffsFlash;
+  const auto again=[&]{Preferences::data=nvs;spiffsFlash=flash;beforeHistoryPick=[]{spiffsFlash.failReads=1000;};restartKeepingStorage();beforeHistoryPick=nullptr;assert(practice.size()==2);};
+  // By the first pull: that pull is told its own number, not the one a saved pull has.
+  again();spiffsFlash.failReads=0;takePull();
+  if(practice.recent()->number!=4)std::cout<<"the log's history unread at boot: the next pull is told number "<<practice.recent()->number<<", the log has 3\n";
+  assert(practice.recent()->number==4);
+  // By a power-off right after a pull: the copy an older firmware reads is written too.
+  again();pull();passes(1700);spiffsFlash.failReads=0;powerOff();
+  {PracticeStore older;PracticeHistory read;assert(older.begin(read));
+   if(read.size()!=4)std::cout<<"the log's history read again at power-off: NVS holds "<<read.size()<<" of 4 pulls\n";
+   assert(read.size()==4 && !practiceStore.pending(practice));}
+  historyLog=HistoryLog::Store<NorFlash>{};
+  std::cout<<"PASS: a history the log gives again after boot is there before the next pull is numbered, and in NVS after a power-off\n";
 }
 
 static void sensorFaultHistory() {
@@ -1054,19 +1534,33 @@ static void sensorFaultHistory() {
 
 main = r'''
 int main() {
-  freshEdgeAtApply();imuVeto();shakeWakeSave();batteryIconSave();minRpmSave();applyDuringPull();lostReplies();usbDeviceSettings();shutdownFlush();startMarkSaves();themeRequests();milestoneRequests();milestoneImport();effectSetRequests();nvsReserve();historyLogSaves();battleRecordSaves();historyLogNvsRefused();historyLogNvsErased();historyLogNvsLost();sensorFaultHistory();
+  trainingSetupSaves();
+  freshEdgeAtApply();imuVeto();shakeWakeSave();compassSave();batteryIconSave();minRpmSave();applyDuringPull();lostReplies();usbDeviceSettings();shutdownFlush();startMarkSaves();logoRequests();themeRequests();milestoneRequests();milestoneImport();effectSetRequests();nvsReserve();historyLogSaves();bestBesideRefusedHistory();battleRecordSaves();historyLogNvsRefused();historyLogNvsErased();historyLogNvsLost();historyNvsUnread();historyDisownRefused();historyLogUnread();nvsLookupsFail();lastPullNvsUnread();storeDoesNotOpen();wipeConfirmedLate();powerLogAtBoot();bestsLogUnread();historyLogAnswersLate();trainingUnread();sensorFaultHistory();
 }
 '''
 
+def setup_lines(name, start, end):
+    """setup()'s own lines that load a record, as a function."""
+    begin = source.rindex('\n', 0, source.index(start)) + 1
+    return f'static void {name}(){{\n' + source[begin:source.index(end, begin) + len(end)] + '\n}'
+
+
 functions = '\n'.join([
+    'static Preferences powerPrefs;static PowerDiagnostics::Image powerLog;static bool powerLogReady=false;',
+    setup_lines('loadTrainingProgress', '  if(!TrainingSetting::load(', '\n'),
+    setup_lines('loadTrainingSetup', '  if(!TrainingSetupSetting::load(', 'savedTraining=controls.training;'),
     # The start-mark reference: real, so its NVS writes meet the same checkpoint rule.
     statement('static StartMarkReference::Reference startMarks;'), statement('static bool startMarksDirty=false;'),
+    function('optionalRoom', 'NvsBudget::Room'),
     statement('static constexpr const char *START_MARKS_KEY='), function('noteStartMark'), function('saveStartMarks'),
-    function('quietImuForFlash', 'bool'), function('previewSetting'), function('writeSettings'),
+    function('quietImuForFlash', 'bool'), function('previewSetting'),
+    function('trainingSetupChanged', 'bool'), function('saveTrainingSetup', 'bool'), function('writeSettings'),
     function('saveSettings'), function('applySetting', 'bool'), function('commitSetting'), function('saveHistory'),
     function('saveRivals'),
-    function('releaseOrphanCheckpoint'), function('logWearPull'), function('routeEvent', 'bool'), shutdown_flush(), boot_from(), function('disownLostNvs'), function('pickLoggedBests'), function('pickLoggedHistory'),
-    function('themeReply'), function('themesChanged'), function('selectTheme'), function('finishThemeRequest'),
+    function('releaseOrphanCheckpoint'), function('logWearPull'), result_page(source)+function('routeEvent', 'bool'), shutdown_flush(), function('disownLostNvs'), function('pickLoggedBests'), function('pickLoggedHistory'), function('resolveUnread', 'bool'),
+    setup_lines('loadBests', 'bestStore.begin(personalBests,', '  pickLoggedBests();'),
+    function('pickLoggedPower'), function('loadPowerLog'),
+    function('themeReply'), function('themesChanged'), function('selectTheme'), function('finishThemeRequest'), function('finishLogoRequest'),
     function('milestoneReply'), function('*milestoneStoreName', 'const char'),
     function('finishMilestoneRequest'),
     function('*effectSetStoreName', 'const char'), statement('static constexpr unsigned EFFECT_SET_NEEDED_ENTRIES'),
@@ -1079,7 +1573,7 @@ with tempfile.TemporaryDirectory(prefix='launchlab-save-paths-') as temp:
     build = pathlib.Path(temp)
     cpp = build / 'save_paths.cpp'
     exe = build / 'save_paths'
-    cpp.write_text(prefix + glue(source) + functions + tests + main)
+    cpp.write_text(prefix + glue(source, boot_pick=True) + functions + tests + main)
     here = pathlib.Path(__file__).resolve().parent
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-g', '-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer', '-I' + str(here / 'fakes/acquisition_host'), '-I' + str(here / 'fakes'),

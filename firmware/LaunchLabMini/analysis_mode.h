@@ -54,11 +54,12 @@ public:
   bool hasManualStop() const { return stopReason_ == StopReason::Manual; }
   StopReason stopReason() const { return stopReason_; }
   unsigned tablePage() const { return tablePage_; }
-  bool nextResult() {
+  // Details after its last of `pages` goes back to the graph.
+  bool nextResult(unsigned pages = ~0u) {
     if (running_ || !number_)
       return false;
     if (results_)
-      ++tablePage_;
+      results_ = ++tablePage_ < pages;
     else {
       results_ = true;
       replay_ = false;
@@ -67,12 +68,8 @@ public:
     return true;
   }
   void toggleReplay(uint64_t now) {
-    if (results_) {
-      results_ = false;
-      replay_ = false;
-      return;
-    }
     if (number_) {
+      results_ = false;  // from Details: the replay, then the graph
       replay_ = !replay_;
       replayAt_ = now;
     }

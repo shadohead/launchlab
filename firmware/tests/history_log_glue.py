@@ -26,12 +26,29 @@ def function(source, name):
     return source[start:cursor].replace('LOOP_HELPER ', '')
 
 
-def glue(source, functions=HELPERS):
+def result_page(source):
+    """The pages a pull's result opens on, for harnesses compiling a function
+    that asks; needs `controls` and the three page flags declared before it.
+    Nothing for a sketch from before it (1.0.0)."""
+    return function(source, 'resultPage') + '\n' if 'static bool resultPage(' in source else ''
+
+
+def boot_from(source):
+    """Where the sketch's history, bests and power log came from at boot."""
+    end = '} bootFrom;'
+    start = source.rindex('static struct {', 0, source.index(end))
+    return source[start:source.index(end, start) + len(end)] + '\n'
+
+
+def glue(source, functions=HELPERS, boot_pick=False):
     head = (f'#include "{TESTS.parent / "LaunchLabMini/history_log.h"}"\n#include "{TESTS / "fakes/nor_flash.h"}"\n'
             'using SpiffsFlash=NorFlash;\n'
             'static SpiffsFlash spiffsFlash;static HistoryLog::Store<SpiffsFlash> historyLog;\n'
             'static uint32_t loggedHistory=0,loggedBests=0;\nstatic uint32_t powerMirror=0;\n'
-            'static Battle::Book rivals;static uint32_t loggedRivals=0;\n')
+            'static Battle::Book rivals;static uint32_t loggedRivals=0;\n'
+            + boot_from(source) +
+            # A copy that did not read at boot: only a harness with the boot choice has one.
+            ('static bool resolveUnread();\n' if boot_pick else '[[maybe_unused]] static bool resolveUnread(){return true;}\n'))
     return head + '\n'.join(function(source, name) for name in functions) + '\n'
 
 

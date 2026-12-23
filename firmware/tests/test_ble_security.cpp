@@ -76,8 +76,20 @@ int main() {
     Link g;g.encryption(0,true,true);g.comparison(0,false,1,false);g.refuse();assert(g.phase==Phase::None && !g.secured() && !g.takeDrop(1));
   }
   {
-    // No bond yet: the number shows for a moment, B can still reject, then the
-    // stick accepts by itself, once. Any bond means A: never by itself.
+    // Asked a moment after the loop read its clock (the other core): no time
+    // has passed yet, not 49 days. Across the clock's wrap as well.
+    for(uint32_t at:{1000u,0u,0xffffffffu}) {
+      Link l;l.connected(at-500);l.comparison(at+1,false,42,false);
+      assert(!l.takeDrop(at) && l.comparing() && !l.takeAutoAccept(at) && l.comparing() && !l.failures);
+      assert(!l.takeAutoAccept(at+AUTO_ACCEPT_MS) && l.takeAutoAccept(at+1+AUTO_ACCEPT_MS));
+      l.disconnected(at);l.connected(at);l.comparison(at+1,false,42,true);
+      assert(!l.takeDrop(at) && !l.takeDrop(at+CONFIRM_MS) && l.comparing() && l.takeDrop(at+1+CONFIRM_MS));
+    }
+  }
+  {
+    // A first phone with the Bluetooth page open: the number shows for a moment,
+    // B can still reject, then the stick accepts by itself, once. Any other
+    // means A: never by itself (which it is, check_ble_link asks the link).
     Link l;l.connected(0);l.comparison(100,false,42,false);
     assert(l.comparing() && l.automatic && !l.takeAutoAccept(100+AUTO_ACCEPT_MS-1) && l.comparing());
     assert(l.takeAutoAccept(100+AUTO_ACCEPT_MS) && !l.comparing() && !l.takeAutoAccept(100+AUTO_ACCEPT_MS+1) && !l.failures);

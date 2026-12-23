@@ -23,6 +23,11 @@ struct LGFXBase {
   void fillRect(int x,int y,int w,int h,uint16_t){assert(x>=0 && y>=0 && w>=0 && h>=0 && x+w<=135 && y+h<=240);}
   void fillRoundRect(int x,int y,int w,int h,int,uint16_t){fillRect(x,y,w,h,0);}
   void drawRoundRect(int x,int y,int w,int h,int,uint16_t){fillRect(x,y,w,h,0);}
+  void fillTriangle(int x0,int y0,int x1,int y1,int x2,int y2,uint16_t ink){
+    drawLine(x0,y0,x1,y1,ink);drawLine(x1,y1,x2,y2,ink);
+    // Even with the bubble at the top, stay below the match-point banner.
+    assert(y0>=115 && y1>=115 && y2>=115);
+  }
   void drawCircle(int,int,int,uint16_t){}void fillCircle(int,int,int,uint16_t){}
   void drawFastHLine(int,int,int,uint16_t){}void drawFastVLine(int,int,int,uint16_t){}
   void drawLine(int x0,int y0,int x1,int y1,uint16_t){assert(std::min(x0,x1)>=0 && std::max(x0,x1)<135 && std::min(y0,y1)>=0 && std::max(y0,y1)<240);}
@@ -82,11 +87,16 @@ int main() {
       const Rival &r=*book->recent(0);
       for(const char *status:{"Ready","Check sensor","New session ready","Settling","Measuring"}) {
         lgfx::LGFXBase g;BattleUI::versus(g,c,status,ScreensUI::Tone::Ready,r);
-        assert(g.drew("YOU") && g.drew("RIVAL"));++renders;
+        ScreensUI::level(g,c,67,{StickS3Level::State::Valid,30,0,-1});
+        assert(g.drew("YOU") && g.drew("RIVAL") && g.drew("30.0 deg"));++renders;
       }
       for(unsigned o=1;o<=2;++o)for(unsigned f=0;f<FINISHES;++f) {
         lgfx::LGFXBase g;BattleUI::picker(g,c,r,Outcome(o),Finish(f));
-        assert(g.footers==1 && g.drew(o==1?"WON":"LOST") && g.drew("Xtreme  +3"));++renders;
+        assert(g.footers==1 && g.drew(o==1?"WON":"LOST") && g.drew("Xtreme  +3") && !g.drew("No result"));++renders;
+        for(bool none:{false,true}) {
+          lgfx::LGFXBase change;BattleUI::picker(change,c,r,Outcome(o),Finish(f),true,none);
+          assert(change.footers==1 && change.drew("Xtreme  +3") && change.drew("No result"));++renders;
+        }
       }
       for(auto told:{BattleUI::Told::Agreed,BattleUI::Told::Telling,BattleUI::Told::Later}) {
         lgfx::LGFXBase g;BattleUI::result(g,c,r,told);assert(g.footers==1);++renders;

@@ -68,5 +68,22 @@ int main() {
   assert(d.launches==2 && std::fabs(d.resultRpm-7500)<3);
   d.setEnabled(false);HistoryCheckpoint paused(d);paused.restore(d);
   assert(d.phase==AnalogTachometer::Phase::Paused && !d.enabled);
+  // A history that loads only after pulls were taken: they go after its own,
+  // in their sessions, and the pull after them joins the last one.
+  {
+    PracticeHistory saved;for(unsigned n=1;n<=125;++n)assert(saved.accept(n,true,5000+float(n),n*1000));
+    PracticeHistory::Image image;saved.encode(image);PracticeHistory loaded;assert(loaded.decodeFresh(image.data(),image.size()));
+    PracticeHistory since;assert(since.accept(1,true,7000,1000) && since.accept(3,true,7100,5000));since.newSession();assert(since.accept(4,true,7200,9000));
+    loaded.join(since,3);
+    assert(loaded.generation()==saved.generation()+3 && loaded.size()==128 && loaded.recent()->number==128 && loaded.recent()->rpm==7200);
+    assert(loaded.recent(1)->rpm==7100 && loaded.recent(1)->seconds==4 && loaded.recent(2)->rpm==7000 && loaded.recent(3)->rpm==5125);
+    assert(loaded.sessions()==3 && loaded.session()->count==1 && loaded.session(1)->count==2 && loaded.session(2)->count==125);
+    assert(!loaded.accept(4,true,7300,10000));  // the pull it already has
+    assert(loaded.accept(5,true,7300,10000) && loaded.session()->count==2 && loaded.recent()->seconds==1);
+    loaded.encode(image);PracticeHistory back;assert(back.decode(image.data(),image.size()) && back.recent()->number==129);
+    // Nothing taken: itself, the next pull in a new session.
+    PracticeHistory same;saved.encode(image);assert(same.decodeFresh(image.data(),image.size()));same.join(PracticeHistory(),0);
+    assert(same.generation()==saved.generation() && same.size()==saved.size() && same.sessionPending());
+  }
   std::cout<<"PASS: accepted-only/deduplicated records, idle/manual/reboot sessions, exact means, bounded rings, wraparound, version/CRC rejection, checkpoint result retention and rewind/rearm safety\n";
 }

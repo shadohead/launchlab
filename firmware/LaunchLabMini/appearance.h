@@ -210,6 +210,11 @@ struct Bests {
     float &best=rpm[sensor*2+method];if(value<=best)return false;
     const bool beat=best>0;best=value;++revision;return beat;
   }
+  // The faster of each, for bests that loaded only after `later` were set.
+  // Without those of `wiped`, which `later` were set on top of.
+  void join(const Bests &later,uint32_t,const Bests *wiped=nullptr) {
+    for(unsigned i=0;i<4;++i)if(!wiped || later.rpm[i]!=wiped->rpm[i])observe(i/2,i%2,true,later.rpm[i]);
+  }
   void encode(Image &b)const{
     b={};put32(b.data(),0x01424c4c);put32(b.data()+4,revision);
     for(unsigned i=0;i<4;++i){uint32_t v;std::memcpy(&v,&rpm[i],4);put32(b.data()+8+i*4,v);}

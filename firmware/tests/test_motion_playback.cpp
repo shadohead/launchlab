@@ -41,10 +41,12 @@ private:
 #include "../LaunchLabMini/screens_ui.h"
 static Appearance::Celebration bestEffect;static Palette::Colors ui(){return Themes::builtIn(Appearance::Theme::Classic);}
 #include "../LaunchLabMini/launch_feedback.h"
+#include "../LaunchLabMini/controls.h"
 #include "fixtures/tilt_launch96.h"
 static uint32_t hostNow=0;
 static uint32_t millis(){return hostNow;}
 static LaunchFeedback launchFeedback;
+static Controls::State controls;
 static LaunchMotion::Trace latestMotion,referenceMotion,demoMotion,demoReference;
 static AnalogTachometer::Curve latestCurve;
 struct PracticeFake {}practice;
@@ -54,6 +56,7 @@ static bool displayFlipped=false;
 static StickS3Level level;
 static StickS3Level::Reading drawnLevel;
 struct {struct {uint8_t rotation=2;uint8_t getRotation()const{return rotation;}}Display;}M5;
+static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;static bool drawnArrow=false;
 #include "motion_playback_wiring.h"
 static unsigned failures=0,frames=0;
 static void require(bool ok,const char *message) {
@@ -133,7 +136,7 @@ int main() {
     level.feed(axis?0:direction*.5f,axis?direction*.5f:0,std::sqrt(.75f),hostNow);
     const int physicalSign=flip?1:-1;
     lgfx::LGFXBase live;drawLiveLevel(live,67);
-    const auto expected=std::pair<int,int>{67+(axis?0:int(direction*physicalSign*32)),165+(axis?int(-direction*physicalSign*32):0)};
+    const auto expected=std::pair<int,int>{67+(axis?0:int(direction*physicalSign*32)),164+(axis?int(-direction*physicalSign*32):0)};
     require(live.liveBubbles==std::vector<std::pair<int,int>>{expected},"actual live level must use LCD rotation for both sensor axes and signed tilts");
     require(level.reading(hostNow).right==(axis?0:direction),"live display cannot mutate recorded board axes");
   }

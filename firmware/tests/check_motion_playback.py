@@ -57,7 +57,7 @@ def main():
     hook_start = source.index("launchFeedback.replayPresented(")
     hook_open = source.index("(", hook_start)
     hook = source[hook_start:balanced(source, hook_open) + 1]
-    match = re.search(r"if\(!tournamentMode[^;]+launchFeedback\.shown\(\)[^;]+\)dirty=true;", source)
+    match = re.search(r"if\(resultPage\(\)[^;]+launchFeedback\.shown\(\)[^;]+\)dirty=true;", source)
     if not match:
         raise RuntimeError("Automatic recap redraw predicate not found")
     conditional = match[0]
@@ -65,7 +65,8 @@ def main():
     condition = conditional[opening + 1:balanced(conditional, opening)]
     frame_time = re.search(r"const uint32_t replayFrameElapsed=[^;]+;", source)[0]
     header = (
-        function(source, "static bool visibleDisplayFlipped()") + "\n"
+        function(source, "static bool resultPage()") + "\n"
+        + function(source, "static bool visibleDisplayFlipped()") + "\n"
         + function(source, "static const char *celebrationBadge()") + "\n"
         + function(source, "static void drawLiveLevel(") + "\n"
         + "static uint32_t drawActualFeedback(lgfx::LGFXBase &view){const Palette::Colors colors=ui();" + frame_time + call + ";return replayFrameElapsed;}\n"

@@ -15,10 +15,13 @@ namespace Hil{inline bool nvsWrite(const char *key,size_t bytes);}
 #endif
 #include "practice_ui.h"
 #include "power_status.h"
+#include "press_aim.h"
+#include "low_battery.h"
 #include "sensor_idle.h"
 #include "cpu_power.h"
 #include "power_savers.h"
 #include "frame_rows.h"
+#include "canvas_text.h"
 #include "celebration_pacing.h"
 #ifndef LAUNCHLAB_MOTION_ADC_GATE
 #define LAUNCHLAB_MOTION_ADC_GATE 0
@@ -57,6 +60,7 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "bluetooth_setting.h"
 #include "shake_wake_setting.h"
 #include "battery_icon_setting.h"
+#include "compass_setting.h"
 #include "min_rpm_setting.h"
 #include "display_orientation.h"
 #include "sensor_profile_setting.h"
@@ -75,6 +79,7 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "effect_set.h"
 #include "best_effect_ui.h"
 #include "screens_ui.h"
+#include "tournament_logo_setting.h"
 #include "battle_ui.h"
 #include "training_launch.h"
 #include "training_setting.h"
@@ -97,11 +102,11 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "firmware_version.h"
 #if LAUNCHLAB_HIL
 // Test-only hardware-in-the-loop build; never a release. See tools/hil.
-static constexpr char VERSION[] = "0.22.1-sticks3-songs-hil-pm";
+static constexpr char VERSION[] = "1.0.0-sticks3-songs-hil-pm";
 #elif LAUNCHLAB_CPU_PM
-static constexpr char VERSION[] = "0.22.1-sticks3-songs-pm";
+static constexpr char VERSION[] = "1.0.0-sticks3-songs-pm";
 #else
-static constexpr char VERSION[] = "0.22.1-sticks3-songs";
+static constexpr char VERSION[] = "1.0.0-sticks3-songs";
 #endif
 static_assert(sizeof(VERSION)<=DeviceBackup::RUNTIME_BYTES,"Runtime must fit the USB backup header");
 #ifndef LAUNCHLAB_CPU_MHZ
@@ -119,11 +124,19 @@ static constexpr uint32_t ANALOG_SAMPLE_HZ = StickS3Acquisition::SAMPLE_HZ;
 #include "audio_metadata_store.h"
 #include <esp_app_desc.h>
 #include "analysis_result_ui.h"
+#include "spin_history_ui.h"
 static AnalysisResult::Service analysisResults;
 static AnalysisMode::Session analysis;
 static bool analysisCapturePending();
 static AnalysisUI::Cache analysisCache;
 static uint8_t analysisCacheRotation=0xff;
+// Analysis's past spins (spin_history_view.h): pages over Analysis's own, their
+// figures in PSRAM while one is open.
+static SpinHistory::Browser spinBrowser;
+static SpinHistory::Store *spinHistory=nullptr;
+#if LAUNCHLAB_HIL
+static uint32_t hilSpinTickUs=0;  // !spins (hil.h)
+#endif
 static StickS3Acquisition acquisition;
 static Preferences prefs;
 static StickS3Level level;
@@ -165,6 +178,9 @@ static LoadedEffects<SpiffsFlash> *loadedEffects=nullptr;
 static FxTransfer::Receiver effectRx;static char *effectRxText=nullptr;static uint8_t *effectRxBytes=nullptr;
 static int64_t effectGuardStart=0;
 static uint32_t loggedHistory=0,loggedBests=0;
+// Where the records came from at boot, and what of them has not read yet:
+// nothing goes over that, and resolveUnread() asks for it again.
+static struct {HistoryLog::Choice history,bests;HistoryLog::Source power=HistoryLog::Source::None;bool nvsLost=false;} bootFrom;
 static uint32_t powerMirror=0;  // checksum of the power log NVS holds
 // The user's custom themes (theme IDs THEMES..), beside the appearance record.
 static Themes::Library themeLibrary;
@@ -197,6 +213,7 @@ enum class TournamentView:uint8_t { RecordingOnly, Rpm };
 static TournamentView tournamentView=TournamentView::RecordingOnly;
 static Controls::State controls;
 static Controls::Gesture gestureA,gestureB;
+static PressAim pressAim;
 static WipeConfirmation wipeConfirmation;
 static bool wipeFailed=false,wipeBlocked=false,wipeComplete=false;
 static bool wipeCheckpointHeld=false,wipeBootRecovery=false,wipeRestartRequested=false;
@@ -231,7 +248,7 @@ static struct {uint16_t elapsed[64];uint32_t us[64],cycles[64][BestEffectUI::Ren
 #endif
 static uint32_t lastImuPoll=0,maxImuPollUs=0;
 static StickS3Level::Reading drawnLevel;
-static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static ShutdownSaveGuard shutdownSaves;static HeldButtonUse heldButtons;
+static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static ShutdownSaveGuard shutdownSaves,restoreSaves;static HeldButtonUse heldButtons;
 static uint64_t lastActivityMotionUs=0;
 // USB letters a stray byte stream sent outside a standalone command.
 static UsbCommandGuard usbCommands;
@@ -256,6 +273,8 @@ static bool displayFlipped=false;
 static bool shakeToWake=ShakeWakeSetting::DEFAULT_ON;
 // Shake wakes in a row that nobody used, as last saved (UnusedWakes, power_status.h).
 static uint8_t unusedWakes=0;
+static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;
+static bool drawnArrow=false; // The live level's last frame has the compass arrow.
 // Battery icon (0.20.8, battery_icon_setting.h): the charge in the screens' top right corner.
 static bool batteryIcon=BatteryIconSetting::DEFAULT_ON;
 // Min RPM's step count (min_rpm.h): the slowest launch recorded is 500 x this.
@@ -275,9 +294,12 @@ static uint32_t loggedRivals=0;
 // Auto battles (battles_setting.h): whether a launch looks for a rival's, and
 // the match length this player chooses.
 // Training's saved record (training.h): the power base and each drill's best;
-// since when the open set has taken launches; Min RPM's count of hidden
+// the player's setup as last saved (controls.training is the live one);
+// since when launches are the open drill's; Min RPM's count of hidden
 // results as the drill last saw it; the detector's readiness as last drawn.
 static Training::Progress trainingProgress;
+static Training::Setup savedTraining;
+static uint8_t trainingProgressWaits=0,trainingSetupWaits=0;  // unread at boot: training_setting.h
 static Training::Window trainingWindow;
 static uint32_t trainingBelowMin=0;
 static bool drawnDrillReady=false;
@@ -292,6 +314,8 @@ static MountOrientation::Mode mountMode=MountOrientation::Mode::Top;
 // must never happen during a pull or its capture.
 static MountOrientation::Mode liveMount=MountOrientation::Mode::Top;
 static StickS3Battery battery;
+static EmptyBattery emptyBattery;
+static bool emptyBatteryOff=false;  // The power-off asked for is its, not the player's: a charger takes it back.
 static ControlsUI::FlashInfo deviceFlash;
 static DarkDisplay darkDisplay;
 static uint32_t lastBatteryPoll=0,maxBatteryPollUs=0,lastShutdownTry=0;
@@ -340,7 +364,7 @@ static uint32_t micPageChecked=0;static bool micPageWarm=false,micPageFresh=fals
 // Which sound is playing: a celebration stops when its recap goes, a Settings
 // preview when its editor closes. A requested sound that is not rendered yet
 // waits for the idle slices rather than stalling the UI loop to render it.
-static bool celebrationSound=false,soundPreview=false;
+static bool celebrationSound=false,soundPreview=false,matchSound=false;  // matchSound: the preview or request is a won match's
 static struct {bool active=false,celebration=false;Appearance::Effect effect=Appearance::Effect::Off;Appearance::Sound level=Appearance::Sound::Off;} soundRequest;
 // From reading an effect frame's elapsed time to that frame on the glass
 // (effect draw and push), measured each frame: SoundSync lines sound up with it.
@@ -378,8 +402,13 @@ struct RestoreReceiver:DeviceBackup::BufferReceiver {
   void cancel(){heap_caps_free(buffer());DeviceBackup::BufferReceiver::cancel();}
 };
 static RestoreReceiver restoreRx;
-// One framed custom theme request (USB `T`).
-static DeviceBackup::LineReceiver<(Themes::Request::BYTES+2)/3*4> themeRx;
+// USB T and I use the same framing. Only one transfer can own the port.
+using ArtworkRx=DeviceBackup::LineReceiver<TournamentLogo::CHARS>;
+static_assert(Themes::Request::BYTES<=TournamentLogo::BYTES);
+static ArtworkRx &themeRx=*new(bootMemory(alignof(ArtworkRx),sizeof(ArtworkRx),"no artwork buffer")) ArtworkRx;
+static bool logoRequest=false;
+static TournamentLogo::Record &tournamentLogo=*new(bootMemory(alignof(uint32_t),
+    sizeof(TournamentLogo::Record),"no logo buffer")) TournamentLogo::Record;
 // One framed milestone request (USB `U`).
 static DeviceBackup::LineReceiver<(Milestones::Request::BYTES+2)/3*4> milestoneRx;
 static LaunchMotion::Trace latestMotion,referenceMotion,demoMotion;
@@ -476,14 +505,16 @@ static Palette::Colors ui(){return themeLibrary.colors(visibleTheme());}
 static void cancelSettingEdit();
 static void beginWipe();
 static void cancelWipe();
+// The pages a pull's result opens on and its replay plays on: Main, and the
+// Beyblade X page, where a pass's pulls are made.
+static bool resultPage(){return !tournamentMode && !diagnostics && (!historyPage || controls.page==Controls::Page::BeybladeX);}
 static bool saveWakeNavigation(){return prefs.putUInt("wake_nav",Controls::encodeWake(controls,uint8_t(tournamentView)))==sizeof(uint32_t);}
 static void syncNavigation() {
   tournamentMode=controls.page==Controls::Page::Tournament;
   historyPage=controls.page!=Controls::Page::Main && !tournamentMode;
   if(controls.page==Controls::Page::History)historyView=PracticeUI::View(controls.history);
   else if(controls.page==Controls::Page::Battery)historyView=PracticeUI::View::Battery;
-  else if(controls.page==Controls::Page::Settings || controls.page==Controls::Page::Edit || controls.page==Controls::Page::Wipe ||
-          controls.page==Controls::Page::About)historyView=PracticeUI::View::Settings;
+  else if(controls.page==Controls::Page::Settings || controls.page==Controls::Page::Edit || controls.page==Controls::Page::Wipe)historyView=PracticeUI::View::Settings;
   dirty=true;
 }
 static int64_t wallUs(){timeval t;gettimeofday(&t,nullptr);return int64_t(t.tv_sec)*1000000+t.tv_usec;}
@@ -570,6 +601,16 @@ static bool nvsAvailable(unsigned &available){
   nvs_stats_t stats{};if(nvs_get_stats(nullptr,&stats)!=ESP_OK)return false;
   available=unsigned(stats.available_entries);return true;
 }
+// The room for an optional record beside history's own rewrite
+// (NvsBudget::optionalNeeded). A question NVS fails is asked again: a key it
+// did not find makes a rewrite look like a new record, and no answer about the
+// room is not a full NVS (`known`: the record then waits, it is not dropped).
+static NvsBudget::Room optionalRoom(const char *key,unsigned bytes) {
+  const unsigned own=NvsBudget::blobEntries(bytes);NvsBudget::Room r;
+  r.needed=NvsBudget::optionalNeeded(own,NvsRecord::holds(prefs,key)?0:own,NvsBudget::blobEntries(PracticeHistory::IMAGE_BYTES));
+  for(unsigned k=0;k<NvsRecord::TRIES && !r.known;++k)r.known=nvsAvailable(r.available);
+  return r;
+}
 
 // The start floor while a sound plays (start_mark_reference.h, 0.20.1): this
 // unit's recent confirmed pulls' weakest start marks, for its sensor profile.
@@ -590,19 +631,18 @@ static void noteStartMark(const Snapshot &e) {
 // Saved with the NVS mirror at sleep and power-off, never while the unit is
 // in use. A first save takes NVS room, so it keeps the reserve for optional
 // records; an empty reference (a new profile, after a wipe) removes the key.
+// The unit goes off or restarts next, so one refused write is tried again here.
 static void saveStartMarks() {
   if(!startMarksDirty)return;
   if(!startMarks.count) {
-    if(!prefs.isKey(START_MARKS_KEY) || prefs.remove(START_MARKS_KEY))startMarksDirty=false;
+    startMarksDirty=NvsRecord::holds(prefs,START_MARKS_KEY) && !prefs.remove(START_MARKS_KEY) && !prefs.remove(START_MARKS_KEY);
     return;
   }
-  const unsigned own=NvsBudget::blobEntries(StartMarkReference::IMAGE_BYTES);
-  const unsigned needed=NvsBudget::optionalNeeded(own,prefs.isKey(START_MARKS_KEY)?0:own,NvsBudget::blobEntries(PracticeHistory::IMAGE_BYTES));
-  unsigned available=0;
-  if(!nvsAvailable(available) || available<needed){Serial.printf("START_MARKS_NOTICE refused nvs_space available=%u needed=%u\n",available,needed);return;}
+  const auto room=optionalRoom(START_MARKS_KEY,StartMarkReference::IMAGE_BYTES);
+  if(!room.fits()){Serial.printf("START_MARKS_NOTICE refused nvs_space available=%u needed=%u\n",room.available,room.needed);return;}
   StartMarkReference::Image image;startMarks.encode(image);
-  if(prefs.putBytes(START_MARKS_KEY,image,sizeof(image))==sizeof(image))startMarksDirty=false;
-  else Serial.println("START_MARKS_ERROR save_failed");
+  for(unsigned k=0;k<2 && startMarksDirty;++k)startMarksDirty=prefs.putBytes(START_MARKS_KEY,image,sizeof(image))!=sizeof(image);
+  if(startMarksDirty)Serial.println("START_MARKS_ERROR save_failed");
 }
 // Each loop pass: while any sound plays, a launch starts only on marks half
 // as strong as this unit's pulls (at most 400 counts); otherwise as ever.
@@ -617,8 +657,8 @@ static void updateStartFloor() {
 // String wear check measures the string's own retractions, which are slower
 // than a pull: it sees every result.
 static void updateLaunchFloor() {
-  static float last=-1;
-  const float floor=controls.page==Controls::Page::WearCheck?0:MinRpm::rpm(minRpmSteps);
+  static float last=0;
+  const float floor=controls.page==Controls::Page::WearCheck?StickS3Acquisition::WEAR_CHECK:MinRpm::rpm(minRpmSteps);
   if(floor!=last){acquisition.setLaunchFloor(floor);last=floor;}
 }
 LOOP_HELPER static void nvsStatus() {
@@ -854,7 +894,13 @@ static void periodicStatus(uint32_t now,const Snapshot &s) {
 // No serial reader is needed: isPlugged() uses IDF's SOF monitor, not CDC I/O.
 LOOP_HELPER static void pollUsbAwake(uint32_t now,const Snapshot &s,bool force=false) {
   if(!force && !usbAwake.hostPollDue(now))return;
-  usbAwake.sampleHost(now,HWCDC::isPlugged());
+  bool sof=HWCDC::isPlugged();
+#if LAUNCHLAB_HIL
+  // `!hostgone`: the policy sees the computer's SOF stop while PM1 still reads
+  // the rig's 5VIN, as a unit unplugged with PM1 reading 5VIN does (0.22.2).
+  if(Hil::hostGone.load())sof=false;
+#endif
+  usbAwake.sampleHost(now,sof);
   if(usbAwake.powerPollDue(now) && s.phase!=AnalogTachometer::Phase::Launch) {
     uint8_t source=0;bool ok=false;
     if(imuAcquisition.lock()) {
@@ -890,18 +936,41 @@ LOOP_HELPER static void pollUsbAwake(uint32_t now,const Snapshot &s,bool force=f
 // The corner battery (Battery icon) on the Menu and Settings pages
 // (Controls::showsCornerBattery), never over the tournament or the
 // diagnostics. Editing the row previews the choice. The live Main page shows
-// it only while the unit charges (0.20.9), not over a recap or the demo.
+// it only while the unit charges (0.20.9) or is nearly empty (1.0.0), not over
+// a recap or the demo.
 static ControlsUI::CornerBattery cornerBattery(uint32_t now) {
   const bool editing=controls.page==Controls::Page::Edit && controls.setting==unsigned(Controls::Setting::BatteryIcon);
-  const bool chargingMain=Controls::showsChargingBattery(controls.page) && battery.charging && !historyPage && !launchFeedback.shown() &&
-    !BattleFeed::cardShown();
+  const bool onMain=Controls::showsChargingBattery(controls.page) && Controls::mainShowsBattery(battery.charging,battery.percent) &&
+    !historyPage && !launchFeedback.shown() && !BattleFeed::cardShown();
   const bool shown=(editing?bool(controls.draft):batteryIcon) && !tournamentMode && !diagnostics &&
-    (Controls::showsCornerBattery(controls.page) || chargingMain);
+    (Controls::showsCornerBattery(controls.page) || onMain);
   return shown?ControlsUI::cornerBattery(battery.valid(now),battery.percent,battery.charging):ControlsUI::CornerBattery{};
 }
 
-LOOP_HELPER static void pollBattery(uint32_t now,const Snapshot &s) {
-  if(s.phase==AnalogTachometer::Phase::Launch || (batteryPolled && now-lastBatteryPoll<5000))return;
+// Each battery reading: an empty battery takes the side key's power-off, with
+// its saves and its waits for a pull (low_battery.h).
+LOOP_HELPER static void noteEmptyBattery(uint32_t now) {
+#if LAUNCHLAB_POWER_LAB
+  if(Lab::running)return;  // A lab run measures the battery down to flat.
+#endif
+#if LAUNCHLAB_HIL
+  const bool injected=Hil::batteryMv.load()!=0;  // `!batt`: the rig is on USB, so it never really switches off.
+#else
+  constexpr bool injected=false;
+#endif
+  const auto step=emptyBattery.sample(battery.millivolts,battery.voltageOk && battery.chargeKnown && !battery.charging && (injected || !usbAwake.sof()));
+  if(step==EmptyBattery::Step::None)return;
+  dirty=true;
+  if(step!=EmptyBattery::Step::Off) {
+    Serial.printf("BATTERY_EMPTY shown=%d mv=%u\n",emptyBattery.warned(),battery.millivolts);
+    if(!emptyBattery.warned() && emptyBatteryOff)powerKeyRequested=emptyBatteryOff=false;
+    return;
+  }
+  if(injected){Serial.printf("POWER_OFF_DEFERRED reason=sleep_dry_run battery_empty=1 mv=%u\n",battery.millivolts);return;}
+  if(!powerKeyRequested){powerKeyRequested=emptyBatteryOff=true;powerKeyRequestedAt=now;}
+}
+
+LOOP_HELPER static void readBattery(uint32_t now) {
   if(!imuAcquisition.lock())return;
   batteryPolled=true;lastBatteryPoll=now;
   const int64_t started=esp_timer_get_time();
@@ -913,22 +982,62 @@ LOOP_HELPER static void pollBattery(uint32_t now,const Snapshot &s) {
   }
   powerConfigValid=pm1Idle().read(0x06,&powerConfig,1);
   imuAcquisition.unlock();
+#if LAUNCHLAB_HIL
+  if(Hil::batteryMv.load()){mv=Hil::batteryMv.load();bits|=1;}
+#endif
   battery.update(mv,voltageRead,chargeRead,bits,now);
+  noteEmptyBattery(now);
   maxBatteryPollUs=std::max(maxBatteryPollUs,uint32_t(esp_timer_get_time()-started));
   if((historyPage && historyView==PracticeUI::View::Battery) || cornerBattery(now)!=drawnCornerBattery)dirty=true;
 }
+LOOP_HELPER static void pollBattery(uint32_t now,const Snapshot &s) {
+  if(s.phase==AnalogTachometer::Phase::Launch || (batteryPolled && now-lastBatteryPoll<5000))return;
+  readBattery(now);
+}
 
-// The pairing number and a wipe always show; so does anything being diagnosed.
+// The pairing number, an empty battery and a wipe, from its first warning on,
+// always show; so does anything being diagnosed.
 static bool displayDark(uint32_t now) {
-  if(!darkDisplay.dark(now) || wipeBlocked || diagnostics || stress)return false;
+  if(!darkDisplay.dark(now) || controls.page==Controls::Page::Wipe || wipeBlocked || emptyBattery.warned() || diagnostics || stress)return false;
   uint32_t number=0;bool automatic=false;
   return !BleLink::comparison(number,automatic);
 }
 
-// A press that only wakes the screen does nothing else: its click comes at release, which the latch ignores.
-static void wakeDisplayOnPress(bool pressed) {
-  if(!pressed || !darkDisplay.press(millis()))return;
-  gestureA.consumed=gestureB.consumed=true;dirty=true;
+// Each fresh button read. A press belongs to what the panel shows as it goes
+// down (press_aim.h). On a dark one that is nothing: it only wakes the screen,
+// and does nothing else, not its click, its hold, a wipe's hold, nor the
+// button an app hears on the Beyblade X page.
+static void readPresses(uint32_t now) {
+  const bool waking=darkDisplay.wakes(M5.BtnA.wasPressed() || M5.BtnB.wasPressed(),M5.BtnA.isPressed() || M5.BtnB.isPressed(),now);
+  const uint32_t screen=waking?0:pressAim.under(now);
+  if(M5.BtnA.wasPressed())gestureA.press(screen);
+  if(M5.BtnB.wasPressed())gestureB.press(screen);
+}
+// Which of its screens a page shows (0 to 3), where it changes them by itself:
+// each of Wipe's warnings, a pull's result on Main and in Training and the next
+// pull's after it, a finished Wear check, Analysis's past spins and a recording.
+static unsigned pageStep() {
+  using Page=Controls::Page;using Phase=Training::Run::Phase;
+  switch(controls.page) {
+    case Page::Wipe:return wipeConfirmation.active()?1+unsigned(wipeConfirmation.stage()):0;
+    case Page::Main:return launchFeedback.shown()?1+latestMotion.number%3:0;
+    case Page::Training:return controls.run.phase()==Phase::Result && controls.run.count()%2?3:unsigned(controls.run.phase());
+    case Page::WearCheck:return controls.wear.complete();
+    case Page::Analysis:return spinBrowser.open()?1:analysis.running()?2:0;
+    default:return 0;
+  }
+}
+// What is on top, and so what A and B act on: a phone's number, a battle's
+// card, or the page and which of its screens. draw() names its frame with this
+// and the loop aims the buttons by it.
+static uint32_t screenOnTop(bool pairing,uint32_t number) {
+  if(pairing)return PressAim::pairing(number);
+  if(BattleFeed::cardShown())return battle.card();
+  return PressAim::page(unsigned(controls.page),pageStep());
+}
+static uint32_t screenOnTop() {
+  uint32_t number=0;bool automatic=false;const bool pairing=BleLink::comparison(number,automatic);
+  return screenOnTop(pairing,number);
 }
 
 static void tickDarkDisplay(uint32_t now) {
@@ -939,8 +1048,11 @@ static void tickDarkDisplay(uint32_t now) {
 LOOP_HELPER static void tickDisplayPower(uint32_t now,const Snapshot &s) {
   // Preserve the electrical conditions during a measured pull. A pull while
   // dimmed restores its feedback brightness only after measurement completes.
+  // The empty battery's notice does not wait for steady marks to end: it is
+  // the last thing a dark screen can say before the unit switches off.
+  const bool lastNotice=emptyBattery.warned() && darkDisplay.panelAsleep;
   if(s.phase==AnalogTachometer::Phase::Launch ||
-     (s.phase==AnalogTachometer::Phase::Ready && !s.opticalIdle))return;
+     (s.phase==AnalogTachometer::Phase::Ready && !s.opticalIdle && !lastNotice))return;
 #if LAUNCHLAB_POWER_LAB
   // A fixed lab backlight, never dimmed; 0 puts the panel to sleep.
   if(Lab::running && Lab::knobs.backlight>=0) {
@@ -961,7 +1073,7 @@ LOOP_HELPER static void tickDisplayPower(uint32_t now,const Snapshot &s) {
     controls.draft:brightnessPercent;
   const uint32_t idle=savers.dimIgnoresMotion?inactivity.sinceUse(now):inactivity.elapsed(now);
   const bool dark=displayDark(now);
-  const uint8_t percent=dark?0:IdlePowerPolicy::brightness(selected,idle,usbAwake.inhibited(now),launchFeedback.shown(),savers.dimMs);
+  const uint8_t percent=dark?0:IdlePowerPolicy::brightness(selected,idle,usbAwake.inhibited(now),launchFeedback.automatic(),savers.dimMs);
   const uint8_t target=percent && percent<selected && savers.dimBacklight?savers.dimBacklight:(unsigned(percent)*255+50)/100;
   if(M5.Display.getBrightness()==target && darkDisplay.panelAsleep==dark)return;
   acquisition.displayBoundary(true);
@@ -984,14 +1096,11 @@ static void readDeviceFlash() {
   esp_image_metadata_t metadata={};
   if(esp_image_get_metadata(&position,&metadata)==ESP_OK)deviceFlash.app=metadata.image_len;
 }
-static void drawDevice(lgfx::LGFXBase &g,uint32_t now) {
-  ControlsUI::device(g,battery.valid(now),battery.percent,battery.millivolts,battery.chargeKnown,battery.charging,deviceFlash);
-}
 // The unit's ID is its factory MAC, which is also its USB serial number.
-static void drawAbout(lgfx::LGFXBase &g) {
+static void drawDevice(lgfx::LGFXBase &g,uint32_t now) {
   uint8_t mac[6]={};char id[18]="--";
   if(esp_efuse_mac_get_default(mac)==ESP_OK)snprintf(id,sizeof(id),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
-  ControlsUI::about(g,id,practice.size());
+  ControlsUI::device(g,battery.valid(now),battery.percent,battery.millivolts,battery.chargeKnown,battery.charging,deviceFlash,id,practice.size());
 }
 
 // The applied value of each editable Settings row, in Controls::Setting order.
@@ -1010,6 +1119,7 @@ static uint8_t settingValue(unsigned row) {
     case S::Mount:return uint8_t(mountMode);
     case S::ShakeWake:return uint8_t(shakeToWake);
     case S::BatteryIcon:return uint8_t(batteryIcon);
+    case S::Compass:return uint8_t(compassMode);
     case S::Bluetooth:return uint8_t(bluetoothOn);
     case S::MinRpm:return minRpmSteps;
     case S::WipeAll:case S::About:break;
@@ -1052,10 +1162,11 @@ LOOP_HELPER static void observeWearMount(const StickS3Level::Reading &tilt) {
   dirty=true;
   Serial.printf("WEAR_CHECK_MOUNT_HINT shown=%d mount=%s\n",controls.wear.mountHint(),MountOrientation::label(liveMount));
 }
-// A on the Wear check page starts the check over: say what pressed it.
+// A on the Wear check page takes back the last pull, or on its result starts
+// the check over: say what pressed it.
 LOOP_HELPER static void noteWearTap(const char *source) {
-  if(controls.page!=Controls::Page::WearCheck)return;
-  Serial.printf("WEAR_CHECK_RESET source=%s stage=%s pulls=%u\n",source,
+  if(controls.page!=Controls::Page::WearCheck || !controls.wear.totalAccepted())return;
+  Serial.printf("WEAR_CHECK_%s source=%s stage=%s pulls=%u\n",controls.wear.complete()?"RESET":"UNDO",source,
     WearCheck::stageName(controls.wear.stage()),controls.wear.totalAccepted());
 }
 // Every burst or unmeasured pull on the Wear check page: accepted, completed
@@ -1071,7 +1182,8 @@ LOOP_HELPER static void logWearPull(WearCheck::Stage stageBefore,WearCheck::Outc
 
 static void drawLiveLevel(lgfx::LGFXBase &view,int cx) {
   drawnLevel=StickS3Level::forDisplay(level.reading(millis()),visibleDisplayFlipped());
-  ScreensUI::level(view,ui(),cx,drawnLevel);
+  drawnArrow=BeyCompass::shown(drawnLevel,compassMode,drawnArrow);
+  ScreensUI::level(view,ui(),cx,drawnLevel,drawnArrow?compassMode:BeyCompass::Mode::Off);
 }
 
 // The recap's label: NEW BEST for a personal best, otherwise the milestone
@@ -1097,7 +1209,7 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
     acquisition.displayBoundary(true);M5.Display.startWrite();return true;
   };
   if(!screenReady && !beginPush())return false;
-  const bool cacheAnalysis=screenReady && controls.page==Controls::Page::Analysis && !analysis.replay() && !analysis.results() && !diagnostics && !tournamentMode;
+  const bool cacheAnalysis=screenReady && controls.page==Controls::Page::Analysis && !analysis.replay() && !analysis.results() && !spinBrowser.open() && !diagnostics && !tournamentMode;
   if(!cacheAnalysis || analysisCacheRotation!=M5.Display.getRotation())analysisCache.invalidate();
   if(!cacheAnalysis && analysisCache.plot){heap_caps_free(analysisCache.plot);analysisCache.plot=nullptr;}
   analysisCacheRotation=M5.Display.getRotation();
@@ -1112,14 +1224,15 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
     ScreensUI::diagnosticsHeader(view,colors,newSessionAt && millis()-newSessionAt<1500,s.statusName(),s.ready && !s.signalFault && !s.tooSlow());
   view.setTextColor(colors.text,colors.background);
   if(tournamentMode) {
-    ScreensUI::tournament(view,colors,s.ready && !s.signalFault,tournamentView==TournamentView::RecordingOnly,s.valid,s.resultRpm);
+    const bool sensorOk=s.ready && !s.signalFault,recording=tournamentView==TournamentView::RecordingOnly;
+    ScreensUI::tournament(view,colors,sensorOk,recording,s.valid,s.resultRpm,
+      tournamentLogo.present()?tournamentLogo.data+8:nullptr);
     if(int32_t(tournamentHintUntil-millis())>0)ControlsUI::footer(view,"B View  Hold A Exit");
   } else if(diagnostics) {
     ScreensUI::diagnostics(view,s.pin,s.last,s.minimum,s.maximum,s.rate);
   } else if(historyPage) {
     switch(controls.page) {
       case Controls::Page::Menu:ControlsUI::list(view,"Menu",ControlsUI::MENU,Controls::MENU_COUNT,controls.menu,Controls::MENU_GROUPS);break;
-      case Controls::Page::HistoryMenu:ControlsUI::list(view,"History",ControlsUI::HISTORY,4,controls.history);break;
       case Controls::Page::Settings:drawSettings(view);break;
       case Controls::Page::Edit:ControlsUI::editor(view,controls,settingsSaveError,
         (controls.setting==1 && controls.draft!=uint8_t(rpmEstimator)) ||
@@ -1133,9 +1246,7 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
           maxEffectUs=std::max(maxEffectUs,uint32_t(esp_timer_get_time()-effectStarted));
         }
         break;
-      case Controls::Page::NewSession:ControlsUI::session(view,controls.startSession);break;
       case Controls::Page::Battery:drawDevice(view,millis());break;
-      case Controls::Page::About:drawAbout(view);break;
       case Controls::Page::Wipe:ControlsUI::wipe(view,wipeConfirmation,millis(),wipeFailed,wipeBlocked,wipeComplete);break;
       case Controls::Page::Analysis: {
         const auto plot=analysisResults.plot(analysis);
@@ -1143,10 +1254,11 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
           auto *memory=heap_caps_malloc(sizeof(AnalysisUI::FittedCache),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
           if(memory)analysisCache.plot=new(memory) AnalysisUI::FittedCache;
         }
-        if(analysis.results())AnalysisResultUI::draw(view,analysis,analysisResults.details(),analysisResults.busy(),analysisResults.failed(),colors);
+        if(spinBrowser.open())SpinHistoryUI::draw(view,colors,spinHistory,spinBrowser);
+        else if(analysis.results())AnalysisResultUI::draw(view,analysis,analysisResults.details(),analysisResults.busy(),analysisResults.failed(),colors);
         else AnalysisUI::draw(view,analysis,esp_timer_get_time(),micListener.trace(),micPageState(),latestMotion,
           motionPending,visibleDisplayFlipped(),colors,latestCurve,s.statusName(),s.ready && !s.signalFault && !s.tooSlow(),cacheAnalysis?&analysisCache:nullptr,
-          plot.fit,plot.input,plot.curve,analysisResults.busy(),analysisResults.forecast(analysis.number()).seconds,analysisCapturePending(),plot.revision);
+          plot.fit,plot.input,plot.curve,analysisResults.busy(),analysisResults.forecast(analysis.number()),analysisCapturePending(),plot.revision);
         break;
       }
       case Controls::Page::WearCheck: {
@@ -1157,19 +1269,19 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
           liveMount==MountOrientation::Mode::Sidecar?"Top install?":"Sidecar install?");
         break;
       }
-      case Controls::Page::Training:TrainingUI::home(view,trainingProgress,controls.playlist);break;
-      case Controls::Page::Drills:TrainingUI::drills(view,trainingProgress,controls.playlist,controls.drillRow);break;
-      case Controls::Page::Drill: {
+      case Controls::Page::Training: {
         const auto rawTilt=level.reading(millis());
         drawnLevel=StickS3Level::forDisplay(rawTilt,visibleDisplayFlipped());
         drawnDrillReady=wearDetectorReady(s);
-        TrainingUI::drill(view,controls.run,trainingProgress,controls.drillRow+1u<Training::playlist(controls.playlist).count,
+        TrainingUI::training(view,controls.run,controls.training,trainingProgress,
           rawTilt.valid(),rawTilt.degrees,drawnLevel.right,drawnLevel.down,drawnDrillReady);
         break;
       }
-      case Controls::Page::Bluetooth:ControlsUI::bluetoothPage(view,controls.bluetoothRow,bluetoothOn,BleLink::connected(),BattlePass::NAME,BleLink::bondCount());break;
+      case Controls::Page::Drills:TrainingUI::drills(view,trainingProgress,controls.drillRow);break;
+      case Controls::Page::Targets:TrainingUI::targets(view,controls);break;
+      case Controls::Page::Bluetooth:ControlsUI::bluetoothPage(view,controls.bluetoothRow,bluetoothOn,BleLink::connected(),BattlePass::NAME,BleLink::bondCount(),BleLink::failed());break;
       case Controls::Page::ForgetPhones:ControlsUI::forgetPhones(view,controls.forgetChosen);break;
-      case Controls::Page::EnableBluetooth:ControlsUI::enableBluetooth(view,controls.enableChosen);break;
+      case Controls::Page::EnableBluetooth:ControlsUI::enableBluetooth(view);break;
       case Controls::Page::Battles:BattleUI::battles(view,rivals,controls.battleRow,bluetoothOn,battlesOn,battleMatchTo);break;
       case Controls::Page::Rival:
         // A rival is only opened from its row; one replaced since shows the list.
@@ -1186,7 +1298,7 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
             motionDemo?MotionUI::demoCurve(demoMotion.rpm):latestCurve);
           ControlsUI::footer(view,"Hold A Button  B Back");
         }
-        else ControlsUI::beybladeX(view,BattlePassFeed::view());
+        else {auto pass=BattlePassFeed::view();pass.tooSlow=s.tooSlow();ControlsUI::beybladeX(view,pass);}
         break;
       default:PracticeUI::draw(view,demo?*demoPractice:practice,historyView,historyOffset,demo,colors);break;
     }
@@ -1220,7 +1332,7 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
 #endif
     }
   } else if(battleCard==Battle::Session::View::Pick) {
-    BattleUI::picker(view,colors,*battleRival,battle.pickOutcome(),battle.pickFinish());
+    BattleUI::picker(view,colors,*battleRival,battle.pickOutcome(),battle.pickFinish(),battle.scored(rivals),battle.pickNone());
   } else if(battleCard==Battle::Session::View::Result) {
     BattleUI::result(view,colors,*battleRival,battle.synced()?BattleUI::Told::Agreed:
       battle.beacon(millis())?BattleUI::Told::Telling:BattleUI::Told::Later);
@@ -1244,14 +1356,24 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
   if(M5.BtnA.isPressed() && !gestureA.consumed && battleCard==Battle::Session::View::None &&
      (tournamentMode || (controls.page==Controls::Page::Main && !launchFeedback.shown())))
     ControlsUI::hold(view,tournamentMode?"Exit tournament":"Enter tournament",now-M5.BtnA.lastChange(),1000);
+  else if(M5.BtnA.isPressed() && !gestureA.consumed && (controls.page==Controls::Page::Settings || controls.page==Controls::Page::Edit))
+    ControlsUI::hold(view,controls.page==Controls::Page::Edit?"Previous":"Next page",now-M5.BtnA.lastChange(),1000);
   else if(M5.BtnB.isPressed() && !gestureB.consumed && battleCard!=Battle::Session::View::None)
-    ControlsUI::hold(view,battleCard==Battle::Session::View::Versus?"Skip battle":battleCard==Battle::Session::View::Pick?"Back":"OK",now-M5.BtnB.lastChange(),1000);
+    ControlsUI::hold(view,battleCard==Battle::Session::View::Versus?(battle.scored(rivals)?"Keep result":"Skip battle"):battleCard==Battle::Session::View::Pick?"Back":"OK",now-M5.BtnB.lastChange(),1000);
   else if(M5.BtnB.isPressed() && !gestureB.consumed && !tournamentMode)
-    ControlsUI::hold(view,controls.page==Controls::Page::Analysis?"Exit analysis":controls.page==Controls::Page::Main?"Enter analysis":controls.page==Controls::Page::Edit?"Cancel change":"Back",now-M5.BtnB.lastChange(),1000);
+    ControlsUI::hold(view,controls.page==Controls::Page::Analysis && !spinBrowser.open()?"Exit analysis":controls.page==Controls::Page::Main?"Enter analysis":controls.page==Controls::Page::Edit?"Cancel change":"Back",now-M5.BtnB.lastChange(),1000);
   drawnCornerBattery=cornerBattery(now);ControlsUI::cornerBattery(view,drawnCornerBattery,controls.page==Controls::Page::Menu);
   BleLink::drawIcon(view,colors.muted,colors.ready,colors.background,colors.text);
-  if(BluetoothSetting::restartNeeded(bluetoothOn,bluetoothAtBoot))ControlsUI::restarting(view);
-  {uint32_t pairingNumber=0;bool pairingAutomatic=false;if(BleLink::comparison(pairingNumber,pairingAutomatic))ControlsUI::comparison(view,pairingNumber,pairingAutomatic);}
+  const bool restarting=BluetoothSetting::restartNeeded(bluetoothOn,bluetoothAtBoot);
+  if(restarting)ControlsUI::restarting(view);
+  uint32_t pairingNumber=0;bool pairingAutomatic=false;
+  const bool pairing=BleLink::comparison(pairingNumber,pairingAutomatic);
+  if(pairing)ControlsUI::comparison(view,pairingNumber,pairingAutomatic);
+  // Last, over all of them: it is the player's five seconds to plug in.
+  if(emptyBattery.warned())ControlsUI::batteryEmpty(view,pairing);
+  // Analysis keeps its upper rows from frame to frame, and so would keep
+  // whatever was drawn over them here: the next frame paints it whole.
+  if(BleLink::bannerShown || restarting || pairing || emptyBattery.warned())analysisCache.invalidate();
   // An internal canvas is pushed by DMA, which endWrite does not wait for.
   // Wait so the transfer stays inside the boundary marks and the next frame
   // cannot overwrite pixels still being sent.
@@ -1279,6 +1401,9 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
   ++Lab::frames;
 #endif
   if(effectReadUs){presentLagUs=uint32_t(esp_timer_get_time()-effectReadUs);effectReadUs=0;}
+  // On the panel now: what a press from here on answers, and a battle's result, whose time starts with it.
+  pressAim.drawn(screenOnTop(pairing,pairingNumber),millis());
+  if(!pairing && battleCard==Battle::Session::View::Result)battle.presented(millis());
   if(!tournamentMode && !diagnostics && !historyPage && launchFeedback.shown() && !motionDemo && !motionPending)
     bestEffect.presented(millis());
   // The sound starts with the effect's first presented frame. The editor's
@@ -1298,7 +1423,7 @@ LOOP_HELPER static bool draw(const Snapshot &s) {
     if(bestEffect.milestone())nextMilestonePick(bestEffect.milestone(),bestEffect.effect());
   }
   if(editorEffect.takeCue())requestSound(editorEffect.effect(),appearance.sound,false);
-  launchFeedback.replayPresented(millis(),!tournamentMode && !diagnostics && !historyPage &&
+  launchFeedback.replayPresented(millis(),resultPage() &&
     (!motionPending || motionDemo) && (motionDemo?demoMotion:latestMotion).valid() && (motionDemo?demoMotion:latestMotion).fused,replayFrameElapsed);
   if(!motionDemo && !replayWasStarted && launchFeedback.replayStarted())
     Serial.printf("RECAP_PRESENT launch=%lu after_end_ms=%lu draw_us=%lu\n",(unsigned long)latestMotion.number,
@@ -1373,13 +1498,23 @@ LOOP_HELPER static void takeCurve(const Snapshot &event) {
   Serial.printf("RPM_CURVE launch=%lu points=%u stride=%u peak_rpm=%u peak_ms=%u last_ms=%u\n",(unsigned long)practice.recent()->number,
     unsigned(c.count),unsigned(c.stride),c.count?unsigned(c.rpm[peak]):0u,c.count?unsigned(c.ms[peak]):0u,c.count?unsigned(c.ms[c.count-1]):0u);
 }
+static void trainingLaunch();
 // celebrate: false for a pull the shutdown flush takes (routeEvent).
 LOOP_HELPER static void prepareMotion(const Snapshot &event,bool celebrate=true) {
   lastAcceptedAt=millis();if(!historyPendingSince)historyPendingSince=lastAcceptedAt;
-  if(motionPending)++motionDrops;
+  // The pull before this one is still without its motion, and its replay goes
+  // now. Training marks it first, so a launch in history is in the set: on its
+  // tilt if the ring gives it at this last try (about 2 ms; this pull's own
+  // motion is still coming in), else on its RPM.
+  if(motionPending) {
+    ++motionDrops;
+    imuAcquisition.capture(motionStart,motionEnd,latestMotion.rpm,latestMotion.number,latestMotion);
+    trainingLaunch();
+  }
   latestMotion={};latestMotion.number=practice.recent()->number;latestMotion.rpm=event.resultRpm;
   takeCurve(event);
-  const bool beat=bestStore.ready() && personalBests.observe(unsigned(event.sensorProfile),unsigned(event.estimator),event.valid,event.resultRpm);
+  // Not against bests this firmware could not load; the log's are the player's, whatever NVS holds.
+  const bool beat=(bestStore.ready() || bootFrom.bests.from==HistoryLog::Source::Log) && personalBests.observe(unsigned(event.sensorProfile),unsigned(event.estimator),event.valid,event.resultRpm);
   // The selected estimator's RPM is the pull's RPM, for milestones as for bests.
   const bool visible=!tournamentMode && !historyPage && !diagnostics;
   const auto decision=visible && celebrate?Milestones::decide(milestones,event.valid,event.resultRpm,beat,
@@ -1388,10 +1523,10 @@ LOOP_HELPER static void prepareMotion(const Snapshot &event,bool celebrate=true)
   Serial.printf("CELEBRATION launch=%lu rpm=%.1f shown_rpm=%ld valid=%d mode=%s best=%d milestone=%u effect=%s celebrate=%d\n",(unsigned long)latestMotion.number,
     event.resultRpm,Milestones::shown(event.resultRpm),event.valid,Milestones::name(milestones.mode()),beat,unsigned(decision.milestone),
     decision.show?Appearance::playedLabel(decision.effect):"none",decision.show);
-  motionStart=event.burstStartHostUs;motionEnd=event.burstEndHostUs;motionPending=true;
+  motionStart=event.burstStartHostUs;motionEnd=event.burstEndHostUs;motionPending=true;trainingWindow.pull(motionEnd);
   // Update the recording regardless of navigation, without stealing an edit
-  // or revealing results in tournament. Main/recap alone follows new pulls.
-  if(!tournamentMode && !historyPage && !diagnostics) {
+  // or revealing results in tournament.
+  if(resultPage()) {
     motionDemo=demo=false;launchFeedback.show(millis());
   }
   dirty=true;
@@ -1403,45 +1538,66 @@ LOOP_HELPER static float trainingBase() {
   float best=0;for(float rpm:personalBests.rpm)best=std::max(best,rpm);
   return best;
 }
-// A launch whose motion is in, pulled while a drill's set was open: the drill
+// A hit or a miss, heard: at the Sound setting's volume, and only in the
+// detector's rearm second after the pull, when no launch can start. A motion
+// that came in later than that is marked in silence, and so is a pull marked
+// while the next one's motion is still to be captured (prepareMotion).
+LOOP_HELPER static void trainingSound(bool hit) {
+  if(appearance.sound==Appearance::Sound::Off || soundRequest.active || motionPending || acquisition.snapshot().phase!=AnalogTachometer::Phase::Hold)return;
+  soundPlayer.cue(hit,appearance.sound);
+}
+// A launch whose motion is in, pulled while its drill was open: the drill
 // marks it (training.h). The launch itself was already recorded like any other.
-// A finished set goes to Training's record, saved with the settings.
+// A finished set goes to Training's record, saved with the settings: its
+// stars when it was played as the drill is, and Full power's base either way.
 LOOP_HELPER static void trainingLaunch() {
-  if(controls.page!=Controls::Page::Drill || !controls.run.active() || !trainingWindow.holds(motionEnd))return;
   auto &run=controls.run;
+  if(!run.active() || !trainingWindow.holds(controls.drillsOpened))return;
   const auto launch=Training::measure(latestMotion,latestMotion.rpm);
-  const auto verdict=run.launch(launch,millis());
+  const auto verdict=controls.trainingLaunch(launch,millis());
   if(verdict==Training::Run::Verdict::Ignored)return;
   dirty=true;
   const bool counted=verdict==Training::Run::Verdict::Counted;
   Serial.printf("TRAINING_LAUNCH drill=%u launch=%lu counted=%d rep=%u/%u hit=%d rpm=%.1f power_pct=%.1f motion=%d tilt_deg=%.1f turn_deg=%.1f base_rpm=%.0f\n",
     unsigned(run.drill().id),(unsigned long)latestMotion.number,counted,run.count(),run.reps(),counted && run.last().hit(),launch.rpm,
     Training::percent(launch.rpm,run.base()),launch.motion,launch.tilt,launch.turn,run.base());
-  if(!counted || !run.finished())return;
-  bool changed=trainingProgress.finish(run.drill().id,run.stars());
+  if(!counted)return;
+  trainingSound(run.last().hit());
+  if(!run.finished())return;
+  const unsigned id=run.drill().id;
+  bool changed=run.ranked() && trainingProgress.finish(id,run.stars());
   if(run.drill().flags&Training::SETS_BASE)changed|=trainingProgress.setBase(run.bestRpm());
   if(changed)settingsSave.mark(SettingsSave::Training);
-  Serial.printf("TRAINING_SET drill=%u hits=%u/%u stars=%u best_stars=%u sets=%u base_rpm=%u\n",unsigned(run.drill().id),run.hits(),run.reps(),
-    run.stars(),trainingProgress.stars(run.drill().id),unsigned(trainingProgress.sets[run.drill().id]),unsigned(trainingProgress.base));
+  Serial.printf("TRAINING_SET drill=%u hits=%u/%u ranked=%d stars=%u best_stars=%u sets=%u base_rpm=%u\n",id,run.hits(),run.reps(),run.ranked(),
+    run.stars(),trainingProgress.stars(id),unsigned(trainingProgress.sets[id]),unsigned(trainingProgress.base));
 }
-// Each loop pass: the power base and Min RPM a drill opened now is marked
-// against; whether a set is taking launches; a pull Min RPM hid from it; a
-// result giving way to the next launch's page; and the launch page following
+// The player's Training setup, once it differs from what was last saved. It
+// joins any settings save (writeSettings), so a sleep or power-off keeps it,
+// and asks for one of its own only away from Training: a checkpoint restarts
+// the detector's rearm second, which must not follow a press on an armed page.
+// Over a setup that did not read, any choice is one, also what the drills come with.
+static bool trainingSetupChanged(){return !(controls.training==savedTraining) || (trainingSetupWaits && controls.training.chosen());}
+// Each loop pass: the power base a set opened now is marked against; Min RPM
+// as it is; which drill launches are for; a pull Min RPM hid from it; a
+// result giving way to the next launch's page; and the armed page following
 // the live tilt and the detector, as Main does.
 LOOP_HELPER static void tickTraining(const Snapshot &s) {
-  controls.trainingBase=trainingBase();controls.trainingFloor=MinRpm::rpm(minRpmSteps);
+  using Page=Controls::Page;
+  controls.trainingBase=trainingBase();
   auto &run=controls.run;
-  const bool open=controls.page==Controls::Page::Drill;
-  trainingWindow.track(open && run.launching(),uint64_t(esp_timer_get_time()));
+  const bool open=controls.page==Page::Training;
+  if(run.setFloor(MinRpm::rpm(minRpmSteps)) && open)dirty=true;
+  if(!open && controls.page!=Page::Drills && controls.page!=Page::Targets && trainingSetupChanged())settingsSave.mark(SettingsSave::TrainingSetup);
+  trainingWindow.track(open,controls.drillsOpened,uint64_t(esp_timer_get_time()));
   if(s.belowMin!=trainingBelowMin) {
     trainingBelowMin=s.belowMin;
-    if(trainingWindow.open){run.underMin();dirty=true;}
+    if(open){controls.trainingUnderMin();dirty=true;}
   }
   if(!open)return;
-  if(run.tick(millis()))dirty=true;
+  if(run.tick(millis()) || wearDetectorReady(s)!=drawnDrillReady)dirty=true;
   if(run.phase()!=Training::Run::Phase::Ready || uint32_t(millis()-lastDraw)<100)return;
   const auto tilt=StickS3Level::forDisplay(level.reading(millis()),visibleDisplayFlipped());
-  if(tilt.state!=drawnLevel.state || wearDetectorReady(s)!=drawnDrillReady || (tilt.valid() &&
+  if(tilt.state!=drawnLevel.state || (tilt.valid() &&
     (std::fabs(tilt.degrees-drawnLevel.degrees)>=0.5f ||
      std::fabs(tilt.right-drawnLevel.right)>=0.02f ||
      std::fabs(tilt.down-drawnLevel.down)>=0.02f)))dirty=true;
@@ -1502,8 +1658,8 @@ LOOP_HELPER static void exportMotion() {
 }
 LOOP_HELPER static void newSession() {
   bestEffect.clear();
-  practice.newSession();newSessionAt=millis();demo=false;diagnostics=false;historyPage=false;dirty=true;
-  if(controls.page==Controls::Page::Analysis)syncNavigation();
+  practice.newSession();newSessionAt=millis();demo=false;diagnostics=false;
+  syncNavigation();  // the page that is up stays up: the phone starts one on any page
   Serial.println("HISTORY_SESSION next accepted launch starts a new session");
 }
 LOOP_HELPER static void previewSetting() {
@@ -1549,7 +1705,7 @@ LOOP_HELPER static Appearance::Effect soundTarget(){
 }
 // Plays now if the sound is rendered, otherwise once the idle slices finish it.
 LOOP_HELPER static void requestSound(Appearance::Effect effect,Appearance::Sound level,bool celebration) {
-  soundRequest={};
+  soundRequest={};matchSound=false;
   if(soundPlayer.muted)return;
   if(level==Appearance::Sound::Off){soundPlayer.stop();celebrationSound=soundPreview=false;return;}
   if(effect==Appearance::Effect::Off)return;
@@ -1578,10 +1734,13 @@ LOOP_HELPER static void startSound(bool late) {
 }
 // Each B in the Sound editor plays the current effect at the draft level.
 LOOP_HELPER static void previewSound(){requestSound(soundTarget(),Appearance::Sound(controls.draft),false);}
-// A match won (Battles): the sound of the player's celebration, as a best launch has.
+// A match won (Battles): the sound of the player's celebration, as a best
+// launch has. It belongs to no editor or recap, so it plays to its end; a
+// celebration's own sound already playing goes on instead.
 LOOP_HELPER static void matchWonSound() {
   const Appearance::Effect effect=soundTarget();
-  if(effect!=Appearance::Effect::Off)requestSound(effect,appearance.sound,false);
+  if(effect==Appearance::Effect::Off || celebrationSound || (soundRequest.active && soundRequest.celebration))return;
+  requestSound(effect,appearance.sound,false);matchSound=soundPreview || soundRequest.active;
 }
 // Each B in the Best effect editor, and opening it, plays the draft around the
 // value card (with its sound when Sound is on); Random shows a random pick.
@@ -1679,8 +1838,8 @@ LOOP_HELPER static bool captureStoppedCalibration(){
   Calibration::Preview preview;
   const auto forecast=analysisResults.forecast(launch);
   if(forecast.atMs && forecast.atMs<=elapsed && forecast.rawCount<=count && std::isfinite(forecast.seconds)){
-    preview.model=unsigned(EarlySpin::Source::Stamina);preview.kind=1;
-    preview.atMs=forecast.atMs;preview.count=forecast.rawCount;preview.lo=preview.hi=forecast.seconds;
+    preview.model=unsigned(EarlySpin::Source::SpinLaw);preview.kind=2;
+    preview.atMs=forecast.atMs;preview.count=forecast.rawCount;preview.lo=forecast.lo;preview.hi=forecast.hi;
   }
   packet->raw=Calibration::packRaw(packet->data(),launch,analysis.rpm(),elapsed,
       unsigned(analysis.stopReason()),esp_app_get_description()->app_elf_sha256,preview,trace,shadowLog);
@@ -1741,6 +1900,8 @@ LOOP_HELPER static bool saveCalibration(){
   }
   releaseSavedCalibrations();return saved && !calibrationCapturePending;
 }
+// The newest trace's fit is in the archive beside it.
+static bool analysisFitArchived(){return latestCalibration && latestCalibration->stored.size && latestCalibration->fit && latestCalibration->fitSaved;}
 static bool sendStoredCalibration(const Calibration::Archive::Entry &e,const AudioMetadataStore::Index *audioIndex=nullptr){
   for(auto *p=firstCalibration;p;p=p->next)
     if(p->stored.size && p->stored.sequence==e.sequence && ((p->fit && !p->fitSaved) || (p->audio && !p->audioSaved))){p->send();return true;}
@@ -1827,23 +1988,38 @@ LOOP_HELPER static void logAnalysisResults() {
   const Decay::Metric *metrics[]={&r.training,&r.validation,&r.all};
   for(unsigned j=0;j<3;++j){const auto &m=*metrics[j];Serial.printf("ANALYSIS_METRIC model=%c set=%s valid=%d rmse=%.3f mae=%.3f max=%.3f\n",'A'+i,j==0?"train":j==1?"validation":"all",m.valid,m.rmse,m.mae,m.maxError);}
 }
-// Optional latest-fit record: reserve capacity for the next practice-history save.
+// Optional latest-fit record, for a unit whose archive cannot take the fit: `J`
+// reads it only when the archive holds nothing, and its 19 entries of a
+// 504-entry NVS after every run were wear and collections for no reader.
+// Reserve capacity for the next practice-history save.
 // CRC-protected bytes are read back. Failure leaves the current results usable in RAM.
 LOOP_HELPER static bool saveAnalysisResult() {
   if(!analysisResults.recordPending())return true;
+  if(analysisFitArchived()){analysisResults.recordHandled();return true;}
   static constexpr const char *key="analysis_fit";
-  const unsigned own=NvsBudget::blobEntries(Decay::Record::BYTES);
-  const unsigned needed=NvsBudget::optionalNeeded(own,prefs.isKey(key)?0:own,NvsBudget::blobEntries(PracticeHistory::IMAGE_BYTES));
-  unsigned available=0;bool ok=false;
-  if(nvsAvailable(available) && available>=needed){
+  const auto room=optionalRoom(key,Decay::Record::BYTES);bool ok=false;
+  if(!room.known)return false;  // stays for the next settings save, which holds up neither sleep nor power-off
+  if(room.fits()){
     const auto &image=analysisResults.record();Decay::Record::Image check{};
     ok=prefs.putBytes(key,image.data(),image.size())==image.size() &&
       prefs.getBytes(key,check.data(),check.size())==check.size() && check==image;
   }
-  Serial.printf("ANALYSIS_RECORD saved=%d bytes=%u available=%u needed=%u\n",ok,unsigned(Decay::Record::BYTES),available,needed);
+  Serial.printf("ANALYSIS_RECORD saved=%d bytes=%u available=%u needed=%u\n",ok,unsigned(Decay::Record::BYTES),room.available,room.needed);
   analysisResults.recordHandled();return true; // Optional failure must not block shutdown/history.
 }
+// The setup is optional, as the start marks are: with NVS nearly full it stays
+// in RAM until it changes again, and history keeps the room.
+static bool saveTrainingSetup() {
+  if(!TrainingSetupSetting::rejoin(prefs,controls.training,trainingSetupWaits))return false;
+  const auto room=optionalRoom(TrainingSetupSetting::KEY,Training::Setup::IMAGE_BYTES);
+  if(!room.known)return false;
+  if(!room.fits())Serial.printf("TRAINING_NOTICE setup_not_saved nvs_space available=%u needed=%u\n",room.available,room.needed);
+  // Twice: with Training still open at a power-off, this is its only save.
+  else if(!TrainingSetupSetting::save(prefs,controls.training) && !TrainingSetupSetting::save(prefs,controls.training))return false;
+  savedTraining=controls.training;return true;
+}
 static void writeSettings() {
+  if(trainingSetupChanged())settingsSave.mark(SettingsSave::TrainingSetup);
   const uint32_t items=settingsSave.pending();
   if(!items)return;
   uint32_t saved=0;
@@ -1867,6 +2043,7 @@ static void writeSettings() {
   if((items&SettingsSave::Brightness) && prefs.putUChar(Brightness::KEY,brightnessPercent)==1)saved|=SettingsSave::Brightness;
   if((items&SettingsSave::Flip) && DisplayFlipSetting::save(prefs,displayFlipped))saved|=SettingsSave::Flip;
   if((items&SettingsSave::ShakeWake) && ShakeWakeSetting::save(prefs,shakeToWake))saved|=SettingsSave::ShakeWake;
+  if((items&SettingsSave::Compass) && CompassSetting::save(prefs,compassMode))saved|=SettingsSave::Compass;
   if((items&SettingsSave::BatteryIcon) && BatteryIconSetting::save(prefs,batteryIcon))saved|=SettingsSave::BatteryIcon;
   if((items&SettingsSave::MinRpm) && MinRpmSetting::save(prefs,minRpmSteps))saved|=SettingsSave::MinRpm;
   if((items&SettingsSave::Bluetooth) && BluetoothSetting::save(prefs,bluetoothOn))saved|=SettingsSave::Bluetooth;
@@ -1875,7 +2052,8 @@ static void writeSettings() {
   if((items&SettingsSave::PassConfirmed) && prefs.putBytes(PASS_CONFIRMED_KEY,&passConfirmed,sizeof(passConfirmed))==sizeof(passConfirmed))
     saved|=SettingsSave::PassConfirmed;
   if((items&SettingsSave::Battles) && BattlesSetting::save(prefs,battlesOn,battleMatchTo))saved|=SettingsSave::Battles;
-  if((items&SettingsSave::Training) && TrainingSetting::save(prefs,trainingProgress))saved|=SettingsSave::Training;
+  if((items&SettingsSave::Training) && TrainingSetting::rejoin(prefs,trainingProgress,trainingProgressWaits) && TrainingSetting::save(prefs,trainingProgress))saved|=SettingsSave::Training;
+  if((items&SettingsSave::TrainingSetup) && saveTrainingSetup())saved|=SettingsSave::TrainingSetup;
   if(items&SettingsSave::Mount) {
     bool current=liveMount==mountMode;
     if(!current && imuAcquisition.setMount(mountMode)) {
@@ -1890,8 +2068,8 @@ static void writeSettings() {
   if((items&SettingsSave::Pin) && prefs.putUChar("ao_pin",live.pin)==1)saved|=SettingsSave::Pin;
   if((items&SettingsSave::ExtPower) && prefs.putBool("ext5v",extPower)==1)saved|=SettingsSave::ExtPower;
   if(items&SettingsSave::AnalysisResult){
-    const bool fitSaved=saveAnalysisResult();
-    if(saveCalibration() && fitSaved)saved|=SettingsSave::AnalysisResult;
+    const bool archived=saveCalibration(),fitSaved=saveAnalysisResult();
+    if(archived && fitSaved)saved|=SettingsSave::AnalysisResult;
   }
   settingsSave.wrote(saved);dirty=true;
   Serial.printf("SETTINGS_SAVE items=0x%03lx saved=0x%03lx\n",(unsigned long)items,(unsigned long)saved);
@@ -1926,6 +2104,10 @@ static bool applySetting(unsigned setting,uint8_t value,bool &changed) {
     case Controls::Setting::Brightness:changed=value!=brightnessPercent;brightnessPercent=value;break;
     case Controls::Setting::Flip:changed=bool(value)!=displayFlipped;displayFlipped=value;break;
     case Controls::Setting::ShakeWake:changed=bool(value)!=shakeToWake;shakeToWake=value;break;
+    case Controls::Setting::Compass:
+      applied=BeyCompass::valid(value);changed=applied && value!=uint8_t(compassMode);
+      if(changed)compassMode=BeyCompass::Mode(value);
+      break;
     case Controls::Setting::BatteryIcon:changed=bool(value)!=batteryIcon;batteryIcon=value;break;
     // The optical owner takes the new floor on the next loop pass.
     case Controls::Setting::MinRpm:applied=MinRpm::valid(value);changed=applied && value!=minRpmSteps;if(changed)minRpmSteps=value;break;
@@ -1983,10 +2165,13 @@ namespace BattlePassFeed {
 // register a pass. What the Beyblade X page last showed, so it redraws on a change.
 static bool button=false;
 static uint32_t shownKey=0;
+// A launch the app is still to be told of.
+static bool untold=false;
+static uint32_t latestNumber(){const auto *latest=practice.recent();return latest?latest->number:0;}
+static uint32_t waiting(){return BattlePass::unconfirmed(latestNumber(),passConfirmed);}
 LOOP_HELPER static BattlePass::Shots shots() {
   BattlePass::Shots out;
-  const auto *latest=practice.recent();
-  const uint32_t open=BattlePass::unconfirmed(latest?latest->number:0,passConfirmed);
+  const uint32_t open=waiting();
   const unsigned kept=practice.size(),listed=unsigned(std::min<uint32_t>(std::min<uint32_t>(kept,BattlePass::SHOTS),open));
   for(unsigned i=listed;i>0;--i)out.add(BattlePass::shootPower(practice.recent(i-1)->rpm));
   float best=0;for(float rpm:personalBests.rpm)best=std::max(best,rpm);
@@ -2001,64 +2186,90 @@ LOOP_HELPER static void sendStatus(bool attached,const BattlePass::Shots &s) {
   const uint32_t now=millis();
   BleLink::passSend(BattlePass::status(attached,battery.valid(now)?battery.percent:-1,s.best,s.total,id,button));
 }
-// The last 50 launches and the latest one's curve. No launch yet: nothing,
-// since apps refuse an empty set.
+// The last 50 launches. The app has them, up to the latest, once the last packet has left.
+LOOP_HELPER static void sendList(const BattlePass::Shots &s) {
+  BattlePass::Packet list[8];BattlePass::shots(s,list);
+  for(const auto &packet:list)BleLink::passSend(packet,packet[0]==BattlePass::CHECK?latestNumber():0);
+}
+// The list and the latest launch's curve. No launch yet: nothing, since apps
+// refuse an empty set.
 LOOP_HELPER static void sendShots(const BattlePass::Shots &s) {
   if(!s.count)return;
-  BattlePass::Packet list[8],turns[4];
-  BattlePass::shots(s,list);BattlePass::curve(latestCurve.ms,latestCurve.rpm,latestCurve.count,turns);
-  for(const auto &packet:list)BleLink::passSend(packet);
+  sendList(s);
+  BattlePass::Packet turns[4];BattlePass::curve(latestCurve.ms,latestCurve.rpm,latestCurve.count,turns);
   for(const auto &packet:turns)BleLink::passSend(packet);
 }
 // After a pull: a top was on the launcher and has left (this stick has no
 // sensor for the top, and apps place the launch by that release), then its set.
-LOOP_HELPER static void launched() {
-  if(tournamentMode || !BleLink::passListening())return;
+// An answer on its way is finished first: half a list would be refused.
+LOOP_HELPER static void tellLaunch() {
+  if(!untold)return;
+  if(tournamentMode || !BleLink::passListening()){untold=false;return;}
+  if(BleLink::passRoom()<BattlePass::LAUNCH_PACKETS)return;
+  untold=false;
   const auto s=shots();
-  BleLink::passClear();sendStatus(true,s);sendStatus(false,s);sendShots(s);
+  sendStatus(true,s);sendStatus(false,s);sendShots(s);
 }
-// What an app asked for since the last pass of the loop. A clear confirms
-// every launch so far: they leave the list, the count starts at 0 again and
-// the number is saved. A power-off ends the link once its answer has gone.
+LOOP_HELPER static void launched() {
+  // Numbers that start again below the confirmed one (history restored or
+  // lost): nothing of the new history is confirmed, also not once it has grown
+  // past the old number. The launch just added is not confirmed either, so at
+  // the confirmed number itself this is a history that was one behind.
+  if(latestNumber()<=passConfirmed){passConfirmed=0;settingsSave.mark(SettingsSave::PassConfirmed);}
+  untold=true;tellLaunch();
+}
+// What an app asked for since the last pass of the loop. A clear confirms the
+// launches the app had when it wrote it: those from before it began to listen,
+// and those of the last list it was sent since. They leave the list, the count
+// starts again and the number is saved. A launch it did not have stays listed.
+// A power-off ends the link once its answer has gone.
+// A request whose whole answer does not fit behind what still waits is left
+// for a later pass: half a list would be refused by the app, or believed.
 LOOP_HELPER static void tick(uint32_t now) {
-  const bool status=BleLink::takePassStatus(now),all=BleLink::takePassShots();
-  const bool forget=BleLink::takePassClear(),off=BleLink::takePassOff();
+  BleLink::passLatest(latestNumber());
+  unsigned room=BleLink::passRoom();
+  const auto fits=[&](unsigned packets){return room>=packets;};
+  const bool forget=fits(BattlePass::CLEAR_PACKETS) && BleLink::takePassClear();if(forget)room-=BattlePass::CLEAR_PACKETS;
+  const bool status=fits(BattlePass::STATUS_PACKETS) && BleLink::takePassStatus(now);if(status)room-=BattlePass::STATUS_PACKETS;
+  const bool all=fits(BattlePass::SHOTS_PACKETS) && BleLink::takePassShots(),off=BleLink::takePassOff();
   if(off)BleLink::passPowerOff(now);
-  if((!status && !all && !forget) || tournamentMode)return;
+  if((!status && !all && !forget) || tournamentMode){tellLaunch();return;}
   if(forget) {
-    const auto *latest=practice.recent();
-    const uint32_t number=latest?latest->number:0;
-    passLastSync=shots().count;
+    const uint32_t latest=latestNumber(),before=passConfirmed>latest?0:passConfirmed;
+    const uint32_t number=std::max(before,std::min(latest,BleLink::passClearedTo()));
+    passLastSync=uint16_t(std::min<uint32_t>(shots().count,number-before));
     Serial.printf("BATTLE_PASS_CLEAR confirmed=%lu listed=%lu\n",(unsigned long)number,(unsigned long)passLastSync);
     if(number!=passConfirmed){passConfirmed=number;settingsSave.mark(SettingsSave::PassConfirmed);}
     dirty=true;
   }
   const auto s=shots();
   if(forget) {
-    // A1, the status, and the list, empty now: what the real pass answers.
-    BattlePass::Packet list[8];BattlePass::shots(s,list);
-    BleLink::passSend(BattlePass::cleared());sendStatus(false,s);
-    for(const auto &packet:list)BleLink::passSend(packet);
+    // A1, the status, and the list, empty now unless a launch has just come in: what the real pass answers.
+    BleLink::passSend(BattlePass::cleared());sendStatus(false,s);sendList(s);
   }
   if(status)sendStatus(false,s);
   if(all)sendShots(s);
+  tellLaunch();
 }
 // The button follows A on the Beyblade X page; an app hears each change at
 // once, as the real pass's status changes while its button is held.
-LOOP_HELPER static void tickButton(bool buttonsFresh,bool onPage) {
-  const bool held=onPage && (buttonsFresh?M5.BtnA.isPressed():button);
+LOOP_HELPER static void tickButton(bool onPage,bool held) {
+  held&=onPage;
   if(held!=button) {
     button=held;dirty=true;
-    if(!tournamentMode && BleLink::passListening())sendStatus(false,shots());
+    if(!tournamentMode && BleLink::passListening()) {
+      // With no room now, tick() sends the status, and the button in it, once there is.
+      if(BleLink::passRoom())sendStatus(false,shots());else BleLink::askPassStatus();
+    }
   }
   if(!onPage)return;
-  const uint32_t key=uint32_t(BleLink::passListening())|uint32_t(BleLink::connected())<<1|uint32_t(passLastSync)<<2|uint32_t(shots().total)<<12;
+  const uint32_t key=uint32_t(BleLink::passListening())|uint32_t(BleLink::connected())<<1|uint32_t(passLastSync)<<2|waiting()<<12;
   if(key!=shownKey){shownKey=key;dirty=true;}
 }
 LOOP_HELPER static ControlsUI::PassView view() {
   ControlsUI::PassView v;
   v.on=bluetoothOn;v.app=BleLink::passListening();v.phone=BleLink::connected();v.button=button;v.tournament=tournamentMode;
-  v.waiting=BattlePass::unconfirmed(practice.recent()?practice.recent()->number:0,passConfirmed);v.synced=passLastSync;
+  v.waiting=waiting();v.synced=passLastSync;
   return v;
 }
 }
@@ -2077,6 +2288,11 @@ static bool cardShown() {
 LOOP_HELPER static void report(uint8_t events) {
   if(!events)return;
   dirty=true;
+  if(events&Battle::Session::Withdrawn)Serial.println("BATTLE_WITHDRAWN reason=rival_names_another");
+  // Launched from the Battles pages, which say to: the rival is on the main screen.
+  if((events&Battle::Session::Matched) && (controls.page==Controls::Page::Battles || controls.page==Controls::Page::Rival)) {
+    controls.page=Controls::Page::Main;syncNavigation();
+  }
   const Battle::Rival *r=battle.rival(rivals);
   if(!r)return;
   char name[Battle::NAME_CHARS+1];Battle::displayName(*r,name,sizeof(name));
@@ -2129,7 +2345,6 @@ LOOP_HELPER static void tick(uint32_t now,const Snapshot &s) {
     else if(who.decode(heard.bytes,heard.length))battle.heard(who,rivals);
   }
   battle.tick(now);
-  if(cardShown())battle.presented(now);
   BattleRadio::tick(now,on,s.phase==AnalogTachometer::Phase::Launch,battle,rivals,BleLink::chosenName);
   report(battle.take());
   controls.battlesOn=battlesOn;
@@ -2181,8 +2396,54 @@ LOOP_HELPER static void tickMicPage() {
   if(micListener.fresh())micPageFresh=true;
   if(micPageFresh && now-lastDraw>=MIC_PAGE_FRAME_MS){
     micPageFresh=false;
-    if(controls.page!=Controls::Page::Analysis || (!analysis.replay() && !analysis.results()))dirty=true;
+    if(controls.page!=Controls::Page::Analysis || (!analysis.replay() && !analysis.results() && !spinBrowser.open()))dirty=true;
   }
+}
+// A or B on Analysis's past spins, and the A that opens them: Compare straight
+// from a spin just stopped, the list otherwise. False: the press is Analysis's own.
+LOOP_HELPER static bool pressSpinHistory(bool a) {
+  if(spinBrowser.open()) {
+    if(spinHistory) {if(a)spinBrowser.tapA(*spinHistory);else spinBrowser.tapB(*spinHistory);}
+  } else {
+    if(!a || analysis.running() || analysis.results() || analysis.replay())return false;
+    if(!calibrationCapturePending) {if(analysis.number() && analysis.hasManualStop())spinBrowser.openCompare();else spinBrowser.openList();}
+  }
+  dirty=true;return true;
+}
+// Lists and reads the past spins while one of their pages is open, a little a
+// pass and never beside a pull, a recording or a capture. A save runs on this
+// task too, between two reads; what it changed is listed again before the next.
+LOOP_HELPER static void tickSpinHistory(const Snapshot &s) {
+  static uint32_t listed=0,tried=0,scanned=0;static bool shown=true;
+  if(controls.page!=Controls::Page::Analysis || analysis.running())spinBrowser.close();
+  if(!spinBrowser.open()) {
+    if(spinHistory && controls.page!=Controls::Page::Analysis){spinHistory->~Store();heap_caps_free(spinHistory);spinHistory=nullptr;}
+    return;
+  }
+  const uint32_t now=millis();
+  if(!spinHistory) {
+    if(tried && now-tried<1000)return;
+    tried=now|1;
+    auto *memory=heap_caps_malloc(sizeof(SpinHistory::Store),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!memory)return;
+    spinHistory=new(memory) SpinHistory::Store;listed=tried=0;
+  }
+  if(s.phase==AnalogTachometer::Phase::Launch || motionPending || calibrationCapturePending)return;
+  // The spins in RAM and where each is stored: changes with every capture and save.
+  uint32_t list=1;
+  for(auto *p=firstCalibration;p;p=p->next)list=(list*31+uint32_t(uintptr_t(p)))*31+p->stored.sequence;
+  // An archive that could not be read is tried again each second.
+  if(list!=listed || (!spinHistory->readable() && now-scanned>=1000)) {
+    const bool was=spinHistory->readable();scanned=now;
+    spinHistory->refresh(spiffsFlash,[](auto &&add){
+      for(auto *p=firstCalibration;p;p=p->next)add(p->stored.size?p->stored.sequence:0,p->data(),p->raw);
+    });
+    if(list!=listed || was!=spinHistory->readable())shown=false;
+    listed=list;
+  }
+  if(spinHistory->step(spiffsFlash,spinBrowser.reading()))shown=false;
+  // One frame for several spins read: a full list is 32 of them.
+  if(!shown && now-lastDraw>=100){spinBrowser.settle(*spinHistory);shown=true;dirty=true;}
 }
 static bool interruptAnalysis(uint64_t now) {
   analysis.interrupt(now);
@@ -2245,11 +2506,13 @@ static void navigate(Controls::Effect effect,Controls::Page previous) {
   if(previous!=controls.page){diagnostics=false;motionDemo=false;demo=false;historyOffset=0;}
   switch(effect) {
     case Controls::Effect::AnalysisReplay:
+      if(pressSpinHistory(true))break;
       analysis.toggleReplay(esp_timer_get_time());dirty=true;break;
     case Controls::Effect::AnalysisStop:
+      if(pressSpinHistory(false))break;
       if(analysis.stop(esp_timer_get_time())){captureStoppedCalibration();inactivity.touch(millis());dirty=true;}
       else if(calibrationCapturePending){captureStoppedCalibration();dirty=true;}
-      else if(analysis.nextResult()){inactivity.touch(millis());dirty=true;}
+      else if(analysis.nextResult(AnalysisDetails::pages(analysisResults.details()))){inactivity.touch(millis());dirty=true;}
       break;
     case Controls::Effect::Recap:toggleFeedback();break;
     case Controls::Effect::BeginEdit:
@@ -2264,6 +2527,7 @@ static void navigate(Controls::Effect effect,Controls::Page previous) {
     case Controls::Effect::Apply:commitSetting();break;
     case Controls::Effect::CancelEdit:cancelSettingEdit();break;
     case Controls::Effect::Older:browseOlder();break;
+    case Controls::Effect::HistoryView:historyOffset=0;break;
     case Controls::Effect::NewSession:newSession();break;
     case Controls::Effect::Tournament:
       if(previous==Controls::Page::Tournament && controls.page==previous)
@@ -2272,6 +2536,7 @@ static void navigate(Controls::Effect effect,Controls::Page previous) {
       launchFeedback.clear();tournamentHintUntil=millis()+2500;
       Serial.printf("TOURNAMENT_CHANGE enabled=%d display=%s\n",controls.page==Controls::Page::Tournament,tournamentViewName());
       break;
+    case Controls::Effect::TournamentHint:tournamentHintUntil=millis()+2500;break;
     case Controls::Effect::BeginWipe:beginWipe();break;
     case Controls::Effect::ConfirmWipe:if(wipeConfirmation.confirm(millis()))dirty=true;break;
     case Controls::Effect::CancelWipe:cancelWipe();break;
@@ -2294,12 +2559,11 @@ static void navigate(Controls::Effect effect,Controls::Page previous) {
 static void buttonA(){if(BattleFeed::press(Battle::Button::A))return;const auto p=controls.page;const auto e=controls.tapA();navigate(e,p);}
 static void buttonB(){if(BattleFeed::press(Battle::Button::B))return;const auto p=controls.page;const auto e=controls.tapB();navigate(e,p);}
 LOOP_HELPER static void holdA(){if(BattleFeed::cardShown())return;const auto p=controls.page;const auto e=controls.holdA(launchFeedback.shown());navigate(e,p);}
-LOOP_HELPER static void holdB(){if(BattleFeed::press(Battle::Button::HoldB))return;const auto p=controls.page;const auto e=controls.holdB(launchFeedback.shown());navigate(e,p);}
+LOOP_HELPER static void holdB(){if(BattleFeed::press(Battle::Button::HoldB))return;if(controls.page==Controls::Page::Analysis && spinBrowser.open()){spinBrowser.holdB();dirty=true;return;}const auto p=controls.page;const auto e=controls.holdB(launchFeedback.shown());navigate(e,p);}
 static void beginWipe() {
   restoreRx.cancel();
   wipeFailed=false;wipeConfirmation.begin(millis());
   controls.page=Controls::Page::Wipe;controls.setting=unsigned(Controls::Setting::WipeAll);
-  gestureA.consumed=gestureB.consumed=true;
   syncNavigation();
 }
 static void cancelWipe() {
@@ -2307,7 +2571,6 @@ static void cancelWipe() {
   // After an erase attempt, old RAM must never be saved back into storage.
   controls.page=wipeBlocked?Controls::Page::Wipe:Controls::Page::Settings;
   controls.setting=unsigned(Controls::Setting::WipeAll);
-  gestureA.consumed=gestureB.consumed=true;
   syncNavigation();
 }
 LOOP_HELPER static void restartAfterWipe() {
@@ -2344,14 +2607,14 @@ LOOP_HELPER static void pollWipe(uint32_t now,bool buttonsFresh,const Snapshot &
     if(buttonsFresh && !aDown && !bDown)restartAfterWipe();
     return;
   }
-  const bool clickedA=buttonsFresh && gestureA.click(M5.BtnA.wasPressed(),M5.BtnA.wasHold(),M5.BtnA.wasClicked());
-  const bool clickedB=buttonsFresh && gestureB.click(M5.BtnB.wasPressed(),M5.BtnB.wasHold(),M5.BtnB.wasClicked());
+  const uint32_t warning=screenOnTop();gestureA.aim(warning);gestureB.aim(warning);
+  const bool clickedA=buttonsFresh && gestureA.click(M5.BtnA.wasClicked()),clickedB=buttonsFresh && gestureB.click(M5.BtnB.wasClicked());
   // Launches defer screen redraws. Do not accept an unseen warning or count a
   // hold while the display is frozen; require a new press after measurement.
   const bool measuring=s.phase==AnalogTachometer::Phase::Launch;
   if(measuring)gestureA.consumed=true;
   const bool wasConfirming=wipeConfirmation.active();
-  if(wipeConfirmation.tick(now,aDown,bDown,buttonsFresh && !measuring)) {commitWipe(s);return;}
+  if(wipeConfirmation.tick(now,aDown && gestureA.owner==warning,bDown,buttonsFresh && !measuring)) {commitWipe(s);return;}
   if(!wipeConfirmation.active()) {
     if(wasConfirming){cancelWipe();return;}
     if(!wipeBlocked){cancelWipe();return;}
@@ -2413,6 +2676,7 @@ LOOP_HELPER static void exportHistory() {
 static bool historyUnsaved(){return historyLog.isOpen()?practice.generation()!=loggedHistory:practiceStore.pending(practice);}
 static bool bestsUnsaved(){return historyLog.isOpen()?personalBests.generation()!=loggedBests:bestStore.pending(personalBests);}
 static bool logHistory() {
+  if(bootFrom.history.unread)return false;
 #if LAUNCHLAB_HIL
   if(Hil::nvsWrite("history",PracticeHistory::IMAGE_BYTES))return false;
 #endif
@@ -2420,6 +2684,7 @@ static bool logHistory() {
   loggedHistory=practice.generation();return true;
 }
 static bool logBests() {
+  if(bootFrom.bests.unread)return false;
 #if LAUNCHLAB_HIL
   if(Hil::nvsWrite("best",32))return false;
 #endif
@@ -2440,45 +2705,62 @@ static bool logRivals() {
 // in NVS is logged at the next save. A record NVS lost behind this firmware's
 // back (Wipe all on 0.15-0.17) is not loaded, and the empty one is logged over
 // it at once, so neither this firmware nor a rollback to 0.18-0.20.10 loads it.
-static struct {HistoryLog::Source history=HistoryLog::Source::None,bests=HistoryLog::Source::None,power=HistoryLog::Source::None;bool nvsLost=false;} bootFrom;
 // NVS without a single namespace: erased since anything used it, as the
 // Arduino core erases it at boot after NO_FREE_PAGES or NEW_VERSION_FOUND. An
 // old firmware's Wipe all leaves its namespaces (history_log.h).
 static bool nvsVirgin(){nvs_stats_t stats{};return nvs_get_stats(nullptr,&stats)==ESP_OK && stats.namespace_count==0;}
 // Lost, not wiped: the log's records stop saying NVS held their copies, so
 // they load. Before anything creates a namespace, so a power cut here leaves
-// NVS virgin and the next boot does it again.
+// NVS virgin and the next boot does it again. A record the flash refused to
+// take again loads on this boot all the same (bootFrom.nvsLost).
 static void disownLostNvs(bool virgin) {
   bootFrom.nvsLost=virgin;
-  if(virgin && historyLog.isOpen())Serial.printf("HISTORY_LOG_NVS_LOST disowned=%d\n",historyLog.disown());
+  if(!virgin || !historyLog.isOpen())return;
+  int disowned=-1;for(unsigned k=0;k<3 && disowned<0;++k)disowned=historyLog.disown();
+  Serial.printf("HISTORY_LOG_NVS_LOST disowned=%d\n",disowned);
 }
 static void pickLoggedPower(HistoryLog::Nvs nvs) {
   std::unique_ptr<PowerDiagnostics::Image> logged(new(std::nothrow) PowerDiagnostics::Image);uint32_t mirrored=0;
   const bool inLog=logged && historyLog.isOpen() && historyLog.loadPower(*logged,mirrored);
+  if(bootFrom.nvsLost)mirrored=HistoryLog::NOT_MIRRORED;
   bootFrom.power=HistoryLog::pick(inLog,mirrored,nvs,powerMirror);
   if(bootFrom.power==HistoryLog::Source::Log)powerLog=*logged;
   else if(bootFrom.power==HistoryLog::Source::None && inLog){powerLog.checksum=PowerDiagnostics::hash(powerLog);historyLog.savePower(powerLog,powerMirror);}
 }
-static void pickLoggedBests(bool bestsInNvs) {
-  Appearance::Bests logged;uint32_t mirrored=0;const bool inLog=historyLog.isOpen() && historyLog.loadBests(logged,mirrored);
-  const auto nvs=bestsInNvs?HistoryLog::Nvs::Found:bestStore.ready() && !bestStore.present()?HistoryLog::Nvs::Absent:HistoryLog::Nvs::Unreadable;
-  const auto from=bootFrom.bests=HistoryLog::pick(inLog,mirrored,nvs,personalBests.generation());
-  if(from==HistoryLog::Source::Log)personalBests=logged;
-  loggedBests=from==HistoryLog::Source::Log?personalBests.generation():~personalBests.generation();
-  if(from==HistoryLog::Source::None && inLog && historyLog.saveBests(personalBests,bestStore.savedGeneration()))loggedBests=personalBests.generation();
+// At boot. NVS's copy that is there and does not load stays as it is: nothing
+// is written over it.
+static void loadPowerLog() {
+  PowerDiagnostics::fresh(powerLog);
+  PowerDiagnostics::Image loaded;auto nvs=HistoryLog::Nvs::Unreadable;
+  powerLogReady=NvsRecord::open(powerPrefs,"ll-power");
+  if(powerLogReady) {
+    const auto got=NvsRecord::read(powerPrefs,"log",&loaded,sizeof(loaded));
+    if(got==NvsRecord::Read::Absent)nvs=HistoryLog::Nvs::Absent;
+    else if(got==NvsRecord::Read::Ok && PowerDiagnostics::valid(loaded)){powerLog=loaded;powerMirror=loaded.checksum;nvs=HistoryLog::Nvs::Found;}
+    else{powerLogReady=false;Serial.println("POWER_LOG_NOTICE invalid_existing_log_retained");}
+  }
+  pickLoggedPower(nvs);
 }
-static void pickLoggedHistory() {
-  if(!historyLog.isOpen())return;
-  std::unique_ptr<PracticeHistory> logged(new(std::nothrow) PracticeHistory);uint32_t mirrored=0;
-  const bool inLog=logged && historyLog.loadHistory(*logged,mirrored);
-  const auto nvs=practiceStore.found()?HistoryLog::Nvs::Found:practiceStore.ready()?HistoryLog::Nvs::Absent:HistoryLog::Nvs::Unreadable;
-  const auto from=bootFrom.history=HistoryLog::pick(inLog,mirrored,nvs,practiceStore.savedGeneration());
-  if(from==HistoryLog::Source::Log){practice=*logged;saveError=false;}
-  loggedHistory=from==HistoryLog::Source::Log?practice.generation():~practice.generation();
-  if(from==HistoryLog::Source::None && inLog && historyLog.saveHistory(practice,practiceStore.savedGeneration()))loggedHistory=practice.generation();
-  Serial.printf("HISTORY_LOG_LOAD from=%s log_generation=%lu mirrored=%lu nvs_generation=%lu nvs_found=%d bests_from=%s power_from=%s nvs_lost=%d\n",
-    HistoryLog::name(from),inLog?(unsigned long)logged->generation():0ul,(unsigned long)mirrored,(unsigned long)practiceStore.savedGeneration(),
-    practiceStore.found(),HistoryLog::name(bootFrom.bests),HistoryLog::name(bootFrom.power),bootFrom.nvsLost);
+// At boot (the store has just loaded), and from resolveUnread().
+static void pickLoggedBests(bool boot=true) {
+  HistoryLog::choose(historyLog,bestStore,personalBests,bootFrom.bests,loggedBests,bootFrom.nvsLost,boot);
+}
+static void pickLoggedHistory(bool boot=true) {
+  auto &c=bootFrom.history;
+  HistoryLog::choose(historyLog,practiceStore,practice,c,loggedHistory,bootFrom.nvsLost,boot);
+  if(boot && c.from==HistoryLog::Source::Log)saveError=false;
+  if(historyLog.isOpen())Serial.printf("HISTORY_LOG_LOAD from=%s log_generation=%lu mirrored=%lu nvs_generation=%lu nvs_found=%d bests_from=%s power_from=%s nvs_lost=%d unread=%d\n",
+    HistoryLog::name(c.from),(unsigned long)c.inLog,(unsigned long)c.mirrored,(unsigned long)practiceStore.savedGeneration(),
+    practiceStore.found(),HistoryLog::name(bootFrom.bests.from),HistoryLog::name(bootFrom.power),bootFrom.nvsLost,c.unread);
+}
+// A copy of history or bests that was there at boot and did not read may be
+// the newest one, so it is asked for again before anything builds on the copy
+// in use: a pull's number, a save, a backup, a restore. False while the log's
+// has not read. Costs nothing without such a copy, and never writes NVS.
+static bool resolveUnread() {
+  if(bootFrom.history.unread || practiceStore.unread())pickLoggedHistory(false);
+  if(bootFrom.bests.unread || bestStore.unread())pickLoggedBests(false);
+  return !bootFrom.history.unread && !bootFrom.bests.unread;
 }
 // At boot, before sampling starts: the first boot of 0.18 formats the
 // partition (blank, erased or another firmware's bytes) in under a second.
@@ -2486,7 +2768,9 @@ static void openHistoryLog() {
   if(!spiffsFlash.begin()){Serial.println("HISTORY_LOG_BOOT state=no_partition");return;}
   const int64_t started=esp_timer_get_time();
   using Open=HistoryLog::Store<SpiffsFlash>::Log::Open;
-  const auto opened=historyLog.open(spiffsFlash);
+  // Without the log this boot would show the older copy in NVS and save over it, so one failed read is not final.
+  auto opened=Open::Failed;
+  for(unsigned k=0;k<3 && opened==Open::Failed;++k)opened=historyLog.open(spiffsFlash);
   Serial.printf("HISTORY_LOG_BOOT state=%s ready_sectors=%u us=%lld\n",opened==Open::Ready?"ready":opened==Open::Formatted?"formatted":
     opened==Open::Unsupported?"unsupported_layout":"failed",historyLog.isOpen()?historyLog.log().readyCount():0u,
     (long long)(esp_timer_get_time()-started));
@@ -2607,11 +2891,12 @@ LOOP_HELPER static void saveHistory(uint32_t now,const Snapshot &s) {
   // No maximum-age override: a long practice bout stays in RAM until quiet.
   // Automatic sleep still forces a verified flush before entering standby.
   lastSaveTry=now;
+  resolveUnread();
   if(logged) {
     // Program-only writes: the ADC keeps sampling, so a pull that starts now
     // is measured however long the write takes.
     const int64_t started=esp_timer_get_time();
-    const bool saved=(!history || logHistory()) && (!best || logBests());
+    const bool historySaved=!historyUnsaved() || logHistory(),bestSaved=!best || logBests(),saved=historySaved && bestSaved;
     maxSaveUs=std::max(maxSaveUs,uint32_t(esp_timer_get_time()-started));
     if(saved){++saveCount;saveError=false;historyPendingSince=0;}else {++saveErrors;saveError=true;}
     lastSaveTry=millis();
@@ -2621,7 +2906,7 @@ LOOP_HELPER static void saveHistory(uint32_t now,const Snapshot &s) {
   }
   if(!acquisition.request(fault?Action::IdleCheckpointBegin:Action::HistoryIdleCheckpointBegin,s.launches))return;
   const int64_t started=esp_timer_get_time();
-  const bool saved=(!history || practiceStore.save(practice)) && (!best || bestStore.save(personalBests));
+  const bool historySaved=!history || practiceStore.save(practice),bestSaved=!best || bestStore.save(personalBests),saved=historySaved && bestSaved;
   maxSaveUs=std::max(maxSaveUs,uint32_t(esp_timer_get_time()-started));
   if(saved){++saveCount;saveError=false;historyPendingSince=0;}else {++saveErrors;saveError=true;}
   if(!acquisition.request(Action::CheckpointEnd))Serial.println("HISTORY_ERROR ADC checkpoint resume failed");
@@ -2668,7 +2953,7 @@ LOOP_HELPER static bool routeEvent(const Snapshot &event,uint32_t now,bool celeb
     lastBelowMin=event.belowMin;
     Serial.printf("LAUNCH_BELOW_MIN rpm=%.1f min_rpm=%.0f count=%lu t_us=%llu\n",event.belowMinRpm,event.minRpm,
       (unsigned long)event.belowMin,(unsigned long long)event.detectorUs);
-    if(another && launchFeedback.shown() && !tournamentMode && !historyPage && !diagnostics) {
+    if(another && launchFeedback.shown() && resultPage()) {
       launchFeedback.clear();dirty=true;
       Serial.printf("MAIN_FEEDBACK shown=0 reason=below_min t_ms=%lu\n",(unsigned long)now);
     }
@@ -2679,7 +2964,8 @@ LOOP_HELPER static bool routeEvent(const Snapshot &event,uint32_t now,bool celeb
       event.valid,event.resultRpm,(unsigned long)event.revolutions,event.amplitude,event.startNoise,
       (unsigned long)event.launches,event.endName(),(unsigned long long)event.detectorUs);
     followAnalysisLaunch(event);
-    if(controls.page==Controls::Page::WearCheck) {
+    if(event.valid && !event.wearCheck)resolveUnread();  // the pull is numbered after the newest one there is
+    if(event.wearCheck) {
       const auto stageBefore=controls.wear.stage();
       const auto stepBefore=controls.wear.step();
       const auto outcome=controls.wear.observeBurst(event.launches,event.valid,event.resultRpm,level.reading(now));
@@ -2739,9 +3025,10 @@ LOOP_HELPER static ShutdownFlush flushForShutdown(uint32_t now,const Snapshot &s
   // and is retried if the device stays on.
   writeSettings();
   saveStartMarks();
+  resolveUnread();
   const bool historyFirst=practiceStore.savedGeneration()==HistoryLog::NOT_MIRRORED,bestFirst=bestStore.savedGeneration()==HistoryLog::NOT_MIRRORED;
-  bool historyFailed=practiceStore.pending(practice) && (!practiceStore.ready() || !practiceStore.save(practice));
-  bool bestFailed=bestStore.pending(personalBests) && (!bestStore.ready() || !bestStore.save(personalBests));
+  bool historyFailed=practiceStore.pending(practice) && (bootFrom.history.unread || !practiceStore.ready() || !practiceStore.save(practice));
+  bool bestFailed=bestStore.pending(personalBests) && (bootFrom.bests.unread || !bestStore.ready() || !bestStore.save(personalBests));
   // NVS's first copy, logged at once (history_log.h): the log's record said NVS held none.
   if(historyLog.isOpen()) {
     if(historyFirst && practiceStore.savedGeneration()!=HistoryLog::NOT_MIRRORED)logHistory();
@@ -2784,13 +3071,15 @@ LOOP_HELPER static ShutdownFlush flushForShutdown(uint32_t now,const Snapshot &s
   return ShutdownFlush::Ready;
 }
 
-// The USB-retained standby's timer re-check (shake_wake.h): on a charger
-// only; with a computer attached the PM1 IRQ alone ends it.
+// The USB-retained standby's timer re-check (shake_wake.h), slow with a
+// computer attached.
 static uint64_t standbyRecheckUs() {
 #if LAUNCHLAB_HIL
   if(hilStandbyRecheckS)return uint64_t(hilStandbyRecheckS)*1000000;
 #endif
-  return usbAwake.sof() || usbAwake.remembered()?0:StickS3ShakeWake::USB_RECHECK_US;
+  // A computer, including one whose SOF stopped (asleep, past HOST_RETAIN_MS):
+  // each timer re-check attaches and drops its port.
+  return usbAwake.sof() || usbAwake.remembered() || usbAwake.retainExpired()?StickS3ShakeWake::HOST_RECHECK_US:StickS3ShakeWake::USB_RECHECK_US;
 }
 #if LAUNCHLAB_HIL
 // !sleepdry: the wake state the sleep set up, read back where it would have
@@ -2816,10 +3105,13 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
 #if LAUNCHLAB_HIL
   if(!Hil::allowSleep.load())return;
   const bool dry=Hil::sleepDry.load();  // The rig's host is attached: never really sleep.
+  // The dry run passes over the rig's USB host, unless `!hostgone` asks the
+  // policy to judge a host whose SOF stopped.
+  const bool usbIgnored=dry && !Hil::hostGone.load();
 #else
-  constexpr bool dry=false;
+  constexpr bool dry=false,usbIgnored=false;
 #endif
-  if(usbAwake.inhibited(now) && !dry)return;
+  if(usbAwake.inhibited(now) && !usbIgnored)return;
   if(controls.page==Controls::Page::Analysis && analysis.running())return;
   if(PhoneLinkAwake::holds(BleLink::connected(),inactivity.sinceUse(now)))return;
   const bool measuring=opticalGuard.measuring(now,s.phase==AnalogTachometer::Phase::Launch);
@@ -2828,7 +3120,7 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
   // Recheck immediately at the timer boundary; periodic polling alone could
   // leave a just-attached computer unnoticed for up to 250ms.
   pollUsbAwake(now,s,true);
-  if((usbAwake.inhibited(now) && !dry) || !inactivity.due(now,measuring))return;
+  if((usbAwake.inhibited(now) && !usbIgnored) || !inactivity.due(now,measuring))return;
   if(analysisHoldsShutdown(now,now))return;
   if(micListener.holdsSleep(now)){leaveMicPage();return;}
   if(!micListener.off())Serial.println("POWER_OFF_NOTICE mic_stop_timeout");
@@ -2846,7 +3138,7 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
   opticalGuard.clear();
   // A host may attach while the forced history flush is blocking.
   pollUsbAwake(millis(),acquisition.snapshot(),true);
-  if(usbAwake.inhibited(millis()) && !dry) {
+  if(usbAwake.inhibited(millis()) && !usbIgnored) {
     if(!acquisition.request(Action::CheckpointEnd))acquisition.request(Action::Pin,s.pin);
     return;
   }
@@ -2903,7 +3195,7 @@ LOOP_HELPER static void autoPowerOff(uint32_t now,const Snapshot &s) {
           if(dry)hilSleepDryReport(plan);
 #endif
           Serial.println(dry?"POWER_OFF_DEFERRED sleep_dry_run":"POWER_OFF_DEFERRED usb_host_attached_before_sleep");
-        } else {usbStandby={UsbStandby::MAGIC,!plan.armImu};shakeWake.sleep(standbyRecheckUs());usbStandby.magic=0;}
+        } else {usbStandby={UsbStandby::MAGIC,!plan.armImu,standbyRecheckUs()};shakeWake.sleep(usbStandby.recheckUs);usbStandby.magic=0;}
         --powerLog.sleeps;powerLog.next=previousPowerNext;powerLog.count=previousPowerCount;
         powerLog.records[previousPowerNext]=previousPowerRecord;powerLogDirty=true;
         sleepReceipt.magic=0;powerLog.pendingSleep=0;
@@ -2937,7 +3229,8 @@ LOOP_HELPER static void pollPowerKey(uint32_t now) {
   lastPowerKeyRead=now;
   const bool click=powerKey().takeClick();
   imuAcquisition.unlock();
-  if(!click || powerKeyRequested)return;
+  if(!click || (powerKeyRequested && !emptyBatteryOff))return;
+  emptyBatteryOff=false;
   powerKeyRequested=true;powerKeyRequestedAt=now;inactivity.touch(now);
   Serial.println("POWER_KEY click=1 action=power_off");
 }
@@ -2946,7 +3239,7 @@ LOOP_HELPER static void pollPowerKey(uint32_t now) {
 // A measured burst or motion capture finishes first. Manual power-off stays
 // manual: shake wake is not armed and the side key turns the unit back on.
 LOOP_HELPER static void powerKeyOff(uint32_t now,const Snapshot &s) {
-  if(!powerKeyRequested)return;
+  if(!powerKeyRequested){emptyBatteryOff=false;return;}
   if(wipeBlocked){powerKeyRequested=false;Serial.println("POWER_KEY_IGNORED wipe_in_progress");return;}
   // The burst being measured finishes first. Marks still there after
   // POWER_KEY_WAIT_MS are not a pull, so the off then stops sampling anyway
@@ -2966,11 +3259,19 @@ LOOP_HELPER static void powerKeyOff(uint32_t now,const Snapshot &s) {
   }
   // A discarded capture cannot be saved by a later click. Finish the bounded save policy.
   if(flushed==ShutdownFlush::SaveFailed && shutdownSaves.captureLost)return;
+  // The waits above can take seconds, and a charger may be in by now.
+  if(emptyBatteryOff && flushed==ShutdownFlush::Ready) {
+    readBattery(now);
+    if(!emptyBatteryOff) {
+      if(!acquisition.request(Action::CheckpointEnd))acquisition.request(Action::Pin,s.pin);
+      return;
+    }
+  }
   powerKeyRequested=false;
   if(flushed==ShutdownFlush::SaveFailed)return; // Stay on; the save error is shown.
   if(controls.page==Controls::Page::Wipe)cancelWipe();
   cancelSettingEdit();
-  Serial.printf("POWER_OFF reason=power_key records=%u saved=%d forced=%d\n",practice.size(),!saveError,late);
+  Serial.printf("POWER_OFF reason=%s records=%u saved=%d forced=%d\n",emptyBatteryOff?"battery_empty":"power_key",practice.size(),!saveError,late);
   const uint32_t previousPowerNext=powerLog.next,previousPowerCount=powerLog.count;
   const auto previousPowerRecord=powerLog.records[previousPowerNext];
   ++powerLog.sleeps;powerLog.pendingSleep=1;powerRecord(PowerDiagnostics::Sleep);
@@ -2980,7 +3281,7 @@ LOOP_HELPER static void powerKeyOff(uint32_t now,const Snapshot &s) {
   soundPlayer.shutdown();
   // PM1 removes battery power. USB can keep the ESP32 powered, so it deep
   // sleeps until the next click asserts the IRQ line; the IMU is not armed.
-  if(imuAcquisition.lock()){usbStandby={UsbStandby::MAGIC,true};shakeWake.sleep(standbyRecheckUs());usbStandby.magic=0;imuAcquisition.unlock();}
+  if(imuAcquisition.lock()){usbStandby={UsbStandby::MAGIC,true,standbyRecheckUs()};shakeWake.sleep(usbStandby.recheckUs);usbStandby.magic=0;imuAcquisition.unlock();}
   --powerLog.sleeps;powerLog.next=previousPowerNext;powerLog.count=previousPowerCount;
   powerLog.records[previousPowerNext]=previousPowerRecord;powerLogDirty=true;
   sleepReceipt.magic=0;powerLog.pendingSleep=0;savePowerLog();
@@ -3013,7 +3314,7 @@ LOOP_HELPER static void wipeBlockedPowerOff(uint32_t now) {
   soundPlayer.shutdown();
   // As the side key's own off: PM1 removes battery power; on USB the ESP32
   // deep sleeps until the key (or the re-check). The IMU is not armed.
-  if(imuAcquisition.lock()){usbStandby={UsbStandby::MAGIC,true};shakeWake.sleep(standbyRecheckUs());usbStandby.magic=0;imuAcquisition.unlock();}
+  if(imuAcquisition.lock()){usbStandby={UsbStandby::MAGIC,true,standbyRecheckUs()};shakeWake.sleep(usbStandby.recheckUs);usbStandby.magic=0;imuAcquisition.unlock();}
   if(!darkDisplay.panelAsleep){M5.Display.wakeup();frameRows.invalidate();M5.Display.setBrightness(backlightValue());}
   dirty=true;
   Serial.println("POWER_OFF_DEFERRED reason=pm1_power_off_refused wipe_blocked=1 retry_s=60");
@@ -3037,6 +3338,7 @@ LOOP_HELPER static void restartForBluetooth(uint32_t now,const Snapshot &s) {
     return;
   }
   if(!savePowerLog())Serial.println("POWER_LOG_NOTICE restart_checkpoint_failed");
+  if(controls.page==Controls::Page::Bluetooth && !saveWakeNavigation())prefs.remove("wake_nav");  // back to this page (Controls::afterRestart)
   Serial.printf("BLUETOOTH_RESTART on=%d records=%u saved=1\n",bluetoothOn,practice.size());
   UsbTx::drain(200);delay(150);ESP.restart();
 }
@@ -3045,6 +3347,8 @@ LOOP_HELPER static void restartForBluetooth(uint32_t now,const Snapshot &s) {
 // flushed are included. Lines are BACKUP_DATA base64; the host checks the
 // checksum inside the container.
 LOOP_HELPER static void exportBackup() {
+  if(!resolveUnread()){Serial.println("BACKUP_ERROR history_unread");return;}
+  if(!TrainingSetting::rejoin(prefs,trainingProgress,trainingProgressWaits)){Serial.println("BACKUP_ERROR training_unread");return;}
   auto contents=std::unique_ptr<DeviceBackup::Contents>(new(std::nothrow) DeviceBackup::Contents);
   if(!contents){Serial.println("BACKUP_ERROR out_of_memory");return;}
   contents->practice=practice;contents->look=appearance;contents->bests=personalBests;
@@ -3128,6 +3432,26 @@ LOOP_HELPER static void finishRestore(const Snapshot &s) {
     contents->runtime);
   if(motionPending || s.phase==AnalogTachometer::Phase::Launch || !acquisition.request(Action::IdleCheckpointBegin,s.launches)) {
     Serial.println("RESTORE_ERROR reason=busy written=0");return;
+  }
+  // The restart after it drops RAM: what the backup does not carry (Bluetooth, the
+  // compass, battles, a phone's bond, the start marks) and still waits for its save goes in first,
+  // twice if it must. While one is refused, so is the restore: asked for again it tries again, and
+  // the LIMIT-th in a row goes ahead, or a unit whose NVS takes nothing more could never be restored.
+  const uint32_t carried=SettingsSave::BACKED_UP|(contents->hasMilestones?SettingsSave::Milestones:0u)|(contents->hasTraining?SettingsSave::Training:0u);
+  const char *unsaved=nullptr;
+  for(unsigned tries=0;tries<2 && (!tries || unsaved);++tries) {
+    writeSettings();saveStartMarks();
+    // Else a refused restore would put the older history, or Training's empty record, back over them.
+    const bool resolved=resolveUnread();
+    const bool played=TrainingSetting::ask(prefs,trainingProgress,trainingProgressWaits);
+    const bool battles=rivalsUnsaved() && !logRivals();
+    unsaved=settingsSave.pending()&~carried?"choice_unsaved":battles?"battles_unsaved":!resolved?"history_unread":!played && contents->hasTraining?"training_unread":nullptr;
+  }
+  if(!unsaved)restoreSaves.clear();
+  else if(restoreSaves.refused())Serial.printf("RESTORE_NOTICE %s lost=1\n",unsaved);
+  else {
+    if(!acquisition.request(Action::CheckpointEnd))Serial.println("RESTORE_ERROR ADC checkpoint resume failed");
+    Serial.printf("RESTORE_ERROR reason=%s written=0\n",unsaved);return;
   }
   RestoreEffects effects;
   DeviceRestore::Device<SpiffsFlash,RestoreEffects> device{practiceStore,appearanceStore,bestStore,motionStore,themeStore,milestoneStore,effectSetStore,
@@ -3254,15 +3578,37 @@ LOOP_HELPER static void finishThemeRequest(const Snapshot &s) {
   // A selection that fell back is saved like any other setting.
   saveSettings(millis(),acquisition.snapshot(),true);dirty=true;
 }
+LOOP_HELPER static void finishLogoRequest(const Snapshot &s) {
+  auto fail=[](const char *why){Serial.printf("LOGO_ERROR reason=%s\n",why);themeReply();};
+  TournamentLogo::Record request;size_t n=0;
+  if(!themeRx.take(request.data,sizeof(request.data),n) || n!=TournamentLogo::BYTES || !request.valid())return fail("invalid");
+  if(tournamentMode || motionPending || s.phase==AnalogTachometer::Phase::Launch)return fail("busy");
+  if(request.present()) {
+    unsigned available=0;
+    const unsigned own=NvsBudget::blobEntries(TournamentLogo::BYTES);
+    const unsigned needed=NvsBudget::optionalNeeded(own,prefs.isKey(TournamentLogo::KEY)?0:own,
+      NvsBudget::blobEntries(PracticeHistory::IMAGE_BYTES));
+    if(!nvsAvailable(available) || available<needed)return fail("nvs_space");
+  }
+  if(!acquisition.request(Action::IdleCheckpointBegin,s.launches))return fail("busy");
+  const bool ok=request.save(prefs);
+  if(!acquisition.request(Action::CheckpointEnd))Serial.println("LOGO_NOTICE adc_checkpoint_resume_failed");
+  dirty=true;
+  // The write may have landed all the same: show what the next start loads.
+  if(!ok){tournamentLogo={};tournamentLogo.load(prefs);return fail("write_failed");}
+  tournamentLogo=request;
+  Serial.printf("LOGO_OK present=%u\n",unsigned(request.present()));themeReply();
+}
 LOOP_HELPER static void pollThemeRequest(const Snapshot &s) {
+  const char *kind=logoRequest?"LOGO":"THEME";
   const uint32_t now=millis();
-  if(themeRx.timedOut(now)){themeRx.cancel();usbCommands.refused(now,themeRx.midLine());Serial.println("THEME_ERROR reason=timeout written=0");themeReply();return;}
+  if(themeRx.timedOut(now)){themeRx.cancel();usbCommands.refused(now,themeRx.midLine());Serial.printf("%s_ERROR reason=timeout written=0\n",kind);themeReply();return;}
   for(unsigned n=0;n<256 && themeRx.active() && Serial.available();++n) {
     inactivity.touch(now);
     switch(themeRx.feed(Serial.read(),now)) {
-      case DeviceBackup::Receiver::Event::Chunk:Serial.printf("THEME_CHUNK chars=%u\n",themeRx.received());themeReply();break;
-      case DeviceBackup::Receiver::Event::Complete:finishThemeRequest(s);break;
-      case DeviceBackup::Receiver::Event::Error:usbCommands.refused(now,true);Serial.printf("THEME_ERROR reason=%s written=0\n",themeRx.error());themeReply();break;
+      case DeviceBackup::Receiver::Event::Chunk:Serial.printf("%s_CHUNK chars=%u\n",kind,themeRx.received());themeReply();break;
+      case DeviceBackup::Receiver::Event::Complete:if(logoRequest)finishLogoRequest(s);else finishThemeRequest(s);break;
+      case DeviceBackup::Receiver::Event::Error:usbCommands.refused(now,true);Serial.printf("%s_ERROR reason=%s written=0\n",kind,themeRx.error());themeReply();break;
       case DeviceBackup::Receiver::Event::None:break;
     }
   }
@@ -3640,7 +3986,9 @@ static_assert(USB_RX_BUFFER_BYTES>=2*((Milestones::Request::BYTES+2)/3*4+2) &&
               "a request line must fit the USB RX queue");
 // A timer wake from a USB-retained standby (shake_wake.h): while USB is still
 // there, sleep again before anything starts or lights; unplugged, or the PM1
-// unreadable, boot and finish the power-off on battery (finishStandby).
+// unreadable, boot and finish the power-off on battery (finishStandby). PM1 can
+// go on reading 5 V with the cable gone (usb_awake.h), so sleeping again repeats
+// the power-off: it cuts the rail then, and with the cable in changes nothing.
 static void recheckUsbStandby(esp_sleep_wakeup_cause_t cause) {
   if(usbStandby.magic!=UsbStandby::MAGIC || cause!=ESP_SLEEP_WAKEUP_TIMER)return;
   uint8_t source=0,mask=0xff;bool read=false;
@@ -3656,8 +4004,14 @@ static void recheckUsbStandby(esp_sleep_wakeup_cause_t cause) {
   if(read && (source&UsbHostAwake::VIN_MASK)) {
     pinMode(POWER_KEY_IRQ_PIN,INPUT_PULLUP);
     const bool irq=digitalRead(POWER_KEY_IRQ_PIN);
-    const uint64_t timer=standbyRecheckUs();
-    if(StickS3ShakeWake::deepSleepWakes(!timer && (!irq || (mask&PM1_VIN_REMOVED_IRQ))?StickS3ShakeWake::USB_RECHECK_US:timer,irq))esp_deep_sleep_start();
+    const uint64_t timer=!irq || (mask&PM1_VIN_REMOVED_IRQ)?std::min(usbStandby.recheckUs,StickS3ShakeWake::USB_RECHECK_US):usbStandby.recheckUs;
+    if(StickS3ShakeWake::deepSleepWakes(timer,irq)) {
+      M5.In_I2C.begin(I2C_NUM_1,GPIO_NUM_47,GPIO_NUM_48);
+      for(unsigned attempt=0;attempt<3 && !M5.In_I2C.writeRegister8(0x6E,StickS3ShakeWake::POWER_COMMAND,StickS3ShakeWake::POWER_OFF,100000);++attempt)delay(1);
+      M5.In_I2C.release();
+      delay(30);
+      esp_deep_sleep_start();
+    }
   }
   finishStandby=true;
 }
@@ -3746,17 +4100,10 @@ void setup() {
   }
   openHistoryLog();
   disownLostNvs(nvsWasVirgin);
-  prefs.begin("launchlab-mini",false);
-  powerLogReady=powerPrefs.begin("ll-power",false);
-  PowerDiagnostics::fresh(powerLog);
-  bool powerInNvs=false;
-  if(powerLogReady && powerPrefs.isKey("log")){
-    PowerDiagnostics::Image loaded;
-    if(powerPrefs.getBytesLength("log")==sizeof(loaded) && powerPrefs.getBytes("log",&loaded,sizeof(loaded))==sizeof(loaded)
-      && PowerDiagnostics::valid(loaded)){powerLog=loaded;powerInNvs=true;powerMirror=loaded.checksum;}
-    else {powerLogReady=false;Serial.println("POWER_LOG_NOTICE invalid_existing_log_retained");}
-  }
-  pickLoggedPower(powerInNvs?HistoryLog::Nvs::Found:powerLogReady && !powerPrefs.isKey("log")?HistoryLog::Nvs::Absent:HistoryLog::Nvs::Unreadable);
+  // Every settings save of this boot goes through this handle.
+  if(!NvsRecord::open(prefs,"launchlab-mini"))Serial.println("SETTINGS_OPEN_FAILED");
+  tournamentLogo.load(prefs);
+  loadPowerLog();
   ++powerLog.boots;
   const bool wakingFromStandby=powerLog.pendingSleep;
   uint8_t loggedWake=pm1WakeValid?pm1WakeFlags:0;
@@ -3777,6 +4124,7 @@ void setup() {
     Controls::State restored;uint8_t restoredView=0;
     const bool valid=Controls::decodeWake(prefs.getUInt("wake_nav",0),restored,restoredView);
     const bool consumed=prefs.remove("wake_nav");
+    if(valid && esp_reset_reason()==ESP_RST_SW)Controls::afterRestart(restored);
     if(valid && consumed){controls=restored;tournamentView=TournamentView(restoredView);syncNavigation();restoredNavigation=true;}
     Serial.printf("WAKE_NAV_RESTORE valid=%d consumed=%d page=%u view=%u\n",valid,consumed,unsigned(controls.page),unsigned(tournamentView));
   }
@@ -3813,17 +4161,21 @@ void setup() {
   bluetoothAtBoot=bluetoothOn;
   if(!ShakeWakeSetting::load(prefs,shakeToWake))Serial.println("SHAKE_WAKE_SETTING_NOTICE invalid_saved_value_retained_using_on");
   unusedWakes=prefs.getUChar(UnusedWakes::KEY,0);
+  if(!CompassSetting::load(prefs,compassMode))Serial.println("COMPASS_SETTING_NOTICE invalid_saved_value_retained_using_right");
   if(!BatteryIconSetting::load(prefs,batteryIcon))Serial.println("BATTERY_ICON_SETTING_NOTICE invalid_saved_value_retained_using_on");
   if(!MinRpmSetting::load(prefs,minRpmSteps))Serial.printf("MIN_RPM_SETTING_NOTICE invalid_saved_value_retained_using_%u\n",unsigned(MinRpm::rpm(minRpmSteps)));
   if(!BattlesSetting::load(prefs,battlesOn,battleMatchTo))Serial.println("BATTLES_SETTING_NOTICE invalid_saved_value_retained_using_on");
-  if(!TrainingSetting::load(prefs,trainingProgress))Serial.println("TRAINING_NOTICE unreadable_record_starting_empty");
+  if(!TrainingSetting::load(prefs,trainingProgress,&trainingProgressWaits))Serial.println("TRAINING_NOTICE unreadable_record_starting_empty");
+  // After wake navigation, which starts from fresh controls.
+  if(!TrainingSetupSetting::load(prefs,controls.training,&trainingSetupWaits))Serial.println("TRAINING_NOTICE unreadable_setup_using_defaults");
+  savedTraining=controls.training;
   if(!DisplayFlipSetting::load(prefs,displayFlipped))Serial.println("DISPLAY_SETTING_NOTICE invalid_record_retained_using_flip_off_default");
   if(!MountOrientationSetting::load(prefs,mountMode))Serial.println("MOUNT_SETTING_NOTICE invalid_record_retained_using_top_default");
   liveMount=mountMode;
   if(!appearanceStore.begin(appearance,"ll-appearance","cfg0","cfg1"))Serial.println("APPEARANCE_NOTICE invalid_record_retained_using_defaults");
-  const bool bestsInNvs=bestStore.begin(personalBests,"ll-bests","best0","best1") && bestStore.present();
+  bestStore.begin(personalBests,"ll-bests","best0","best1");
   if(!bestStore.ready() || bestStore.damaged())Serial.println("BEST_NOTICE invalid_record_retained_celebration_disabled");
-  pickLoggedBests(bestsInNvs);
+  pickLoggedBests();
   if(themeStore.begin(themeLibrary)==ThemeStore::Status::Unreadable)Serial.println("THEME_NOTICE invalid_record_retained_using_default_colors");
   // 0.17's slots, a packed record for a wider table, else 0.15's carried over (milestone_store.h).
   milestoneStore.begin(milestones);
@@ -3873,6 +4225,7 @@ void setup() {
   screenReady=screen.createSprite(M5.Display.width(),M5.Display.height())!=nullptr;
   if(!screenReady){screen.setPsram(!canvasPsram);screenReady=screen.createSprite(M5.Display.width(),M5.Display.height())!=nullptr;}
   if(!screenReady)Serial.println("DISPLAY_NOTICE direct_draw_fallback");
+  else CanvasText::begin(screen);
   if(saveError)Serial.println("HISTORY_ERROR storage unavailable; existing bytes retained");
   M5.BtnA.setHoldThresh(1000);M5.BtnB.setHoldThresh(1000);
   for(unsigned attempt=0;attempt<3 && !startMotion();++attempt)if(attempt<2)delay(100);
@@ -3905,7 +4258,7 @@ void setup() {
     StickS3SensorProfile::minMark(sensorProfile),StickS3SensorProfile::EDGE_SWING_FRACTION);
   Serial.printf("RPM_SETTING_BOOT selected=%s default=%s legacy_history=retained_metric_not_encoded\n",RpmEstimator::name(rpmEstimator),
     RpmEstimator::name(RpmEstimator::DEFAULT_MODE));
-  Serial.println("READY commands: p status, P power log, C CPU power profiling, a/c tap A, h tap B, o hold A, b hold B, d diagnostics, n new session, u history export, J calibration export, K backup export, R backup restore, L custom themes, T theme request, M milestones, U milestone request, F loaded effects, X loaded-effect request, e motion export, q synthetic recap, E<0-4,7> best effect preview, t synthetic history, y/z storage check, v screen, w recorder export, x ext5V, g<N> GPIO, s stress, j UI stall");
+  Serial.println("READY commands: p status, P power log, C CPU power profiling, a/c tap A, h tap B, o hold A, b hold B, d diagnostics, n new session, u history export, J calibration export, K backup export, R backup restore, L custom themes, T theme request, M milestones, U milestone request, F loaded effects, X loaded-effect request, I Tournament logo, e motion export, q synthetic recap, E<0-4,7> best effect preview, t synthetic history, y/z storage check, v screen, w recorder export, x ext5V, g<N> GPIO, s stress, j UI stall");
 #if LAUNCHLAB_HIL
   hilBoot();
 #endif
@@ -3920,7 +4273,7 @@ LOOP_HELPER static void tickSound(const Snapshot &s) {
   const bool measuring=s.phase==AnalogTachometer::Phase::Launch;
   using S=Controls::Setting;
   const bool effectEditor=controls.page==Controls::Page::Edit && controls.setting==unsigned(S::BestEffect);
-  const bool celebrating=bestEffect.badge(),editing=effectEditor || (controls.page==Controls::Page::Edit && controls.setting==unsigned(S::Sound));
+  const bool celebrating=bestEffect.badge(),editing=matchSound || effectEditor || (controls.page==Controls::Page::Edit && controls.setting==unsigned(S::Sound));
   if(editorEffect.badge() && !effectEditor){editorEffect.clear();dirty=true;}
   // A pull fades a song out within 20 ms and stops other sounds at once; a
   // song plays on past its effect's frames.
@@ -3931,6 +4284,7 @@ LOOP_HELPER static void tickSound(const Snapshot &s) {
   if(soundRequest.active && (measuring || (soundRequest.celebration?!celebrating || bestEffect.elapsed(millis())>SOUND_LATE_MS:!editing)))
     soundRequest.active=false;
   if(!soundPlayer.playing())celebrationSound=soundPreview=false;
+  if(!soundPreview && !soundRequest.active)matchSound=false;
   soundPlayer.tick(measuring || motionPending);
   // A song's effect moves on with the song's first block (startSound), or
   // at once if the song stopped before it began.
@@ -3953,7 +4307,7 @@ LOOP_HELPER static void tickSound(const Snapshot &s) {
     if(Appearance::loaded(unsigned(e)))loadedEffects->prepare(unsigned(e));
   }
   if(soundPlayer.muted || (!soundRequest.active && appearance.sound==Appearance::Sound::Off))return;
-  constexpr size_t SLICE=BestEffectSound::RATE/64;
+  constexpr size_t SLICE=BestEffectSound::RATE/64,PREVIEW_SLICE=8*SLICE;
   Appearance::Effect wanted[Milestones::MAX_ROWS+1];unsigned count=0;
   static_assert(Milestones::MAX_ROWS+1<=BestEffectSpeaker::MAX_BUFFERS);
   const bool waiting=editorEffect.badge() && !editorEffect.started();
@@ -3969,8 +4323,13 @@ LOOP_HELPER static void tickSound(const Snapshot &s) {
     if(soundPlayer.prepare(soundRequest.effect,SLICE,wanted,count))startSound(true);
     return;
   }
+  // The Best effect editor waits for its preview's sound (about 0.3 s): show
+  // the new name first, then render some 20 ms a pass, so B is answered
+  // meanwhile. Once rendered, the preview's first frame is due.
+  if(waiting && dirty)return;
   for(unsigned i=0;i<count;++i)if(!soundPlayer.prepared(wanted[i])) {
-    soundPlayer.prepare(wanted[i],waiting && !i?SIZE_MAX:SLICE,wanted,count);return;
+    if(soundPlayer.prepare(wanted[i],waiting && !i?PREVIEW_SLICE:SLICE,wanted,count) && waiting && !i)dirty=true;
+    return;
   }
 }
 
@@ -4054,7 +4413,7 @@ LOOP_HELPER static void runUsbCommand(const char *command,const Snapshot &s) {
     Serial.println("POWER_SLEEP_TEST requested=1 normal_save_and_sleep_path=1");
   }
   else if(c=='O'){
-    powerKeyRequested=true;powerKeyRequestedAt=millis();
+    emptyBatteryOff=false;powerKeyRequested=true;powerKeyRequestedAt=millis();
     Serial.println("POWER_KEY_TEST requested=1 normal_save_and_power_off_path=1");
   }
   else if(c=='i') {
@@ -4093,7 +4452,8 @@ LOOP_HELPER static void runUsbCommand(const char *command,const Snapshot &s) {
   else if(c=='K')exportBackup();
   else if(c=='R')startRestore();
   else if(c=='L')listThemes();
-  else if(c=='T'){themeRx.start(millis());Serial.printf("THEME_READY max_chars=%u\n",unsigned((Themes::Request::BYTES+2)/3*4));themeReply();}
+  else if(c=='I'){logoRequest=true;themeRx.start(millis());Serial.printf("LOGO_READY v=1 chars=%u\n",TournamentLogo::CHARS);themeReply();}
+  else if(c=='T'){logoRequest=false;themeRx.start(millis());Serial.printf("THEME_READY max_chars=%u\n",unsigned((Themes::Request::BYTES+2)/3*4));themeReply();}
   else if(c=='M')listMilestones();
   else if(c=='F')listEffects();
   else if(c=='X')startEffectRequest();
@@ -4197,9 +4557,9 @@ LOOP_HELPER static void tickSensorIdle(uint32_t now,Snapshot &s) {
   constexpr bool labBlocks=false;
 #endif
   const bool blocked=usbBlocks || labBlocks || inactivity.unusedShake() || wipeBlocked ||
-    controls.page!=Controls::Page::Main || historyPage || diagnostics || tournamentMode ||
-    motionPending || launchFeedback.shown() || historyUnsaved() ||
-    bestsUnsaved() || settingsSave.pending() || !imuAcquisition.running() || Serial.available();
+    !(PowerSavers::settings.restOnPages?Controls::restsSensor(controls.page):controls.page==Controls::Page::Main) || diagnostics || tournamentMode ||
+    motionPending || launchFeedback.automatic() || historyUnsaved() ||
+    bestsUnsaved() || settingsSave.blocksIdle() || !imuAcquisition.running() || Serial.available();
   const bool opticalIdle=s.ready && !s.suspended && !s.signalFault && s.opticalIdle &&
     s.phase==AnalogTachometer::Phase::Ready;
   const bool needMotion=!blocked && (s.resting || opticalIdle) && inactivity.elapsed(now)>=PowerSavers::settings.restMs;
@@ -4217,7 +4577,7 @@ LOOP_HELPER static void tickSensorIdle(uint32_t now,Snapshot &s) {
 
 // One phone command (docs/BLE_PROTOCOL.md), run from the loop.
 namespace BleCommands {
-constexpr int32_t OK=0,INVALID=1,BUSY=2,HIDDEN=3,UNKNOWN=4;
+constexpr int32_t OK=0,INVALID=1,BUSY=2,HIDDEN=BleLink::HIDDEN,UNKNOWN=4;
 static uint8_t *put32(uint8_t *p,uint32_t v){memcpy(p,&v,4);return p+4;}
 static uint8_t *put16(uint8_t *p,uint16_t v){memcpy(p,&v,2);return p+2;}
 static uint8_t *putF(uint8_t *p,float v){memcpy(p,&v,4);return p+4;}
@@ -4229,7 +4589,7 @@ static bool validValue(unsigned id,uint8_t v) {
     case S::Brightness:return Brightness::valid(v);
     case S::Flip:case S::ShakeWake:case S::BatteryIcon:return v<=1;
     case S::Theme:return v<Appearance::ALL_THEMES;
-    case S::Celebrate:case S::Sound:return v<3;
+    case S::Compass:case S::Celebrate:case S::Sound:return v<3;
     case S::Mount:return MountOrientation::valid(v);
     case S::MinRpm:return MinRpm::valid(v);
     default:return Controls::editable(id); // applySetting checks the rest.
@@ -4265,7 +4625,7 @@ LOOP_HELPER static size_t options(unsigned id,uint8_t *out,size_t capacity) {
     case S::Brightness:for(unsigned v=10;v<=100;v+=10)at=putOption(out,at,capacity,id,v);break;
     case S::Rpm:case S::Flip:case S::Sensor:case S::Mount:case S::ShakeWake:case S::BatteryIcon:case S::Bluetooth:
       for(unsigned v=0;v<2;++v)at=putOption(out,at,capacity,id,v);break;
-    case S::Celebrate:case S::Sound:for(unsigned v=0;v<3;++v)at=putOption(out,at,capacity,id,v);break;
+    case S::Compass:case S::Celebrate:case S::Sound:for(unsigned v=0;v<3;++v)at=putOption(out,at,capacity,id,v);break;
     case S::MinRpm:for(unsigned v=MinRpm::MIN_STEPS;v<=MinRpm::MAX_STEPS;++v)at=putOption(out,at,capacity,id,v);break;
     case S::Theme:
       for(unsigned v=0;v<Appearance::ALL_THEMES;++v)if(themeLibrary.available(Appearance::Theme(v)))at=putOption(out,at,capacity,id,v);
@@ -4287,24 +4647,29 @@ LOOP_HELPER static void tickLiveOrientation(uint32_t now,const Snapshot &s) {
   uint8_t event[BleMotion::POSE_BYTES];BleMotion::encodePose(pose,event);
   BleLink::publishEvent(event,sizeof(event));
 }
-// A pairing's number on screen: A confirms and B rejects, and they do nothing else
-// meanwhile. A pull rejects it: the screen is frozen for the measurement. True while it shows.
-LOOP_HELPER static bool answerPairing(bool buttonsFresh,const Snapshot &s) {
+// A pairing's number on screen: A confirms and B rejects, and they do nothing
+// else meanwhile. True while it shows.
+LOOP_HELPER static bool answerPairing(bool buttonsFresh) {
   uint32_t number=0;bool automatic=false;
   if(!BleLink::comparison(number,automatic))return false;
-  // A pending pairing prompt must not consume the button that stops a spin.
-  if(analysis.running() || calibrationCapturePending){BleLink::answerComparison(false);dirty=true;return false;}
-  bool answered=true;
-  if(s.phase==AnalogTachometer::Phase::Launch)BleLink::answerComparison(false);
-  else if(buttonsFresh && M5.BtnA.wasClicked())BleLink::answerComparison(true);
-  else if(buttonsFresh && M5.BtnB.wasClicked())BleLink::answerComparison(false);
-  else answered=false;
-  if(answered){gestureA.consumed=gestureB.consumed=true;dirty=true;}
+  const uint32_t asked=PressAim::pairing(number);gestureA.aim(asked);gestureB.aim(asked);
+  const bool yes=buttonsFresh && gestureA.click(M5.BtnA.wasClicked()),no=buttonsFresh && gestureB.click(M5.BtnB.wasClicked());
+  if(yes || no){BleLink::answerComparison(yes);dirty=true;}
   return true;
+}
+// No number during a pull or a spin (the screen is frozen, or the buttons stop
+// it), in an editor, on Wipe or in tournament mode: one already asked is
+// refused. Last thing before the frame, when the page can no longer change, so
+// what the frame shows on top is what the next press acts on.
+LOOP_HELPER static void gatePairing(const Snapshot &s) {
+  BleLink::setPromptBusy(s.phase==AnalogTachometer::Phase::Launch || motionPending || tournamentMode || wipeBlocked ||
+    analysis.running() || calibrationCapturePending ||
+    controls.page==Controls::Page::Edit || controls.page==Controls::Page::Wipe);
 }
 LOOP_HELPER static int32_t run(uint8_t op,const uint8_t *args,size_t length,uint8_t *out,size_t capacity) {
   const uint32_t now=millis();uint8_t *p=out;
   const size_t room=capacity;
+  if(tournamentMode && BleLink::tellsLaunches(op))return -HIDDEN;
   switch(op) {
     case 1: {
       const auto *last=practice.recent();const auto *session=practice.session(0);
@@ -4331,7 +4696,6 @@ LOOP_HELPER static int32_t run(uint8_t op,const uint8_t *args,size_t length,uint
       break;
     }
     case 5: {
-      if(tournamentMode)return -HIDDEN;
       if(length!=4)return -INVALID;
       uint32_t from=0;memcpy(&from,args,4);
       for(unsigned i=practice.size();i>0 && size_t(p-out)+16<=room;--i) {
@@ -4342,7 +4706,6 @@ LOOP_HELPER static int32_t run(uint8_t op,const uint8_t *args,size_t length,uint
       break;
     }
     case 6:
-      if(tournamentMode)return -HIDDEN;
       for(unsigned i=practice.sessions();i>0 && size_t(p-out)+20<=room;--i) {
         const auto &r=*practice.session(i-1);
         p=put32(p,r.number);p=put32(p,r.count);p=putF(p,r.mean());p=putF(p,r.best);p=put32(p,r.seconds);
@@ -4352,7 +4715,6 @@ LOOP_HELPER static int32_t run(uint8_t op,const uint8_t *args,size_t length,uint
       if(length!=1 || !Controls::editable(args[0]))return -INVALID;
       return int32_t(options(args[0],out,capacity));
     case 8: {
-      if(tournamentMode)return -HIDDEN;
       const auto &c=latestCurve;unsigned peak=0;
       for(unsigned i=1;i<c.count;++i)if(c.rpm[i]>c.rpm[peak])peak=i;
       p=put32(p,latestMotion.number);p=put16(p,c.count?c.rpm[peak]:0);p=put16(p,c.count);p=put16(p,0); // leadMs: the curve starts at its first point
@@ -4387,7 +4749,6 @@ LOOP_HELPER static int32_t run(uint8_t op,const uint8_t *args,size_t length,uint
       BleLink::setLiveOrientation(args[0]);*p++=OK;
       break;
     case 11: {
-      if(tournamentMode)return -HIDDEN;
       if(motionPending)return -BUSY;
       // Off the loop stack, as exportMotion: the poses the recap itself draws.
       auto replay=std::unique_ptr<MotionReplay::Replay>(new(std::nothrow) MotionReplay::Replay);
@@ -4410,15 +4771,19 @@ void loop() {
   // StickS3 with PMIC polling disabled reads A/B directly from GPIO 11/12.
   if(M5.getBoard()==m5::board_t::board_M5StickS3){M5.update();buttonsFresh=true;}
   else if(imuAcquisition.lock()){M5.update();imuAcquisition.unlock();buttonsFresh=true;}
+  if(buttonsFresh)readPresses(millis());
   Snapshot s=acquisition.snapshot();
   BleLink::handler=BleCommands::run;controls.bluetoothOn=bluetoothOn;
-  BleLink::setPromptBusy(s.phase==AnalogTachometer::Phase::Launch || motionPending || tournamentMode || wipeBlocked ||
-    analysis.running() || calibrationCapturePending ||
-    controls.page==Controls::Page::Edit || controls.page==Controls::Page::Wipe);
-  if(BleLink::tick(millis(),bluetoothAtBoot,s.phase==AnalogTachometer::Phase::Launch))dirty=true;
+  BleLink::unhurried=PowerSavers::settings.slowAdvertising && BleAdvertising::slow(inactivity.sinceUse(millis()),
+    controls.page==Controls::Page::Bluetooth || controls.page==Controls::Page::BeybladeX);
+  // B down: the player is leaving the page, or rejecting the number.
+  BleLink::setPairingPage(controls.page==Controls::Page::Bluetooth && !M5.BtnB.isPressed());
+  BleLink::setLaunchesHidden(tournamentMode);
+  // From a wipe on, no phone: what it could read is still in memory until the restart.
+  if(BleLink::tick(millis(),bluetoothAtBoot && !wipeBlocked,s.phase==AnalogTachometer::Phase::Launch))dirty=true;
   if(BleLink::takeBondsChanged()){settingsSave.mark(SettingsSave::Bonds);dirty=true;}
   BattlePassFeed::tick(millis());
-  BattlePassFeed::tickButton(buttonsFresh,controls.page==Controls::Page::BeybladeX);
+  BattlePassFeed::tickButton(controls.page==Controls::Page::BeybladeX,M5.BtnA.isPressed() && gestureA.owner==PressAim::page(unsigned(Controls::Page::BeybladeX)));
   BattleFeed::tick(millis(),s);
   BleCommands::tickLiveOrientation(millis(),s);
   restartForBluetooth(millis(),s);
@@ -4472,14 +4837,13 @@ void loop() {
 #if LAUNCHLAB_MOTION_ADC_GATE
   tickSensorIdle(millis(),s);
 #endif
-  if(controls.page==Controls::Page::Wipe)pollWipe(millis(),buttonsFresh,s);
-  else if(BleCommands::answerPairing(buttonsFresh,s)){}
+  if(BleCommands::answerPairing(buttonsFresh)){}
+  else if(controls.page==Controls::Page::Wipe)pollWipe(millis(),buttonsFresh,s);
   else if(buttonsFresh) {
-    const bool clickedA=gestureA.click(M5.BtnA.wasPressed(),M5.BtnA.wasHold(),M5.BtnA.wasClicked());
-    const bool clickedB=gestureB.click(M5.BtnB.wasPressed(),M5.BtnB.wasHold(),M5.BtnB.wasClicked());
-    if(M5.BtnA.wasHold())holdA();else if(clickedA){noteWearTap("button");buttonA();}
-    if(M5.BtnB.wasHold())holdB();else if(clickedB)buttonB();
-    wakeDisplayOnPress(M5.BtnA.wasPressed() || M5.BtnB.wasPressed());
+    gestureA.aim(screenOnTop());
+    if(gestureA.hold(M5.BtnA.wasHold()))holdA();else if(gestureA.click(M5.BtnA.wasClicked())){noteWearTap("button");buttonA();}
+    gestureB.aim(screenOnTop());
+    if(gestureB.hold(M5.BtnB.wasHold()))holdB();else if(gestureB.click(M5.BtnB.wasClicked()))buttonB();
   }
   if(wipeBlocked)return;
   pollCommands(s);
@@ -4493,15 +4857,14 @@ void loop() {
       dirty=true;
     }
     const uint32_t sinceDraw=millis()-lastDraw;
-    const bool graphVisible=!analysis.replay() && !analysis.results();
+    const bool graphVisible=!analysis.replay() && !analysis.results() && !spinBrowser.open();
     if(analysisResults.busy() && !analysis.running() && graphVisible && sinceDraw>=250)dirty=true;
     const auto replayDuration=analysis.replay()?MotionReplay::playbackDurationMs(latestMotion):0;
     if(analysis.needsFrame(now,sinceDraw,replayDuration))dirty=true;
   }
   tickMicPage();
   const bool resultsWereReady=analysisResults.ready();
-  if(analysisResults.tick(analysisOpen && !calibrationCapturePending,analysis,micListener.trace(),0,
-                          micListener.audioMetadata(analysis.number()))) {
+  if(analysisResults.tick(analysisOpen && !calibrationCapturePending,analysis,micListener.trace())) {
     dirty=true;
     const bool completed=!resultsWereReady && analysisResults.ready();
     captureCalibration(completed);
@@ -4538,6 +4901,13 @@ void loop() {
   saveHistory(now,s);s=acquisition.snapshot();
   saveRivals(now,s);
   saveSettings(now,s);s=acquisition.snapshot();
+#if LAUNCHLAB_HIL
+  const uint32_t hilSpinTick=micros();
+#endif
+  tickSpinHistory(s);
+#if LAUNCHLAB_HIL
+  hilSpinTickUs=std::max(hilSpinTickUs,uint32_t(micros()-hilSpinTick));
+#endif
   releaseOrphanCheckpoint(now,s);
   pollBattery(now,s);
   tickPowerLog(now,s);
@@ -4554,14 +4924,19 @@ void loop() {
   tickDarkDisplay(now);
   if(newSessionAt && now-newSessionAt>=1500){newSessionAt=0;dirty=true;}
   if(stress && now-lastDraw>=50)dirty=true;
-  if((M5.BtnA.isPressed() || M5.BtnB.isPressed()) && now-lastDraw>=50)dirty=true;
+  // A hold's bar grows while it shows, and gives the footer back when it ends.
+  static bool holdShown=false;
+  const bool holdShows=gestureA.showsHold(M5.BtnA.isPressed(),now-M5.BtnA.lastChange()) || gestureB.showsHold(M5.BtnB.isPressed(),now-M5.BtnB.lastChange());
+  if(holdShows?now-lastDraw>=50:holdShown)dirty=true;
+  holdShown=holdShows;
   if(tournamentHintUntil && int32_t(now-tournamentHintUntil)>=0){tournamentHintUntil=0;dirty=true;}
   if(diagnostics && now-lastDraw>=500)dirty=true;
-  if(historyPage && historyView==PracticeUI::View::Battery && now-lastDraw>=1000)dirty=true;
+  // Each reading redraws it (pollBattery); this only shows one gone stale.
+  if(historyPage && historyView==PracticeUI::View::Battery && now-lastDraw>=6000)dirty=true;
   const bool effectMoving=bestEffect.moving(now) || editorEffect.moving(now);
   static uint32_t lastEffectFrame=0;
   if((effectMoving || effectWasMoving) && CelebrationPacing::due(millis(),lastEffectFrame,lastDraw,soundPlayer.streaming()))dirty=true;
-  if(!tournamentMode && !diagnostics && !historyPage && launchFeedback.shown() && !motionPending &&
+  if(resultPage() && launchFeedback.shown() && !motionPending &&
      MotionReplay::playbackNeedsFrame(motionDemo?demoMotion:latestMotion,
        launchFeedback.position(launchFeedback.replayElapsed(now)),launchFeedback.position(launchFeedback.lastReplayElapsed())) && now-lastDraw>=50)dirty=true;
   uint32_t pairingNumber=0;bool pairingAutomatic=false;
@@ -4569,7 +4944,7 @@ void loop() {
      (!BattleFeed::cardShown() || battle.view()==Battle::Session::View::Versus) && !BleLink::comparison(pairingNumber,pairingAutomatic)) {
     const auto tilt=StickS3Level::forDisplay(level.reading(now),visibleDisplayFlipped());
     if(tilt.state!=drawnLevel.state || (tilt.valid() &&
-      (std::fabs(tilt.degrees-drawnLevel.degrees)>=0.15f ||
+      (BeyCompass::changed(tilt,drawnLevel,compassMode,drawnArrow) || std::fabs(tilt.degrees-drawnLevel.degrees)>=0.15f ||
        std::fabs(tilt.right-drawnLevel.right)>=0.02f || std::fabs(tilt.down-drawnLevel.down)>=0.02f)))dirty=true;
   }
 #if LAUNCHLAB_POWER_LAB
@@ -4579,6 +4954,7 @@ void loop() {
 #else
   constexpr bool labDraw=true;
 #endif
+  BleCommands::gatePairing(s);
   // Avoid electrical display changes through an ordinary measured burst.
   // Stress mode intentionally exercises the screen even during a burst.
   // A dark screen stays due for its frame, so a press shows the latest at once.

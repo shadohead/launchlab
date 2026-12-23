@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <M5Unified.h>
 #include "esp_sleep.h"
 #include "src/bmi270/bmi270.h"
@@ -18,12 +19,15 @@ public:
   // USB keeps 3V3_L2 (the ESP32, the Hat 3V3 and the sensor's emitter) up
   // through the PM1 power-off, so the unit deep-sleeps instead. Unplugging
   // must still end in a real power-off: PM1 raises its IRQ (G13) when 5VIN is
-  // removed (0x41 bit 1, unmasked in 0x44), and on a charger the ESP32's
-  // timer re-checks every USB_RECHECK_US in case it does not
-  // (recheckUsbStandby in the sketch). On a computer each re-check would
-  // attach and drop the USB port, so a verified IRQ alone ends it there.
+  // removed (0x41 bit 1, unmasked in 0x44), and the ESP32's timer re-checks
+  // in case it does not (recheckUsbStandby in the sketch): a PM1 that goes on
+  // reading 5 V after the unplug (2026-12-09) raises none. Every USB_RECHECK_US
+  // on a charger; on a computer, whose USB port each re-check attaches and
+  // drops, every HOST_RECHECK_US: at about 20 mA a third of the battery at
+  // worst. Through 0.22.2 never, so a missed unplug ran it flat.
   static constexpr uint8_t SYSTEM_IRQ_STATUS=0x41,SYSTEM_IRQ_MASK=0x44,VIN_REMOVED=PM1_VIN_REMOVED_IRQ;
-  static constexpr uint64_t USB_RECHECK_US=15ULL*60*1000000;
+  static constexpr uint64_t USB_RECHECK_US=15ULL*60*1000000,HOST_RECHECK_US=4ULL*3600*1000000;
+  static constexpr uint8_t POWER_COMMAND=0x0C,POWER_OFF=0xA1;  // M5PM1's SYS_CMD, shutdown
   static_assert(THRESHOLD<=BMI2_ANY_NO_MOT_THRES_MASK,"Wake threshold must fit the BMI270 field");
   bool clear() {
     // Manual power off stays manual; only an inactivity sleep arms wake.
@@ -101,20 +105,20 @@ public:
     return cleared && imu && range && key;
   }
   uint64_t vinRemovalRecheck(uint64_t recheckUs) {
-    // masked() reads back the new mask. Only a checked unplug IRQ can replace the timer.
+    // masked() reads back the new mask. Only a checked unplug IRQ allows the slow timer.
     const bool armed=pm1Idle().write(SYSTEM_IRQ_STATUS,0) &&
 #if LAUNCHLAB_HIL
       !Hil::refuseVinUnmask &&
 #endif
       pm1Idle().masked(SYSTEM_IRQ_MASK,VIN_REMOVED,0);
-    return !armed && !recheckUs?USB_RECHECK_US:recheckUs;
+    return armed?recheckUs:std::min(recheckUs,USB_RECHECK_US);
   }
   static constexpr unsigned REFUSAL_LIMIT=3;
   bool sleep(uint64_t recheckUs=USB_RECHECK_US) {
     const uint64_t timer=vinRemovalRecheck(recheckUs);
-    const bool checkIrq=refusals_>=REFUSAL_LIMIT || (!recheckUs && timer);
+    const bool checkIrq=refusals_>=REFUSAL_LIMIT || timer!=recheckUs;
     const bool irq=!checkIrq || digitalRead(GPIO_NUM_13);
-    if(!deepSleepWakes(!irq && !timer?USB_RECHECK_US:timer,irq) || !pm1Idle().run([](){
+    if(!deepSleepWakes(irq?timer:std::min(timer,USB_RECHECK_US),irq) || !pm1Idle().run([](){
 #if LAUNCHLAB_HIL
       if(Hil::refuseOff){--Hil::refuseOff;return false;}
 #endif
@@ -123,7 +127,7 @@ public:
       if(refusals_<REFUSAL_LIMIT)++refusals_;
       if(refusals_==REFUSAL_LIMIT) {
         // L2 may stay up. Leave the loads stopped and recover by timer even if G13 is stuck low.
-        const uint64_t recoveryUs=recheckUs?recheckUs:USB_RECHECK_US;
+        const uint64_t recoveryUs=std::min(recheckUs,USB_RECHECK_US);
         Serial.printf("POWER_OFF_NOTICE pm1_refused_deep_sleep recheck_us=%llu\n",(unsigned long long)recoveryUs);
         UsbTx::drain(200);
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
@@ -140,11 +144,11 @@ public:
     return false;
   }
   // The USB-retained deep sleep's wake sources: the PM1 IRQ line, and the
-  // timer that re-checks the power source (none for recheckUs 0).
+  // timer that re-checks the power source.
   static bool deepSleepWakes(uint64_t recheckUs=USB_RECHECK_US,bool irq=true) {
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     return (!irq || esp_sleep_enable_ext0_wakeup(GPIO_NUM_13,0)==ESP_OK) &&
-      (!recheckUs || esp_sleep_enable_timer_wakeup(recheckUs)==ESP_OK);
+      esp_sleep_enable_timer_wakeup(recheckUs)==ESP_OK;
   }
 
 private:

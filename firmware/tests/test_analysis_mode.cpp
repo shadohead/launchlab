@@ -12,7 +12,10 @@ int main(){
   assert(s.stop(84456000) && !s.stop(90000000));assert(s.elapsedUs(100000000)==83456000);
   assert(s.hasManualStop() && s.nextResult() && s.results() && s.tablePage()==0);
   for(unsigned i=1;i<=4;++i){assert(s.nextResult() && s.tablePage()==i);}
-  s.toggleReplay(90000000);assert(!s.results() && !s.replay());
+  // Details' last page leads back to the graph, and A there to the replay.
+  assert(s.nextResult(5) && !s.results());assert(s.nextResult(2) && s.results() && !s.tablePage());
+  assert(s.nextResult(2) && s.tablePage()==1 && s.nextResult(2) && !s.results());
+  s.nextResult(1);s.toggleReplay(90000000);assert(!s.results() && s.replay());s.toggleReplay(90000000);assert(!s.results() && !s.replay());
   assert(s.begin(2,true,7000,100000000) && s.running());assert(!s.tick(100000001));
   assert(s.tick(100000000+AnalysisMode::Session::LIMIT_US+999999));s.format(text,sizeof(text),900000000);assert(!strcmp(text,"05:00:000"));
   assert(!s.hasManualStop() && !s.results());
@@ -39,7 +42,7 @@ int main(){
   Controls::State c;assert(c.holdB()==Controls::Effect::None && c.page==Controls::Page::Analysis);
   assert(c.tapA()==Controls::Effect::AnalysisReplay && c.tapB()==Controls::Effect::AnalysisStop);
   Controls::State restored;uint8_t view=0;assert(Controls::decodeWake(Controls::encodeWake(c,0),restored,view) && restored.page==Controls::Page::Main);
-  Controls::Gesture gesture;assert(!gesture.click(true,false,false));assert(!gesture.click(false,true,false));assert(!gesture.click(false,false,true));
+  Controls::Gesture gesture;gesture.press(1);assert(!gesture.click(false));assert(gesture.hold(true));assert(!gesture.click(true));
   assert(c.holdB()==Controls::Effect::None && c.page==Controls::Page::Main);
   MicTrace::StoredTrace trace;trace.begin(1,6000);MicTrace::Step step;step.launch=1;step.rpm=5800;trace.add(step);trace.freeze();
   step.index=1;step.rpm=5700;trace.add(step);assert(trace.count()==1 && trace.latestRpm()==5800);

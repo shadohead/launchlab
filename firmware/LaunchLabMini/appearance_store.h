@@ -1,6 +1,7 @@
 #pragma once
 #include <Preferences.h>
 #include "appearance.h"
+#include "nvs_record.h"
 
 // Small alternating snapshots, verified by readback. All writes are made by
 // the sketch inside its existing ADC-owned idle/shutdown checkpoints.
@@ -12,26 +13,33 @@
 template<class Value> class AppearanceStore {
 public:
   bool begin(Value &value,const char *space,const char *first,const char *second,bool replaceUnreadable=false){
-    keys_[0]=first;keys_[1]=second;ready_=prefs_.begin(space,false);
-    if(!ready_)return false;
-    bool found=false,present=false;typename Value::Image image{};
+    space_=space;keys_[0]=first;keys_[1]=second;replace_=replaceUnreadable;open_=false;
+    saved_=value.generation();unread_=3;found_=foreign_=false;load(value);return open_ && !damaged();
+  }
+  // As PracticeStore::load: the slots that did not read yet, true when one holds a newer record.
+  bool load(Value &value){
+    if(!open_ && !(open_=NvsRecord::open(prefs_,space_)))return false;
+    bool newer=false;typename Value::Image image{};
     for(unsigned i=0;i<2;++i){
-      const size_t n=prefs_.getBytesLength(keys_[i]);present|=n!=0 || prefs_.isKey(keys_[i]);
+      if(!(unread_>>i&1))continue;
+      const auto got=NvsRecord::read(prefs_,keys_[i],image.data(),image.size());
+      if(got==NvsRecord::Read::Unread)continue;
+      unread_&=~(1u<<i);
+      if(got==NvsRecord::Read::Absent)continue;
       Value candidate;
-      if(n!=image.size() || prefs_.getBytes(keys_[i],image.data(),image.size())!=image.size() || !candidate.decode(image.data(),image.size()))continue;
-      if(!found || int32_t(candidate.generation()-value.generation())>0){value=candidate;slot_=i;found=true;}
+      if(got!=NvsRecord::Read::Ok || !candidate.decode(image.data(),image.size())){foreign_=true;continue;}
+      if(found_ && int32_t(candidate.generation()-saved_)<=0)continue;
+      value=candidate;slot_=i;saved_=value.generation();found_=newer=true;
     }
-    present_=present;
-    if(present && !found){damaged_=true;ready_=replaceUnreadable;saved_=value.generation();return false;}
-    saved_=value.generation();return true;
+    return newer;
   }
   // A record older than the saved one would lose to it at the next boot: refused.
   bool save(const Value &value){
-    if(!ready_)return false;if(!pending(value))return true;
+    if(!ready())return false;if(!pending(value))return true;
     if(int32_t(value.generation()-saved_)<0)return false;
     const unsigned next=slot_^1u;
     if(!write(next,value))return false;
-    slot_=next;saved_=value.generation();damaged_=false;return true;
+    slot_=next;saved_=value.generation();return true;
   }
   // A record that firmware without loaded effects cannot read (it names a
   // loaded slot) goes with the view that firmware can read, one generation
@@ -41,11 +49,11 @@ public:
   // the unit is upgraded again. A power cut after the view leaves the view
   // as the newest record: the change without its loaded effects.
   bool saveWithOlderView(const Value &value,const Value &older){
-    if(!ready_)return false;if(!pending(value))return true;
+    if(!ready())return false;if(!pending(value))return true;
     if(older.generation()!=value.generation()-1 || int32_t(value.generation()-saved_)<0)return false;
     const unsigned view=slot_^1u,record=view^1u;
     if(!write(view,older))return false;
-    slot_=view;saved_=older.generation();damaged_=false;
+    slot_=view;saved_=older.generation();
     if(!write(record,value))return false;
     slot_=record;saved_=value.generation();return true;
   }
@@ -58,12 +66,18 @@ public:
     if(!pending(value))return true;
     ++value.revision;return saveWithOlderView(value,value.olderView());
   }
-  bool ready()const{return ready_;}
+  bool ready()const{return open_ && (replace_ || !damaged());}
   // Whether both slots hold a record, so the next save replaces one in place.
-  bool bothSlots(){return ready_ && prefs_.isKey(keys_[0]) && prefs_.isKey(keys_[1]);}
-  bool damaged()const{return damaged_;}
-  // Whether either key existed at begin(): false on a device that never saved this record.
-  bool present()const{return present_;}
+  bool bothSlots(){return ready() && prefs_.isKey(keys_[0]) && prefs_.isKey(keys_[1]);}
+  bool damaged()const{return open_ && !found_ && (unread_ || foreign_);}
+  // Whether either key exists: false on a device that never saved this record.
+  bool present()const{return open_ && (found_ || unread_ || foreign_);}
+  // As PracticeStore's.
+  bool found()const{return found_;}
+  bool partial()const{return found_ && (unread_ || foreign_);}
+  bool unread()const{return unread_;}
+  bool erased(){if(NvsRecord::erased(space_))return true;unread_=3;return false;}
+  void holds(uint32_t generation){if(generation!=saved_){saved_=generation;if(found_){slot_^=1u;unread_=0;}}}
   bool pending(const Value &v)const{return v.generation()!=saved_;}
   // The generation the store holds now (saved or loaded).
   uint32_t savedGeneration()const{return saved_;}
@@ -78,7 +92,9 @@ private:
     unverified_|=1u<<slot;
     if(prefs_.getBytes(keys_[slot],readback.data(),readback.size())!=readback.size() || image!=readback)return false;
     Value decoded;if(!decoded.decode(readback.data(),readback.size()))return false;
-    unverified_&=~(1u<<slot);return true;
+    unverified_&=~(1u<<slot);unread_&=~(1u<<slot);found_=true;return true;
   }
-  Preferences prefs_;const char *keys_[2]={};uint32_t saved_=0;unsigned slot_=0,unverified_=0;bool ready_=false,damaged_=false,present_=false;
+  Preferences prefs_;const char *space_="",*keys_[2]={};uint32_t saved_=0;
+  unsigned slot_=0,unverified_=0,unread_=0;  // the last two a bit per slot
+  bool open_=false,replace_=false,found_=false,foreign_=false;
 };

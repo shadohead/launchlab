@@ -113,17 +113,17 @@ inline const char *stageName(Stage s) {
 inline const char *stageHeader(Stage s) {
   switch(s) {
     case Stage::Horizontal:return "1/3 Level";
-    case Stage::VerticalUp:return "2/3 Pull Down";
-    case Stage::VerticalDown:return "3/3 Pull Up";
+    case Stage::VerticalUp:return "2/3 String down";
+    case Stage::VerticalDown:return "3/3 String up";
     default:return "String wear check";
   }
 }
 
 inline const char *stagePrompt(Stage s) {
   switch(s) {
-    case Stage::Horizontal:return "Keep level";
-    case Stage::VerticalUp:return "Pull down 90";
-    case Stage::VerticalDown:return "Pull up 90";
+    case Stage::Horizontal:return "Hold level";
+    case Stage::VerticalUp:return "String to floor";
+    case Stage::VerticalDown:return "String to ceiling";
     default:return "Complete";
   }
 }
@@ -131,10 +131,10 @@ inline const char *stagePrompt(Stage s) {
 inline const char *alignmentLabel(Alignment a) {
   switch(a) {
     case Alignment::Ready:return "PULL OUT";
-    case Alignment::HoldLevel:return "TILT TO 0 DEG";
-    case Alignment::HoldVert:return "TILT TO 90 DEG";
-    case Alignment::FlipVert:return "FLIP 180 DEG";
-    default:return "WAIT FOR IMU";
+    case Alignment::HoldLevel:return "HOLD LEVEL";
+    case Alignment::HoldVert:return "TILT TO 90";
+    case Alignment::FlipVert:return "TURN IT OVER";
+    default:return "WAIT";
   }
 }
 
@@ -191,6 +191,22 @@ public:
     lastOutcome_=Outcome::None;
     lastRpm_=0.0f;
     lastTiltDeg_=0.0f;
+  }
+
+  // Takes back the last pull counted, for one that went wrong (1.0.0): the
+  // only way used to be starting all nine over. The pull under way starts
+  // over with it. False when there is none.
+  bool undo() {
+    if(complete() || !totalAccepted())return false;
+    if(!stageCount_[unsigned(stage_)])stage_=Stage(unsigned(stage_)-1);
+    const unsigned s=unsigned(stage_);
+    rpms_[s][--stageCount_[s]]=0.0f;
+    // The first string-down pull set which way down is; the next one does.
+    if(stage_==Stage::VerticalUp && !stageCount_[s]){verticalAxis_[0]=verticalAxis_[1]=0.0f;hasVerticalAxis_=false;}
+    step_=Step::PullOut;primed_=false;
+    lastOutcome_=Outcome::None;
+    lastRpm_=stageCount_[s]?rpms_[s][stageCount_[s]-1]:0.0f;
+    return true;
   }
 
   Stage stage()const{return stage_;}

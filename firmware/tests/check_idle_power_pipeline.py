@@ -34,6 +34,7 @@ prefix = r'''
 #include "pm1_idle.h"
 #include "power_status.h"
 #include "power_savers.h"
+#include "low_battery.h"
 #include "usb_awake.h"
 #include "dark_display.h"
 #include "analog_tachometer.h"
@@ -89,7 +90,7 @@ struct M5Fake {
   struct {PM1 M5pm1;} Power;
 } M5;
 static struct {template<class... T>void printf(const char*,T...){};} Serial;
-namespace Controls {enum class Page {Main,Edit};struct State {Page page=Page::Main;unsigned setting=0;uint8_t draft=0;};}
+namespace Controls {enum class Page {Main,Edit,Wipe};struct State {Page page=Page::Main;unsigned setting=0;uint8_t draft=0;};}
 namespace PracticeUI {enum class View {Recent,Battery};}
 static Controls::State controls;
 static PracticeUI::View historyView=PracticeUI::View::Recent;
@@ -97,10 +98,12 @@ static bool historyPage=false,dirty=false;
 static uint8_t brightnessPercent=40,powerConfig=0;
 static bool powerConfigValid=false,batteryPolled=false;
 static uint32_t lastBatteryPoll=0,maxBatteryPollUs=0;
-static StickS3Battery battery;
+static StickS3Battery battery;static EmptyBattery emptyBattery;
+static bool powerKeyRequested=false,emptyBatteryOff=false;static uint32_t powerKeyRequestedAt=0;
 static InactivityTimer inactivity;
 static UsbHostAwake usbAwake;
-static struct {bool visible=false;bool shown(){return visible;}} launchFeedback;
+// A recap: a pull's own (automatic) or one opened with A, which loops until it is left.
+static struct {bool visible=false,loop=false;bool shown()const{return visible;}bool automatic()const{return visible && !loop;}} launchFeedback;
 struct Snapshot {AnalogTachometer::Phase phase=AnalogTachometer::Phase::Ready;bool opticalIdle=true;};
 // The corner battery as drawn (the sketch's cornerBattery): its fill, on pages that show it.
 struct Corner {int fill=0;bool operator!=(const Corner &o)const{return fill!=o.fill;}};
@@ -119,8 +122,8 @@ static void reset(){
   historyPage=dirty=powerConfigValid=batteryPolled=false;
   historyView=PracticeUI::View::Recent;brightnessPercent=40;powerConfig=0;
   lastBatteryPoll=maxBatteryPollUs=0;battery=StickS3Battery{};
-  inactivity=InactivityTimer{};inactivity.begin(0);usbAwake=UsbHostAwake{};launchFeedback.visible=false;
-  cornerShown=false;drawnCornerBattery={};
+  inactivity=InactivityTimer{};inactivity.begin(0);usbAwake=UsbHostAwake{};launchFeedback.visible=launchFeedback.loop=false;
+  cornerShown=false;drawnCornerBattery={};emptyBattery={};powerKeyRequested=emptyBatteryOff=false;powerKeyRequestedAt=0;
   PowerSavers::settings=PowerSavers::Settings{};
 }
 static Snapshot state;
@@ -165,6 +168,16 @@ int main(){
   launchFeedback.visible=false;display(31000);assert(M5.Display.brightness==26);
   std::cout<<"PASS: USB host/suspend and retained pull feedback restore selected brightness\n";
 
+  // A recap opened with A loops until it is left (0.20.5), so one left open
+  // held the screen bright until the unit slept. It dims as any page does
+  // (1.0.0); a use brings it back, and a pull's own recap stays bright.
+  reset();launchFeedback.visible=launchFeedback.loop=true;inactivity.touch(1000);
+  display(30999);assert(!M5.Display.writes);
+  display(31000);if(M5.Display.brightness!=26)std::cout<<"a recap opened with A never dimmed\n";
+  assert(M5.Display.brightness==26);inactivity.touch(40000);display(40000);assert(M5.Display.brightness==102);
+  launchFeedback.loop=false;display(80000);assert(M5.Display.brightness==102);
+  std::cout<<"PASS: a recap left open with A dims after 30 s without use; a pull's own recap does not\n";
+
   reset();brightnessPercent=5;M5.Display.brightness=13;display(30000);
   assert(M5.Display.brightness==13 && !M5.Display.writes); // Never raise a lower selection.
   controls.page=Controls::Page::Edit;controls.setting=2;controls.draft=80;
@@ -192,9 +205,12 @@ int main(){
   display(10102);assert(M5.Display.sleeps==1);display(10103);assert(M5.Display.sleeps==2);
   BleLink::pairing=true;display(10104);assert(M5.Display.wakes==2 && M5.Display.brightness);
   BleLink::pairing=false;display(10105);assert(M5.Display.sleeps==3);
-  darkDisplay.set(false);display(10106);assert(M5.Display.wakes==3 && M5.Display.brightness);
+  // Wipe all is never confirmed on a black screen (check_wipe_pipeline.py plays it).
+  controls.page=Controls::Page::Wipe;display(10105);assert(M5.Display.wakes==3 && M5.Display.brightness);
+  controls.page=Controls::Page::Main;display(10105);assert(M5.Display.sleeps==4);
+  darkDisplay.set(false);display(10106);assert(M5.Display.wakes==4 && M5.Display.brightness);
   reset();state={};historyPage=true;historyView=PracticeUI::View::Battery;bus.asleep=true;poll(0);
-  assert(batteryPolled && lastBatteryPoll==0 && battery.valid(0) && battery.percent==75);
+  assert(batteryPolled && lastBatteryPoll==0 && battery.valid(0) && battery.percent==72);
   assert(locks==1 && unlocks==1 && bus.pauses==1);
   assert(bus.registers==std::vector<uint8_t>({0x09,0x09,0x22,0x12,0x06}));
   assert(M5.Power.M5pm1.voltageReads==1 && M5.Power.M5pm1.chargeReads==1);
@@ -213,6 +229,49 @@ int main(){
   reset();state={};poll(0);assert(battery.valid(0) && !dirty);
   std::cout<<"PASS: a battery reading redraws the page only when the corner battery changes\n";
 
+  // An empty battery (1.0.0): the notice at the third reading of 3,200 mV or
+  // less, five seconds apart, then the side key's own power-off at the next.
+  // Through 0.22.2 the unit ran on until it stopped dead.
+  reset();state={};bus.voltage=3190;
+  for(uint32_t t:{0u,5000u})poll(t);assert(!emptyBattery.warned() && !powerKeyRequested);
+  dirty=false;poll(10000);assert(emptyBattery.warned() && dirty && !powerKeyRequested && !inactivity.elapsed(0));
+  // Not while a pull is measured: nothing is read then.
+  state.phase=AnalogTachometer::Phase::Launch;poll(15000);assert(!powerKeyRequested);
+  state.phase=AnalogTachometer::Phase::Ready;poll(16000);
+  if(!powerKeyRequested)std::cout<<"an empty battery never powered the unit off\n";
+  assert(powerKeyRequested && powerKeyRequestedAt==16000 && inactivity.sinceUse(16000)==16000);  // not use: the sleep timer is not renewed
+  // Asked for again at the next reading if that power-off was refused, and only once while it is pending.
+  poll(21000);assert(powerKeyRequestedAt==16000);powerKeyRequested=false;poll(26000);assert(powerKeyRequested && powerKeyRequestedAt==26000);
+  // A charger, or a computer, while the notice shows keeps the unit on.
+  for(const bool computer:{false,true}) {
+    reset();state={};bus.voltage=3190;for(uint32_t t:{0u,5000u,10000u})poll(t);
+    assert(emptyBattery.warned());dirty=false;
+    if(computer)usbAwake.sampleHost(14000,true);else bus.gpio=0;
+    poll(15000);assert(!emptyBattery.warned() && dirty && !powerKeyRequested);
+  }
+  // Nor may it pass on a screen the phone holds off: the notice lights it for
+  // its five seconds, and a charger turns it dark again.
+  reset();state={};darkDisplay.set(true);bus.voltage=3190;
+  const auto pass=[](uint32_t t){poll(t);display(t);};
+  for(uint32_t t:{0u,5000u})pass(t);assert(darkDisplay.panelAsleep);
+  pass(10000);if(darkDisplay.panelAsleep)std::cout<<"the empty battery notice passed on a dark screen\n";
+  assert(emptyBattery.warned() && !darkDisplay.panelAsleep && M5.Display.brightness && dirty && !displayDark(10000));
+  display(14999);assert(M5.Display.brightness);
+  bus.gpio=0;pass(15000);assert(darkDisplay.panelAsleep && !M5.Display.brightness && !powerKeyRequested);
+  // Also while something keeps passing the sensor: that holds back a change of
+  // brightness, not the one notice before the unit switches off.
+  reset();state={};darkDisplay.set(true);bus.gpio=1;bus.voltage=3190;
+  for(uint32_t t:{0u,5000u})pass(t);assert(darkDisplay.panelAsleep);state.opticalIdle=false;
+  pass(10000);if(darkDisplay.panelAsleep)std::cout<<"the empty battery notice passed on a dark screen behind steady marks\n";
+  assert(emptyBattery.warned() && !darkDisplay.panelAsleep && M5.Display.brightness && dirty && !boundary);
+  {const unsigned writes=M5.Display.writes;display(10100);assert(M5.Display.writes==writes);}
+  // A pull being measured still goes first.
+  darkDisplay.panelAsleep=true;state.phase=AnalogTachometer::Phase::Launch;display(10200);assert(darkDisplay.panelAsleep);
+  darkDisplay={};
+  // An unreadable battery is not an empty one.
+  reset();state={};bus.voltage=3190;bus.voltageOK=false;for(uint32_t t=0;t<60000;t+=5000)poll(t);assert(!emptyBattery.warned() && !powerKeyRequested);
+  std::cout<<"PASS: an empty battery shows its notice, then powers off as the side key does; a pull, a charger, a computer and a failed read hold it\n";
+
   reset();state={};mutexAvailable=false;poll(0);
   assert(!batteryPolled && !bus.reads && locks==1 && !unlocks);
   mutexAvailable=true;poll(5);assert(battery.valid(5) && batteryPolled && locks==2 && unlocks==1);
@@ -222,7 +281,7 @@ int main(){
   assert(bus.reads==8 && bus.pauses==2); // Awake and config each stop after two reads.
   assert(M5.Power.M5pm1.voltageReads==1 && M5.Power.M5pm1.chargeReads==1);
   bus.dead=false;bus.voltage=3700;poll(21000);
-  assert(battery.valid(21000) && battery.estimateMillivolts==3700 && battery.percent==50 && powerConfigValid);
+  assert(battery.valid(21000) && battery.estimateMillivolts==3700 && battery.percent==43 && powerConfigValid);
   assert(locks==4 && unlocks==3);
   std::cout<<"PASS: mutex miss and stale/error battery availability recover; persistent PM1 faults are bounded\n";
 
@@ -238,7 +297,7 @@ int main(){
 with tempfile.TemporaryDirectory(prefix="idle-power-pipeline-") as tmp:
     path = Path(tmp)
     cpp = path / "pipeline.cpp"
-    cpp.write_text(prefix + function("displayDark") + function("pollBattery") + "\n" + function("tickDisplayPower") + tests)
+    cpp.write_text(prefix + function("displayDark") + function("noteEmptyBattery") + "\n" + function("readBattery") + "\n" + function("pollBattery") + "\n" + function("tickDisplayPower") + tests)
     exe = path / "pipeline"
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I" + str(root / "firmware/LaunchLabMini"), "-I" + str(root / "firmware/LaunchLabRpm"), str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
