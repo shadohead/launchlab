@@ -9,18 +9,24 @@
 // never depends on catching an idle instant.
 class SettingsSave {
 public:
-  static constexpr uint32_t RETRY_MS=1000,FAILED_RETRY_MS=5000;
+  // A write that fails RETRIES times in a row (a full NVS, an archive that
+  // cannot take the packet) is not a passing fault. Each try stops sampling,
+  // so the wait then doubles, up to five minutes; sleep still writes it once more.
+  static constexpr uint32_t RETRY_MS=1000,FAILED_RETRY_MS=5000,LONGEST_RETRY_MS=300000;
+  static constexpr unsigned RETRIES=3;
   // 32 bits since Min RPM (0.21.0) needed a seventeenth.
   enum Item:uint32_t {Sleep=1,Rpm=2,Brightness=4,Flip=8,Sensor=16,Appearance=32,Mount=64,Pin=128,ExtPower=256,Milestones=512,ShakeWake=1024,BatteryIcon=2048,
     Bluetooth=4096,Bonds=8192,Name=16384,PassConfirmed=32768,MinRpm=65536,
-    AnalysisResult=131072,Battles=262144,Training=524288};
+    AnalysisResult=131072,Battles=262144,Training=524288,Compass=1048576,TrainingSetup=2097152};
+  // What every USB backup carries: a restore writes these over, saved or not.
+  static constexpr uint32_t BACKED_UP=Sleep|Rpm|Brightness|Flip|Sensor|Appearance|Mount|ShakeWake|BatteryIcon|MinRpm;
   // Bit for a Controls::Setting row: Sleep, Rpm, Brightness, Flip, Sensor,
   // Theme, BestEffect, Celebrate, Sound, Mount, ShakeWake, then BatteryIcon,
-  // Bluetooth and MinRpm after Wipe all and About, which save nothing. The
+  // Bluetooth, MinRpm and Compass after Wipe all and About, which save nothing. The
   // three appearance rows share a record; Celebrate is saved with the
   // milestone table.
   static uint32_t item(unsigned row) {
-    static constexpr uint32_t items[]={Sleep,Rpm,Brightness,Flip,Sensor,Appearance,Appearance,Milestones,Appearance,Mount,ShakeWake,0,0,BatteryIcon,Bluetooth,MinRpm};
+    static constexpr uint32_t items[]={Sleep,Rpm,Brightness,Flip,Sensor,Appearance,Appearance,Milestones,Appearance,Mount,ShakeWake,0,0,BatteryIcon,Bluetooth,MinRpm,Compass};
     return row<sizeof(items)/sizeof(items[0])?items[row]:0;
   }
   // The owner rechecks everything itself. This only skips a request it would
@@ -31,18 +37,27 @@ public:
   static bool ownerIdle(bool ready,bool suspended,bool opticalIdle,bool signalFault) {
     return ready && !suspended && (opticalIdle || signalFault);
   }
-  void mark(uint32_t items){pending_|=items;}
+  // A new choice is tried at the usual pace again.
+  void mark(uint32_t items){if(items&~pending_)failures_=0;pending_|=items;}
   uint32_t pending()const{return pending_;}
   bool failed()const{return failed_;}
-  bool due(uint32_t now)const {
-    return pending_ && (!tried_ || uint32_t(now-lastTry_)>=(failed_?FAILED_RETRY_MS:RETRY_MS));
+  // Whether the sensor should stay awake for the save: not for one that keeps failing.
+  bool blocksIdle()const{return pending_ && failures_<RETRIES;}
+  uint32_t retryMs()const {
+    if(!failed_)return RETRY_MS;
+    uint32_t wait=FAILED_RETRY_MS;
+    for(unsigned n=RETRIES;n<failures_ && wait<LONGEST_RETRY_MS;++n)wait*=2;
+    return wait<LONGEST_RETRY_MS?wait:LONGEST_RETRY_MS;
   }
+  bool due(uint32_t now)const{return pending_ && (!tried_ || uint32_t(now-lastTry_)>=retryMs());}
   void attempted(uint32_t now){tried_=true;lastTry_=now;}
   void refused(){++refusals_;}
   // Called after writing inside a granted checkpoint. Once all is saved, the
   // next choice is written at once rather than after a retry interval.
   void wrote(uint32_t saved) {
+    const bool some=pending_&saved;
     pending_&=uint32_t(~saved);failed_=pending_!=0;tried_=failed_;
+    if(!failed_)failures_=0;else if(some)failures_=1;else if(failures_<255)++failures_;
     if(failed_)++errors_;else ++saves_;
   }
   uint32_t saves()const{return saves_;}
@@ -51,5 +66,5 @@ public:
 private:
   uint32_t pending_=0;
   uint32_t lastTry_=0,saves_=0,errors_=0,refusals_=0;
-  bool tried_=false,failed_=false;
+  bool tried_=false,failed_=false;uint8_t failures_=0;
 };

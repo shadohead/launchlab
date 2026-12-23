@@ -77,7 +77,7 @@ static void labSavers(const PowerLab::Knobs &k) {
   if(k.dimS){v.dimMs=uint32_t(k.dimS)*1000;v.dimIgnoresMotion=true;}
   v.dimBacklight=k.dimLevel;
   if(k.restS)v.restMs=uint32_t(k.restS)*1000;
-  v.changedRowsOnly=!k.push;
+  v.changedRowsOnly=!k.push;v.restOnPages=!k.pages;v.slowAdvertising=!k.advert;
   PowerSavers::settings=v;
   imuAcquisition.setPollMs(k.imuMs?k.imuMs:StickS3MotionAcquisition::POLL_MS);
 }

@@ -79,14 +79,14 @@ struct Adapter {Fixture *f=nullptr;unsigned requests=0;void(*beforeRequest)()=nu
 static SensorIdle sensorIdle;static InactivityTimer inactivity;static Controls::State controls;
 static bool wipeBlocked=false,historyPage=false,diagnostics=false,tournamentMode=false,motionPending=false,dirty=false;
 struct Usb {bool blocked=false;bool inhibited(uint32_t)const{return blocked;}} usbAwake;
-struct Feedback {bool visible=false;bool shown()const{return visible;}} launchFeedback;
+struct Feedback {bool visible=false,loop=false;bool shown()const{return visible;}bool automatic()const{return visible && !loop;}} launchFeedback;
 struct PendingStore {bool unsaved=false;bool pending(int)const{return unsaved;}} practiceStore,bestStore;
-struct PendingSettings {bool unsaved=false;bool pending()const{return unsaved;}} settingsSave;
+struct PendingSettings {bool unsaved=false;bool blocksIdle()const{return unsaved;}} settingsSave;
 static int practice=0,personalBests=0;
 struct Imu {struct State {MotionActivity::State activity;} state;bool available=true;unsigned reads=0;MotionActivity::State activity(){++reads;return state.activity;}bool running()const{return available;}} imuAcquisition;
 struct SerialFake {bool input=false;int available()const{return input;}template<class... T>void printf(const char*,T...){}} Serial;
 static void resetPolicy(Fixture &f){acquisition={&f,0,nullptr};sensorIdle={};inactivity={};inactivity.begin(uint32_t(clockUs/1000)-30000);
-  controls={};wipeBlocked=historyPage=diagnostics=tournamentMode=motionPending=dirty=false;usbAwake={};launchFeedback={};practiceStore={};bestStore={};settingsSave={};imuAcquisition={};Serial={};}
+  controls={};wipeBlocked=historyPage=diagnostics=tournamentMode=motionPending=dirty=false;usbAwake={};launchFeedback={};PowerSavers::settings=PowerSavers::Settings{};practiceStore={};bestStore={};settingsSave={};imuAcquisition={};Serial={};}
 static void freshMotion(float gyro=0,bool moving=false){auto &a=imuAcquisition.state.activity;a={};a.valid=true;a.sampleUs=clockUs;a.gyroDps=gyro;a.moving=moving;}
 '''
 
@@ -166,8 +166,8 @@ int main(){
     Fixture f;resetPolicy(f);
     auto block=[&](bool on){switch(blocker){
       case 0:usbAwake.blocked=on;break;case 1:inactivity.begin(uint32_t(clockUs/1000)-30000,on);break;
-      case 2:wipeBlocked=on;break;case 3:controls.page=on?Controls::Page::Menu:Controls::Page::Main;break;
-      case 4:historyPage=on;break;case 5:diagnostics=on;break;case 6:tournamentMode=on;break;
+      case 2:wipeBlocked=on;break;case 3:controls.page=on?Controls::Page::Edit:Controls::Page::Main;break;
+      case 4:controls.page=on?Controls::Page::Analysis:Controls::Page::Main;break;case 5:diagnostics=on;break;case 6:tournamentMode=on;break;
       case 7:motionPending=on;break;case 8:launchFeedback.visible=on;break;case 9:practiceStore.unsaved=on;break;
       case 10:bestStore.unsaved=on;break;case 11:Serial.input=on;break;case 12:settingsSave.unsaved=on;break;}};
     block(true);assert(!tick().resting && !acquisition.requests && !dirty && !imuAcquisition.reads);
@@ -203,6 +203,70 @@ int main(){
     assert(!tick().resting);  // shipped 30 s again
   }
   std::cout<<"PASS: battery savers: the rest delay drives the production tickSensorIdle\n";
+  {
+    // Every page: it rests where nothing on it needs the optical signal, and
+    // never where a pull is being waited for or a signal is shown.
+    using P=Controls::Page;unsigned resting=0;
+    for(unsigned i=0;i<=unsigned(P::Targets);++i) {
+      const P page=P(i);
+      const bool needs=page==P::Edit || page==P::Tournament || page==P::Wipe || page==P::WearCheck || page==P::Analysis || page==P::BeybladeX || page==P::Training ||
+        page==P::Battles || page==P::Rival;  // "Launch together" waits for one too
+      Fixture f;resetPolicy(f);controls.page=page;historyPage=page!=P::Main;
+      const bool rested=tick().resting;
+      if(rested==needs)std::cout<<"page "<<i<<(rested?" rests":" never rests")<<"\n";
+      assert(rested==!needs && Controls::restsSensor(page)==!needs);
+      if(!rested)continue;
+      ++resting;
+      // A button is use, and samples again at once.
+      inactivity.touch(uint32_t(clockUs/1000));assert(!tick().resting);
+    }
+    assert(resting==13);
+    // The battery lab's reference (s1), as before 1.0.0: on Main alone.
+    for(P page:{P::Main,P::Menu,P::History}){Fixture f;resetPolicy(f);controls.page=page;PowerSavers::settings.restOnPages=false;assert(tick().resting==(page==P::Main));}
+    // So does a recap left open with A; a pull's own never rests.
+    Fixture f;resetPolicy(f);launchFeedback.visible=true;assert(!tick().resting);launchFeedback.loop=true;assert(tick().resting);
+  }
+  std::cout<<"PASS: the optical ADC rests on Main and the 12 pages that wait for no pull and show no signal, and on a recap left open; buttons resume it\n";
+  // A pull from rest, on Main and from a list. Every sample from the unit's
+  // first motion until the ADC runs again is lost. The longest that takes:
+  // the motion's first IMU sample waits for the next FIFO read (20 ms), the UI
+  // loop reads it one pass later (5 ms) unless it is drawing (a whole frame,
+  // 43 ms), and the owner starts the ADC within its command wait (10 ms).
+  // A pull from 6,000 rpm that speeds up over 120 ms or more may even begin
+  // with that motion. A weaker or shorter one needs the hand to move LEAD_MS
+  // before the string does; it has to pick up a unit that lay still for 30 s.
+  {
+    constexpr unsigned WORST_MS=20+5+43+10,LEAD_MS=45;
+    // Speeding up to `rpm` over `rampMs`, held for 40 ms, sampled every 20 us
+    // from `skipMs` on. One mark a turn.
+    const auto pull=[](Fixture &f,double rpm,double rampMs,double skipMs){
+      const double w=rpm/60000,total=rampMs+40;std::array<adc_digi_output_data_t,50> batch{};unsigned n=0;
+      for(double t=skipMs;t<total;t+=.02){
+        const double turns=t<rampMs?w*t*t/rampMs/2:w*(t-rampMs/2);
+        batch[n++].type2={uint16_t(turns-std::floor(turns)<.5?1100:1000),f.o.channel_,0};
+        if(n==batch.size()){clockUs+=n*20;f.o.lastRead_=clockUs;f.o.process(reinterpret_cast<const uint8_t*>(batch.data()),n*SOC_ADC_DIGI_RESULT_BYTES,clockUs);n=0;}
+      }
+      f.level(1700000);return f.s();
+    };
+    for(auto profile:{StickS3SensorProfile::Mode::Standard,StickS3SensorProfile::Mode::Tcrt})
+    for(auto page:{Controls::Page::Main,Controls::Page::Menu,Controls::Page::History,Controls::Page::Settings})
+    for(double rpm:{4000.,6000.,8000.,12000.})for(double ramp:{80.,120.,180.}){
+      const unsigned lead=rpm<6000 || ramp<120?LEAD_MS:0;
+      Fixture whole(profile);const auto awake=pull(whole,rpm,ramp,0);assert(awake.valid && awake.launches==1);
+      Fixture f(profile);resetPolicy(f);controls.page=page;historyPage=page!=Controls::Page::Main;assert(tick().resting);
+      // The motion that comes with the pull is over the resume threshold at its first sample.
+      MotionActivity motion;const float rest[3]={0,0,1},still[3]={},turning[3]={20,0,0};uint64_t us=1;
+      for(unsigned i=0;i<100;++i)motion.feed(us+=5000,rest,still);
+      motion.feed(us+=5000,rest,turning);assert(motion.state().valid && motion.state().gyroDps>=MotionActivity::GYRO_OFF);
+      clockUs+=WORST_MS*1000;freshMotion(motion.state().gyroDps);Snapshot s=acquisition.snapshot();
+      tickSensorIdle(uint32_t(clockUs/1000),s);assert(!s.resting && s.ready);
+      const auto rested=pull(f,rpm,ramp,WORST_MS-lead);
+      if(!rested.valid || std::fabs(rested.resultRpm-awake.resultRpm)>=awake.resultRpm*.01)
+        std::cout<<"from rest: "<<rpm<<" rpm over "<<ramp<<" ms read "<<rested.resultRpm<<", awake "<<awake.resultRpm<<"\n";
+      assert(rested.valid && rested.launches==1 && std::fabs(rested.resultRpm-awake.resultRpm)<awake.resultRpm*.01);
+    }
+    std::cout<<"PASS: a rest ends "<<WORST_MS<<" ms after the first motion at worst; on Main and the lists a pull from 6,000 rpm over 120 ms that begins with it, and 4,000 rpm or 80 ms ones "<<LEAD_MS<<" ms later, read the same RPM within 1%\n";
+  }
   assert(!handles && !failStop && !failStart && !failFlush);
 }
 '''

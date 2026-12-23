@@ -50,8 +50,58 @@ int main() {
     assert(batch.restore(entries.data(),entries.size())==Result::Ok && f.parses==Batch::SLOTS);
     for(unsigned i=0;i<Batch::SLOTS;++i)assert(batch.info(i).playable && batch.info(i).uid==i+1);
     entries[2].fileBytes=1;f.parses=0;
-    assert(batch.restore(entries.data(),entries.size())==Result::Invalid && f.parses==2);
-    for(unsigned i=0;i<Batch::SLOTS;++i)assert(batch.info(i).playable==(i<2));
+    // A restore that fails part way takes nothing away: what it did not reach stays.
+    assert(batch.restore(entries.data(),entries.size())==Result::Invalid && f.parses==Batch::SLOTS);
+    for(unsigned i=0;i<Batch::SLOTS;++i)assert(batch.info(i).playable && batch.info(i).uid==i+1);
+  }
+  // A power cut anywhere in a restore: at the next boot every effect is whole
+  // and there once, the device has lost at most the one whose slot was being
+  // filled, and the ones the backup lacks go only when all of its own are in.
+  // The same restore again then finishes, and once more writes nothing.
+  {
+    struct Entry {unsigned slot;const uint8_t *file,*source;size_t fileBytes,sourceBytes;};
+    const auto x=comet(1,"Ex","Tidal"),y=comet(2,"Why","Tidal"),z=comet(3,"Zed","Tidal"),x2=comet(1,"Ex two","Tidal",4000),w=comet(4,"Double","Tidal");
+    const Entry own[]={{0,x.data(),nullptr,x.size(),0},{1,y.data(),nullptr,y.size(),0},{2,z.data(),nullptr,z.size(),0}};
+    const Entry backup[]={{0,y.data(),nullptr,y.size(),0},{1,x2.data(),nullptr,x2.size(),0},{3,w.data(),nullptr,w.size(),0}};
+    NorFlash base;
+    {Loaded a(renderer,file.data(),file.size(),hot);a.begin(base);bool failed=false;while(!a.store().prepareStep(failed))assert(!failed);
+     assert(a.restore(own,3)==Loaded::Store::Result::Ok);}
+    unsigned cuts=0,least=4;bool whole=false;
+    for(long cut=0;!whole;cut+=7,++cuts) {
+      NorFlash f=base;
+      {Loaded a(renderer,file.data(),file.size(),hot);assert(a.begin(f)==Loaded::Store::Open::Ready);f.budget=cut;
+       whole=a.restore(backup,3)==Loaded::Store::Result::Ok;f.restore();}
+      Loaded a(renderer,file.data(),file.size(),hot);assert(a.begin(f)==Loaded::Store::Open::Ready);
+      unsigned seen[5]={},count=0;
+      for(unsigned s=0;s<Loaded::SLOTS;++s)if(a.info(s).installed){assert(a.info(s).playable && a.info(s).uid<5);++seen[a.info(s).uid];++count;}
+      least=std::min(least,count);
+      if(count<2 || seen[1]>1 || seen[2]>1 || (!seen[3] && !(seen[1] && seen[2] && seen[4])))std::cerr<<"power cut after "<<cut<<" bytes of a restore: "<<count<<" effects left\n";
+      assert(count>=2 && seen[1]<=1 && seen[2]<=1 && (seen[3] || (seen[1] && seen[2] && seen[4])));
+      assert(a.restore(backup,3)==Loaded::Store::Result::Ok);
+      const auto done=f.bytes;const unsigned writes=f.writes,erases=f.erases;
+      assert(a.restore(backup,3)==Loaded::Store::Result::Ok && f.writes==writes && f.erases==erases && f.bytes==done);
+      Loaded b(renderer,file.data(),file.size(),hot);assert(b.begin(f)==Loaded::Store::Open::Ready && b.store().installed()==3);
+      assert(b.info(0).uid==2 && b.info(1).uid==1 && b.info(1).duration==4000 && b.info(3).uid==4);
+    }
+    std::cout<<"  "<<cuts<<" power-loss points in an effects restore: at least "<<least<<" of 3 effects left, and restoring again finishes\n";
+  }
+  // An install the flash refused whose copy it would not take out either: no
+  // effect here, but one at the next boot. A restore of a backup without it
+  // says OK only once it is gone.
+  {
+    struct Entry {unsigned slot;const uint8_t *file,*source;size_t fileBytes,sourceBytes;};
+    const auto x=comet(1,"Ex","Tidal"),y=comet(2,"Why","Tidal");
+    const Entry backup[]={{0,x.data(),nullptr,x.size(),0}};
+    NorFlash f;Loaded a(renderer,file.data(),file.size(),hot);a.begin(f);
+    assert(a.restore(backup,0)==Loaded::Store::Result::Ok);  // no effect region yet, and none to empty
+    bool failed=false;while(!a.store().prepareStep(failed))assert(!failed);
+    assert(a.restore(backup,1)==Loaded::Store::Result::Ok);
+    unsigned slot=99;f.unreadAfter=2;f.failWriteIn=3;f.failEraseIn=2;
+    assert(a.install(y.data(),y.size(),nullptr,0,never,slot)==Loaded::Store::Result::WriteFailed && a.store().installed()==1 && !f.failWriteIn && !f.failEraseIn);
+    assert(a.restore(backup,1)==Loaded::Store::Result::Ok);
+    Loaded b(renderer,file.data(),file.size(),hot);assert(b.begin(f)==Loaded::Store::Open::Ready);
+    if(b.store().installed()!=1)std::cerr<<"a restore of 1 effect said OK, and the next boot has "<<b.store().installed()<<"\n";
+    assert(b.store().installed()==1 && b.info(0).uid==1);
   }
   NorFlash flash;
   {

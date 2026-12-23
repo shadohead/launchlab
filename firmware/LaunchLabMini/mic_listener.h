@@ -230,17 +230,14 @@ private:
   bool ensureTrace() {
     const unsigned capacity=analysisMode_?MicTrace::ANALYSIS_READINGS:MicTrace::MAX_READINGS;
     if(trace_ && trace_->capacity()>=capacity)return true;
-    // One PSRAM block: the trace, the forecast's history, then the slots.
-    using History=MicTrace::Trace::ForecastHistory;
-    constexpr size_t HISTORY_AT=(sizeof(MicTrace::Trace)+alignof(History)-1)/alignof(History)*alignof(History);
-    constexpr size_t SLOTS_AT=HISTORY_AT+sizeof(History);
+    // One PSRAM block: the trace, then its slots.
+    constexpr size_t SLOTS_AT=sizeof(MicTrace::Trace);
     void *memory=heap_caps_calloc(1,SLOTS_AT+capacity*sizeof(uint16_t)*(analysisMode_?2:1)+(analysisMode_?(capacity+7)/8+capacity:0),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!memory)return false;
     auto *slots=reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(memory)+SLOTS_AT);
-    auto *history=new(static_cast<uint8_t *>(memory)+HISTORY_AT) History{};
     auto *replacement=new(memory) MicTrace::Trace(slots,capacity,analysisMode_?slots+capacity:nullptr,
         analysisMode_?reinterpret_cast<uint8_t*>(slots+2*capacity):nullptr,
-        analysisMode_?reinterpret_cast<uint8_t*>(slots+2*capacity)+(capacity+7)/8:nullptr,history);
+        analysisMode_?reinterpret_cast<uint8_t*>(slots+2*capacity)+(capacity+7)/8:nullptr);
     heap_caps_free(trace_);trace_=replacement;return true;
   }
   void take(uint32_t number,bool valid,float rpm,uint64_t startUs,uint64_t endUs) {

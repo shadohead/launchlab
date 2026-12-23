@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from history_log_glue import HELPERS, closed, glue
+from history_log_glue import HELPERS, closed, glue, result_page
 
 
 def close(text, opening, left="(", right=")"):
@@ -63,17 +63,21 @@ def main():
     coalesced = "HISTORY_COALESCE_MS" in source
     constants = "\n".join(re.search(r"static constexpr uint32_t " + name + r"=\d+;", source)[0]
                             for name in ["HISTORY_COALESCE_MS", "HISTORY_SAVE_RETRY_MS"]) if coalesced else ""
+    # Both pages a result opens on draw it: Main and the Beyblade X page.
+    shown_on = "resultPage()" if result_page(source) else "!tournamentMode && !diagnostics && !historyPage"
+    if source.count("MotionUI::feedback(view,") != 2:
+        raise RuntimeError("the result is drawn by Main and the Beyblade X page")
     hold = re.search(r"static constexpr uint32_t CELEBRATION_HOLD_MS=\d+;", source)
     if hold: constants += "\n" + hold[0]
     # Sketches that schedule by IMU stillness: the launcher is set down.
     still = "static HistoryCheckpoint::Stillness imuStill{true,0};\n" if "imuStill" in source else ""
-    header = "static struct {bool panelAsleep=false;} darkDisplay;\n" + "static bool displayDark(uint32_t){return false;}\nstatic void wakeDisplayOnPress(bool){}\nstatic void tickDarkDisplay(uint32_t){}\n" + constants + "\n" + still + closed(source) + "\n".join(function(source, name) for name in ["prepareMotion", "finishMotion", "toggleFeedback", "saveHistory"])
+    header = "static struct {bool panelAsleep=false;} darkDisplay;\n" + "static bool displayDark(uint32_t){return false;}\nstatic void tickDarkDisplay(uint32_t){}\n" + constants + "\n" + still + result_page(source) + closed(source) + "\n".join(function(source, name) for name in ["prepareMotion", "finishMotion", "toggleFeedback", "saveHistory"])
     if "celebrationBadge()" in source:
         start = source.index("static const char *celebrationBadge()")
         header = source[start:close(source, source.index("{", start), "{", "}") + 1] + "\n" + header
     header += "\nstatic int actualSourceTime(const LaunchMotion::Trace &trial,float progress){using namespace MotionReplay;return " + pose_time + ";}\n"
     header += "static float actualProgress(uint32_t replayFrameElapsed){return " + progress + ";}\n"
-    header += "static bool draw(const Snapshot &s){if(deferDraw)return false;const Palette::Colors colors=ui();" + frame_time + "lgfx::LGFXBase view;if(launchFeedback.shown() && !tournamentMode && !diagnostics && !historyPage){" + call + ";}recordFrame(view,replayFrameElapsed);advance(drawCostUs);" + hook + "return true;}\n"
+    header += "static bool draw(const Snapshot &s){if(deferDraw)return false;const Palette::Colors colors=ui();" + frame_time + "lgfx::LGFXBase view;if(launchFeedback.shown() && " + shown_on + "){" + call + ";}recordFrame(view,replayFrameElapsed);advance(drawCostUs);" + hook + "return true;}\n"
     header += "static void productionStep(){Snapshot s;" + loop + "}\n"
     with tempfile.TemporaryDirectory(prefix="launchlab-pipeline-") as directory:
         build = Path(directory)

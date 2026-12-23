@@ -13,6 +13,8 @@ and the header (label and RPM readout) keeps at least 90% of the pixels it
 had at 3:1 contrast on the background without the effect.
 From the end of every effect through the next second, the recap must equal
 the same recap without an effect: nothing is left behind when it is over.
+Pages are drawn with the device's text path (canvas_text.h), and every glyph
+it draws must be the library's (ui_render --text).
 The host cost model (Renderer::modelledUs()) is held to the device: for every
 effect in fixtures/effect_device_frames.txt whose frames are still those it
 was recorded with, the model at the recorded times must not hide device
@@ -52,7 +54,7 @@ LIGHT = ['--custom', 'ffff0000738e001f00009a000400c000', 'Paper']
 # The battle cards and the Battles pages, in both flips (the open battle's card keeps the level).
 BATTLE_FIXTURE = ROOT / 'firmware/tests/fixtures/ui_render_battle.txt'
 ANALYSIS_FIXTURE = ROOT / 'firmware/tests/fixtures/ui_render_analysis.txt'
-# Training's pages, every drill's explanation among them, in both flips (the launch page shows the level).
+# Training's pages, every drill's launch page among them, in both flips (it shows the level).
 TRAINING_FIXTURE = ROOT / 'firmware/tests/fixtures/ui_render_training.txt'
 MIN_READABLE_HEADER = 0.90
 DEVICE_FRAMES = ROOT / 'firmware/tests/fixtures/effect_device_frames.txt'
@@ -233,6 +235,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='launchlab-ui-render-') as directory:
         build = Path(os.environ.get('LAUNCHLAB_UI_RENDER_BUILD', directory))
         subprocess.run(['bash', str(ROOT / 'firmware/tools/ui_render/build.sh'), str(build)], check=True)
+        text = subprocess.run([str(build / 'ui_render'), '--text'], capture_output=True, text=True).stdout.strip()
         frames = subprocess.run([str(build / 'ui_render')], check=True, capture_output=True, text=True).stdout
         frames += subprocess.run([str(build / 'ui_render'), *CUSTOM], check=True, capture_output=True, text=True).stdout
         effects = subprocess.run([str(build / 'ui_render'), '--celebrations'], check=True, capture_output=True, text=True).stdout
@@ -253,6 +256,9 @@ def main():
         loaded = subprocess.run([str(build / 'ui_render'), '--fx', *map(str, sorted(IDIOM.glob('*.fx')))], check=True,
                                 capture_output=True, text=True).stdout
     failed = 0
+    if not text.endswith(' differ=0'):
+        print(f'FAIL: text drawn into the canvas (canvas_text.h) is not the library\'s: {text}')
+        failed += 1
     broken = loaded_failures(loaded)
     if broken:
         print(f'FAIL: {len(broken)} effects library results break a rule: ' + '; '.join(broken))
@@ -309,7 +315,7 @@ def main():
           f'the cost model is at most {MEDIAN_SLACK_US / 1000:g} ms (median frame) and {PEAK_UNDER_US / 1000:g} ms (slowest frame) '
           f'below the device for {len(by_effect(costs)) - len(stale) - len(still)} recorded effects; '
           f'{len(list(IDIOM.glob("*.fx")))} idiomatic effects round-trip through share codes, keep the UI rules on the real recaps '
-          f'and pass the frame budget only where the device kept it')
+          f'and pass the frame budget only where the device kept it; {text}')
     return 0
 
 

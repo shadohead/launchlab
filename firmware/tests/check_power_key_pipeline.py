@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
-from history_log_glue import closed
+from history_log_glue import closed, result_page
 
 firmware=pathlib.Path(__file__).resolve().parents[1]
 source=(firmware/'LaunchLabMini/LaunchLabMini.ino').read_text()
@@ -27,6 +27,8 @@ prefix=r'''
 #include "history_checkpoint.h"
 #include "power_status.h"
 #include "power_savers.h"
+#include "low_battery.h"
+#include "usb_awake.h"
 #include "frame_rows.h"
 static FrameRows frameRows;
 #include "practice_store.h"
@@ -69,7 +71,11 @@ static LaunchFeedback launchFeedback;static bool tournamentMode=false,historyPag
 static uint32_t lastSaveTry=0,saveErrors=0,historyPendingSince=0;
 static unsigned locks=0,unlocks=0,keyReads=0,wipeCancels=0,editCancels=0,powerSaves=0;
 static PowerDiagnostics::Image powerLog;static bool powerLogDirty=false;
-static bool powerKeyRequested=false;
+static bool powerKeyRequested=false;static EmptyBattery emptyBattery;static bool emptyBatteryOff=false;
+// A battery at 3,190 mV, or on the charger. The reading itself is check_idle_power_pipeline's.
+static StickS3Battery battery;static UsbHostAwake usbAwake;static bool plugged=false;static unsigned batteryReads=0;
+static void noteEmptyBattery(uint32_t);
+static void readBattery(uint32_t now){++batteryReads;battery.update(plugged?3400:3190,true,true,plugged?0:1,now);noteEmptyBattery(now);}
 static uint32_t powerKeyRequestedAt=0,lastPowerKeyRead=0;
 '''+wait+r'''
 static constexpr uint8_t POWER_KEY_IRQ_PIN=13;
@@ -80,7 +86,7 @@ enum class Action {ShutdownBegin,ShutdownForce,CheckpointEnd,Pin};
 struct Snapshot {AnalogTachometer::Phase phase=AnalogTachometer::Phase::Ready;uint32_t launches=0;bool valid=true;float resultRpm=6000;uint8_t pin=1;
   uint32_t revision=1,revolutions=40;bool signalFault=false;float amplitude=900,startNoise=8,contrast=1000,noise=8;
   uint64_t detectorUs=5000000,burstStartHostUs=4000000,burstEndHostUs=4800000;
-  float minRpm=4000,belowMinRpm=0;uint32_t belowMin=0;
+  float minRpm=4000,belowMinRpm=0;uint32_t belowMin=0;bool wearCheck=false;
   const char *endName()const{return "slowdown";}const char *stateName()const{return "REARM";}};
 // The loop's record of the last event: an event is a new result once.
 static uint32_t lastRevision=0,lastBelowMin=0;static AnalogTachometer::Phase lastPhase=AnalogTachometer::Phase::Ready;static bool lastFault=false;
@@ -147,6 +153,7 @@ static void reset(){
   acquisition=Acquisition{};M5=M5Fake{};shakeWake=ShakeWake{};Serial.last.clear();Serial.lines.clear();
   lastRevision=lastBelowMin=0;lastPhase=AnalogTachometer::Phase::Ready;lastFault=false;level={};micListener.heard=0;
   motionPreps=celebrations=metricLogs=startMarkNotes=0;launchFeedback={};tournamentMode=historyPage=diagnostics=false;
+  battery={};emptyBattery={};emptyBatteryOff=plugged=false;batteryReads=0;
   Preferences::data.clear();Preferences::zeroLengthKeys.clear();Preferences::failWrite=Preferences::shortRead=false;Preferences::beforeWrite=nullptr;
   assert(practiceStore.begin(practice) && bestStore.begin(personalBests,"ll-bests","best0","best1"));
 }
@@ -165,6 +172,36 @@ int main(){
   PracticeHistory reboot;PracticeStore reader;assert(reader.begin(reboot) && reboot.size()==1 && reboot.recent()->rpm==6000);
   assert(locks==unlocks+1); // The power-off call holds the bus until the unit is dark.
   std::cout<<"PASS: single click saves the unsaved pull, darkens the screen and powers off without arming shake wake\n";
+
+  // An empty battery (low_battery.h) takes the same path without a click: the
+  // pull is saved, only the side key wakes the unit, and the log says why.
+  const auto runDown=[]{for(uint32_t t=1000;t<=16000;t+=5000){at(t);readBattery(t);}assert(emptyBattery.warned() && powerKeyRequested && powerKeyRequestedAt==16000);batteryReads=0;};
+  reset();unsavedPull();runDown();
+  assert(step() && shakeWake.sleeps==1 && !shakeWake.arms && Serial.has("POWER_OFF reason=battery_empty records=1 saved=1"));
+  assert(reader.begin(reboot) && reboot.size()==1);
+  std::cout<<"PASS: an empty battery's power-off saves the unsaved pull and leaves the wake to the side key\n";
+  // A charger still keeps the unit on while that power-off waits for a capture:
+  // seen by a reading during the wait, or only by the last look before the off.
+  for(const bool polled:{true,false}) {
+    reset();runDown();motionPending=true;at(16005);assert(!step() && powerKeyRequested);
+    plugged=true;at(21000);if(polled)readBattery(21000);
+    assert(!step());motionPending=false;at(21500);
+    if(step())std::cout<<"plugged in "<<(polled?"and seen":"just before")<<", the unit still powered off\n";
+    assert(!shakeWake.sleeps && !powerKeyRequested && !emptyBattery.warned() && !acquisition.suspended && M5.Display.brightness==100);
+    assert(!powerLog.sleeps && !sleepReceipt.magic && editCancels==0);
+    for(uint32_t t=21505;t<40000;t+=500){at(t);assert(!step());}
+    assert(!shakeWake.sleeps);
+  }
+  // Still empty: off, on one more reading and no more.
+  reset();runDown();motionPending=true;at(16005);assert(!step() && !batteryReads);motionPending=false;at(17000);assert(step() && batteryReads==1);
+  // A click in that wait is the player's own off: a charger does not undo it.
+  reset();runDown();motionPending=true;at(17000);click();assert(!step() && keyReads==1);
+  plugged=true;at(21000);readBattery(21000);motionPending=false;at(21500);
+  assert(step() && Serial.has("POWER_OFF reason=power_key"));
+  // PM1 refused: asked again at the next reading, not at every pass.
+  reset();runDown();shakeWake.off=false;assert(!step() && shakeWake.sleeps==1 && !powerKeyRequested);
+  at(16005);assert(!step() && shakeWake.sleeps==1);at(21000);readBattery(21000);assert(!step() && shakeWake.sleeps==2);
+  std::cout<<"PASS: a charger plugged in while an empty battery's power-off waits keeps the unit on; a click then still powers it off\n";
 
   reset();click();acquisition.state.phase=AnalogTachometer::Phase::Launch;
   for(uint32_t t=1000;t<4000;t+=5){at(t);assert(!step());}
@@ -275,7 +312,7 @@ int main(){
   controls.wear.observeOptics(1600000,0,true);assert(controls.wear.step()==WearCheck::Step::LetGo);
   {
     const auto bests=personalBests.generation();
-    acquisition.state.launches=2;Snapshot retraction;retraction.launches=2;retraction.revision=7;retraction.resultRpm=3100;
+    acquisition.state.launches=2;Snapshot retraction;retraction.launches=2;retraction.revision=7;retraction.resultRpm=3100;retraction.wearCheck=true;
     acquisition.events.push_back(retraction);click();
     // A Wear check outcome is a pull: the off waits a pass, as for a practice pull.
     assert(!step() && powerKeyRequested && !acquisition.suspended);
@@ -336,8 +373,8 @@ int main(){
 with tempfile.TemporaryDirectory() as tmp:
     cpp=pathlib.Path(tmp)/'power_key_pipeline.cpp'
     # The per-event handler the loop and the flush share, when the sketch has one.
-    route=function('routeEvent','bool')+'\n' if 'static bool routeEvent(' in source else ''
-    cpp.write_text(prefix+closed(source)+function('logWearPull')+'\n'+route+function('pollPowerKey')+'\n'+shutdown_flush()+'\n'+function('powerKeyOff')+tests)
+    route=result_page(source)+function('routeEvent','bool')+'\n' if 'static bool routeEvent(' in source else ''
+    cpp.write_text(prefix+closed(source)+function('logWearPull')+'\n'+route+function('noteEmptyBattery')+'\n'+function('pollPowerKey')+'\n'+shutdown_flush()+'\n'+function('powerKeyOff')+tests)
     exe=pathlib.Path(tmp)/'power_key_pipeline'
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',
         '-I'+str(firmware/'tests/fakes'),'-I'+str(firmware/'LaunchLabMini'),'-I'+str(firmware/'LaunchLabRpm'),str(cpp),'-o',str(exe)],check=True)

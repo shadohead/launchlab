@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -145,5 +146,12 @@ inline bool payload(const uint8_t *data,size_t length,const uint8_t *&frame,size
     at+=1+field;
   }
   return false;
+}
+// The signal of a frame that takes the place of one still waiting: a launch
+// was heard as strongly as the best of its frames, and one that faded after a
+// good one must not hide that its stick is near. Another launch starts over.
+inline int standingRssi(const uint8_t *waiting,size_t length,int had,const uint8_t *frame,size_t n,int rssi) {
+  LaunchFrame before,now;
+  return before.decode(waiting,length) && now.decode(frame,n) && before.id==now.id && before.tag==now.tag?std::max(had,rssi):rssi;
 }
 }

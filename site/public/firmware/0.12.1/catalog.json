@@ -702,6 +702,24 @@
       "md5": "bb35376337022c069eecc6b40a796c3b",
       "elfSha256": "462944a30ac71a35ff76e4795b6346693c4fc287c42ecda88161bc06652316d4",
       "sensor": "qre1113"
+    },
+    {
+      "version": "0.22.2",
+      "runtime": "0.22.2-sticks3-songs-pm",
+      "size": 2383360,
+      "sha256": "6370958ee2269945b006b95d913983bb50bc0938623a562d71d79d60248b6be2",
+      "md5": "2faf08016cdbd5a5bdb41103e03a1470",
+      "elfSha256": "6bec138aa6fd75564f46575f53d13585e7b41d28f372b476395c1ac55315c9c0",
+      "sensor": "qre1113"
+    },
+    {
+      "version": "1.0.0",
+      "runtime": "1.0.0-sticks3-songs-pm",
+      "size": 2336832,
+      "sha256": "0882fd5319e79f9041ee4c40c436042b90d3336db9a7ed812e9676b3532e52f0",
+      "md5": "293b2774221eae78a26037d307f4d267",
+      "elfSha256": "5b65cdd284d4de48565a26a535edbca2f9bfefaa3dbc5df94234309887a832a7",
+      "sensor": "qre1113"
     }
   ],
   "profiles": [

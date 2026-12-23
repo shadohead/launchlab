@@ -59,7 +59,7 @@ static bool captureBlocked=false;
 static void leaveMicPage(){act("analysis_capture");if(!captureBlocked)controls.page=Controls::Page::Main;}
 static struct {void dump(){}void askBench(){}void armTape(){}void sendTape(){}}micListener;
 static bool wipeBlocked=false,dirty=false,diagnostics=false,tournamentMode=false,historyPage=false,motionDemo=false;
-static bool stress=false,extPower=false,powerKeyRequested=false;
+static bool stress=false,extPower=false,powerKeyRequested=false,emptyBatteryOff=false;
 static uint32_t powerKeyRequestedAt=0,uiStalls=0;
 struct Snapshot {uint32_t launches=3;};
 enum class Action{Pin,Reset,IdleCheckpointBegin,CheckpointEnd};
@@ -109,7 +109,10 @@ static void startRestore(){restoreRx.start(millis());}
 static void finishRestore(const Snapshot &){act("restore_done");}
 namespace Themes {struct Request {static constexpr unsigned BYTES=44;};}
 static void themeReply(){}
+#include "tournament_logo_setting.h"
+static bool logoRequest=false;
 static void listThemes(){act("theme_list");}
+static void finishLogoRequest(const Snapshot &){act("logo_done");}
 static void finishThemeRequest(const Snapshot &){act("theme_done");}
 namespace Milestones {struct Request {static constexpr unsigned BYTES=40;};}
 static void milestoneReply(){}
@@ -191,9 +194,12 @@ int main() {
   reset();send("K");idle(100);assert(acted["backup"]==1 && !harmful());
   send("R");send("QUJDRA==\nRUZHSA==\n.\n");idle(50);
   assert(acted["restore_start"]==1 && restoreRx.completed==1 && restoreRx.text=="QUJDRA==\nRUZHSA==\n" && !harmful());
+  reset();send("I\n");idle(50);assert(logoRequest && themeRx.active());
+  send("TExJMQ==\n.\n");idle(50);assert(acted["logo_done"]==1 && !acted.count("theme_done"));
+  reset();send("xxIxx");idle(50);assert(!themeRx.active());
   // The theme editor: L lists, T takes one framed request, each sent standalone.
   reset();send("L\n");idle(50);assert(acted["theme_list"]==1);
-  reset();send("T\n");idle(50);assert(acted["theme_start"]==1 && themeRx.active());
+  reset();send("T\n");idle(50);assert(!logoRequest && acted["theme_start"]==1 && themeRx.active());
   send("TExRAQEA\n.\n");idle(50);assert(!themeRx.active() && themeRx.completed==1 && themeRx.text=="TExRAQEA\n" && !themeRx.errors);
   // Inside a burst neither runs.
   reset();send("xxLxxTxx");idle(50);assert(!acted.count("theme_list") && !acted.count("theme_start"));

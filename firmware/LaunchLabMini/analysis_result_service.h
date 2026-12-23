@@ -3,8 +3,7 @@
 #include "fixed_riccati.h"
 #include "analysis_details.h"
 #include "mic_trace.h"
-#include "stamina_finish.h"
-#include "audio_finish.h"
+#include "spin_forecast.h"
 #include "decay_record.h"
 #include <atomic>
 #include <new>
@@ -15,7 +14,6 @@
 
 namespace AnalysisResult {
 static_assert(MicTrace::ANALYSIS_READINGS == Decay::MAX_SAMPLES);
-static_assert(AudioMetadata::LIMIT_MS == AnalysisMode::Session::LIMIT_US / 1000);
 // The loop snapshots immutable readings. Only the worker touches unfinished fits.
 // A release/acquire completion flag transfers ownership back to the loop.
 class Service {
@@ -48,12 +46,8 @@ class Service {
   bool preview_ = false;
   unsigned snapshotCount_ = 0, lastFitMs_ = 0;
   uint32_t publishedLaunch_ = 0;
-  StaminaFinish::Publications publications_;
-  StaminaFinish::EarlyReference earlyReference_;
-  StaminaFinish::Scratch forecastScratch_;
-  AudioFinish::Predictor audioForecast_;
+  SpinForecast::Follower heard_;
   EarlySpin::Forecast forecast_;
-  Decay::RiccatiSupport publishedSupport_{};
   bool needsRecord_ = false;
   Decay::Record::Image record_{};
   static bool proceed(void *context) {
@@ -173,10 +167,6 @@ public:
   EarlySpin::Forecast forecast(uint32_t launch) const {
     return publishedLaunch_ == launch ? forecast_ : EarlySpin::Forecast{};
   }
-  float publishedFinish(uint32_t launch) const { return publishedLaunch_ == launch ? publications_.previous : NAN; }
-  Decay::RiccatiSupport publishedSupport(uint32_t launch) const {
-    return std::isfinite(publishedFinish(launch)) ? publishedSupport_ : Decay::RiccatiSupport{};
-  }
   bool failed() const { return failed_ && !preview_; }
   const Decay::Results *results() const {
     if (!ready_)
@@ -199,8 +189,7 @@ public:
   const Decay::Record::Image &record() const { return record_; }
   void recordHandled() { recordPending_ = false; }
   // Called on every loop, including outside Analysis, so cancelled workers are reaped.
-  bool tick(bool open, const AnalysisMode::Session &s, const MicTrace::Trace *trace, uint64_t now = 0,
-            const AudioMetadata::Recorder *audio = nullptr) {
+  bool tick(bool open, const AnalysisMode::Session &s, const MicTrace::Trace *trace, uint64_t now = 0) {
     bool changed = false;
     const bool live = s.running();
     const bool currentTrace = trace && trace->launch() == s.number();
@@ -209,13 +198,8 @@ public:
     if (open && live && publishedLaunch_ != s.number()) {
       publishedLaunch_ = s.number();
       forecast_ = {};
-      publishedSupport_ = {};
-      publications_ = {};
-      earlyReference_ = {};
-      audioForecast_ = {};
+      heard_ = SpinForecast::Follower(s.rpm());
     }
-    if (!open || !live)
-      publications_ = {};
     if (stale) {
       if (job_)
         job_->cancel.store(true, std::memory_order_relaxed);
@@ -238,10 +222,6 @@ public:
         ++plotRevision_;
         ready_ = true;
         needsRecord_ = !preview_;
-        if (preview_) {
-          publications_.publish(job_->results.fixedRiccati ? job_->winner.end : NAN);
-          publishedSupport_ = job_->results.support;
-        }
         changed = true;
       }
     }
@@ -254,24 +234,18 @@ public:
     }
     const uint64_t elapsed = live ? s.elapsedUs(now ? now : esp_timer_get_time()) : 0;
     const unsigned ms = unsigned(elapsed / 1000);
-    // Inference runs once per clock second, even with no new readings or with
-    // a refit in flight. Drawing, replay and flash retries only read the snapshot.
+    // Once per clock second, from what this second added. Drawing, replay and
+    // flash retries only read the snapshot.
     if (live && ms >= EarlySpin::FIRST_MS && ms / 1000 != forecast_.atMs / 1000) {
-      auto reading = [&](unsigned i) {
-        const auto rpm = trace->rawRpm(i);
-        if (!rpm) return StaminaFinish::Observation{};
-        return StaminaFinish::Observation{unsigned(std::lround(MicTrace::Trace::seconds(i) * 1000)),
-                                          float(rpm), trace->recovered(i), trace->rejectedRpm(i) != 0};
-      };
-      const StaminaFinish::LiveFit fit{ms, s.rpm(), publishedSupport_.original, publishedSupport_.accepted};
-      const unsigned count = currentTrace ? trace->count() : 0;
-      auto *history = currentTrace ? trace->forecastHistory() : nullptr;
-      double finish = StaminaFinish::predict(fit, publications_, count, reading, forecastScratch_, earlyReference_,
-          StaminaFinish::WEIGHTS, history ? &history->stamina : nullptr);
-      if (audio && audio->launch() == s.number())
-        finish = audioForecast_.predict(ms, s.rpm(), finish, count, reading,
-            [&](unsigned i) { return audio->row(i); }, forecastScratch_.clock, history ? &history->audio : nullptr);
-      forecast_ = {ms, rawCount, float(finish)};
+      if (currentTrace)
+        heard_.follow(trace->count(), [&](unsigned i) {
+          // Weak readings and those the live filter refused do not steer it.
+          const bool usable = !trace->recovered(i) && !trace->rejectedRpm(i);
+          return SpinForecast::Reading{unsigned(std::lround(MicTrace::Trace::seconds(i) * 1000)),
+                                       usable ? float(trace->rawRpm(i)) : 0.f};
+        });
+      const auto finish = heard_.line().finish();
+      forecast_ = {ms, rawCount, finish.seconds, finish.lo, finish.hi};
     }
     if (ready_ && s.results() && needsRecord_) {
       const unsigned model = unsigned(std::max(0, results()->best));

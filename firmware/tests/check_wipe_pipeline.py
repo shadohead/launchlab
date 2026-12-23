@@ -13,6 +13,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from history_log_glue import result_page
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "LaunchLabMini/LaunchLabMini.ino"
 BUTTON_COMMIT = "8b63555e7bd9ac71978c55ad868fd1d1d3b2ef3e"
@@ -36,14 +38,38 @@ def function(source, name, result="void", static=True):
     return source[start:end]
 
 
+def check_namespaces():
+    """Wipe all clears a fixed list of NVS namespaces: every one the firmware opens must be on it.
+
+    The test firmware's own (hil.h) is not in a release. Everything in flash
+    (history, effects, the Analysis archive) goes with the whole partition.
+    """
+    sketch = ROOT / "LaunchLabMini"
+    wipe = (sketch / "device_wipe.h").read_text()
+    listed = set(re.findall(r'"([^"]+)"', wipe[wipe.index("NAMESPACES[]={"):wipe.index("};", wipe.index("NAMESPACES[]={"))]))
+    listed.add(re.search(r'INTENT_SPACE="([^"]+)"', wipe).group(1))
+    opened = {}
+    for path in sorted([*sketch.glob("*.h"), *sketch.glob("*.ino")]):
+        if path.name == "hil.h":
+            continue
+        for name in re.findall(r'"(ll-[\w-]+)"|\b(?:begin|nvs_open|open)\((?:\w+,)?"([\w-]+)"', path.read_text()):
+            opened.setdefault(name[0] or name[1], path.name)
+    missing = {name: where for name, where in opened.items() if name not in listed}
+    if missing or len(opened) < 9:
+        raise RuntimeError(f"Wipe all would leave these NVS namespaces behind: {missing} (found {sorted(opened)})")
+    print(f"PASS: Wipe all clears every NVS namespace the firmware opens ({len(opened)})")
+
+
 PREFIX = r'''
 #include "controls.h"
 #include "analysis_mode.h"
+#include "analysis_details.h"
 static AnalysisMode::Session analysis;
 #include "start_mark_reference.h"
 #include "usb_command_guard.h"
 #include "accel_range.h"
 #include "wipe_confirmation.h"
+#include "press_aim.h"
 #include "celebration_pacing.h"
 #include "device_wipe.h"
 #include "analog_tachometer.h"
@@ -65,11 +91,11 @@ static bool bluetoothOn=false;static bool bluetoothAtBoot=false;
 // No battle card is up in these checks: every press is the page's (check_controls_pipeline has the cards).
 static bool battlesOn=true;static uint8_t battleMatchTo=4;
 #include "training_launch.h"
-static Training::Progress trainingProgress;static Training::Window trainingWindow;static uint32_t trainingBelowMin=0;static bool drawnDrillReady=false;
+static Training::Progress trainingProgress;static Training::Setup savedTraining;static uint8_t trainingSetupWaits=0;static Training::Window trainingWindow;static uint32_t trainingBelowMin=0;static bool drawnDrillReady=false;
 static Appearance::Bests personalBests;static uint8_t minRpmSteps=MinRpm::DEFAULT_STEPS;static uint64_t motionEnd=0;
 namespace Battle {enum class Button:uint8_t {A,B,HoldB};static constexpr uint8_t MATCH_SHORT=4,MATCH_LONG=7;}
 namespace Battle {struct Session {enum class View {None,Versus};};}
-static struct {Battle::Session::View view(){return Battle::Session::View::None;}}battle;
+static struct {Battle::Session::View view(){return Battle::Session::View::None;}uint32_t card(){return 0;}}battle;
 namespace BattleFeed {static bool cardShown(){return false;}static bool press(Battle::Button){return false;}
 template<class S>static void tick(uint32_t,const S &){}}
 #include "Button_Class.hpp"
@@ -125,14 +151,20 @@ static struct {void freezeTrace(){} const void *trace()const{return nullptr;}
   bool running=false;bool off()const{return !running;}bool holdsSleep(uint32_t)const{return running;}void dump(){}void askBench(){}void armTape(){}void sendTape(){}void launch(uint32_t,bool,float,uint64_t,uint64_t){}}micListener;
 #include "dark_display.h"
 static DarkDisplay darkDisplay;
+#include "low_battery.h"
+static EmptyBattery emptyBattery;
 static unsigned micPageLeaves=0;static void leaveMicPage(){++micPageLeaves;micListener.running=false;}
 static void tickMicPage(){}
 static struct {
   bool busy() const {return false;}
   bool ready() const {return false;}
   bool recordPending() const {return false;}
-  bool tick(bool,const AnalysisMode::Session &,const void *,uint64_t,const void *) {return false;}
+  bool tick(bool,const AnalysisMode::Session &,const void *,uint64_t=0) {return false;}
+  const AnalysisDetails::Summary *details() const {return nullptr;}
 } analysisResults;
+// Analysis's past spins stay closed here (check_controls_pipeline.py, check_spin_history_pipeline.py).
+static struct {bool open()const{return false;}void holdB(){}} spinBrowser;
+static bool pressSpinHistory(bool){return false;}
 static void logAnalysisResults(){}
 static void captureCalibration(bool){}
 static void observeForecastCheckpoint(unsigned){}
@@ -164,14 +196,16 @@ static StickS3SensorProfile::Mode sensorProfile=StickS3SensorProfile::DEFAULT_MO
 static MountOrientation::Mode mountMode=MountOrientation::Mode::Top,liveMount=MountOrientation::Mode::Top;
 static Appearance::Config appearance;static Appearance::Celebration bestEffect,editorEffect;static Themes::Library themeLibrary;
 static InactivityTimer inactivity;static OpticalSleepGuard opticalGuard;static HeldButtonUse heldButtons;static StickS3Level level;static StickS3Level::Reading drawnLevel;
+#include "bey_compass.h"
+static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;static bool drawnArrow=false;
 static UsbHostAwake usbAwake;
 struct {uint32_t magic=123;}sleepReceipt;
-struct Sound {unsigned stops=0,shutdowns=0;void stop(){++stops;}void shutdown(){++shutdowns;}bool streaming()const{return false;}}soundPlayer;
+struct Sound {unsigned stops=0,shutdowns=0,hits=0,misses=0;bool cue(bool hit,Appearance::Sound){++(hit?hits:misses);return true;}void stop(){++stops;}void shutdown(){++shutdowns;}bool streaming()const{return false;}}soundPlayer;
 static struct {bool active=false;}soundRequest;
 @CELEBRATION_HOLD@
 struct LaunchFeedback {enum class Replay {Twice,Loop};};
 struct Feedback {
-  bool visible=true;void clear(){visible=false;}bool shown()const{return visible;}bool protects(uint32_t)const{return visible;}
+  bool visible=true;void clear(){visible=false;}bool shown()const{return visible;}bool automatic()const{return visible;}bool protects(uint32_t)const{return visible;}
   template<typename... T>void show(T...){visible=true;}bool tick(uint32_t){return false;}int replay()const{return 0;}
   unsigned replayElapsed(uint32_t)const{return 0;}unsigned lastReplayElapsed()const{return 0;}
   unsigned position(unsigned elapsed)const{return elapsed;}
@@ -188,7 +222,7 @@ struct Snapshot {
   bool opticalIdle=true;
   uint32_t launches=7,revision=1,revolutions=3;bool valid=true,signalFault=false;
   float resultRpm=6000,amplitude=1000,startNoise=3,contrast=1000,noise=3;uint64_t detectorUs=1000000;uint32_t strongTurns=0;
-  float minRpm=0,belowMinRpm=0;uint32_t belowMin=0;
+  float minRpm=0,belowMinRpm=0;uint32_t belowMin=0;bool wearCheck=false;
   bool ready=true,suspended=false;
   uint8_t pin=1;const char *endName()const{return "gap";}const char *stateName()const{return "Ready";}
 };
@@ -220,6 +254,7 @@ struct Practice {
   bool accept(uint32_t,bool,float,uint32_t){++accepted;normal();return true;}
   const Record *recent()const{return &record;}
 }practice;
+static bool resolveUnread(){return true;}  // every copy read at boot
 static LaunchMotion::Trace latestMotion,demoMotion;
 namespace MotionUI {static void makeDemo(LaunchMotion::Trace &,bool){normal();}}
 namespace MotionReplay {static bool playbackNeedsFrame(const LaunchMotion::Trace &,unsigned,unsigned){return false;}static unsigned playbackDurationMs(const LaunchMotion::Trace &){return 0;}}
@@ -257,7 +292,8 @@ bool FaultPM1::powerOff(){
 static unsigned restoreFailureNotes=0;static void noteMotionRestoreFailure(){++restoreFailureNotes;}
 static void status(){++statusReads;}
 static void periodicStatus(uint32_t,const Snapshot &){}
-static bool draw(const Snapshot &){++draws;return true;}
+static PressAim pressAim;static uint32_t screenOnTop();static uint32_t screenOnTop(bool pairing,uint32_t number);
+static bool draw(const Snapshot &){++draws;pressAim.drawn(screenOnTop(),millis());return true;}
 static void pollLevel(uint32_t){++levelPolls;}
 static void previewSetting(){normal();}static void previewSound(){normal();}static void previewEffect(){normal();}
 static void commitSetting(){normal();}static void cancelSettingEdit(){normal();}
@@ -265,6 +301,8 @@ static void toggleFeedback(){normal();}static void browseOlder(){normal();}stati
 static void pollRestore(const Snapshot &){normal();restoreRx.receiving=false;}
 static void pollThemeRequest(const Snapshot &){normal();themeRx.receiving=false;}
 static void listThemes(){normal();}static void themeReply(){}
+#include "tournament_logo_setting.h"
+static bool logoRequest=false;
 static void pollMilestoneRequest(const Snapshot &){normal();milestoneRx.receiving=false;}
 static void listMilestones(){normal();}static void milestoneReply(){}
 static void pollEffectRequest(const Snapshot &){normal();effectRx.receiving=false;}
@@ -287,12 +325,12 @@ static void saveHistory(uint32_t,const Snapshot &){normal();}
 static void saveRivals(uint32_t,const Snapshot &){normal();}
 // Settings saves and the orphaned-checkpoint release must never run after an
 // erase attempt: one would write old RAM, the other resume the held checkpoint.
-static void saveSettings(uint32_t,const Snapshot &){normal();}static void restartForBluetooth(uint32_t,const Snapshot &){}static void releaseOrphanCheckpoint(uint32_t,const Snapshot &){normal();}
-struct SettingsSave {static constexpr uint32_t Bonds=4096,Bluetooth=2048,Battles=32768,Training=524288;enum Item:uint32_t {Pin=128,ExtPower=256,AnalysisResult=65536};uint32_t marked=0;void mark(uint32_t items){marked|=items;normal();}bool pending()const{return false;}}settingsSave;
+static void saveSettings(uint32_t,const Snapshot &){normal();}static void restartForBluetooth(uint32_t,const Snapshot &){}static void releaseOrphanCheckpoint(uint32_t,const Snapshot &){normal();}static void tickSpinHistory(const Snapshot &){normal();}
+struct SettingsSave {static constexpr uint32_t Bonds=4096,Bluetooth=2048,Battles=32768,Training=524288,TrainingSetup=2097152;enum Item:uint32_t {Pin=128,ExtPower=256,AnalysisResult=65536};uint32_t marked=0;void mark(uint32_t items){marked|=items;normal();}bool pending()const{return false;}}settingsSave;
 static void pollBattery(uint32_t,const Snapshot &){normal();}static void tickPowerLog(uint32_t,const Snapshot &){normal();}static void tickHistoryLog(uint32_t,const Snapshot &){normal();}
 static void pollUsbAwake(uint32_t,const Snapshot &){normal();}static void tickSound(const Snapshot &){normal();}
 // Side-key power-off has its own production harness; its wipe guard is tested there.
-static bool powerKeyRequested=false;static uint32_t powerKeyRequestedAt=0;
+static bool powerKeyRequested=false,emptyBatteryOff=false;static uint32_t powerKeyRequestedAt=0;
 // The loop polls the key (a latched click becomes powerKeyRequested, as in
 // pollPowerKey); powerKeyOff itself, and its wipe guard, are tested there.
 static unsigned keyPolls=0;static bool clickPending=false;
@@ -332,17 +370,17 @@ using Store=DeviceWipe::NvsStore;
 using Stage=WipeConfirmation::Stage;
 static void reset() {
   clockMs=1000;normalWrites=normalLoads=statusReads=draws=levelPolls=restarts=0;
-  controls={};gestureA={};gestureB={};wipeConfirmation={};
+  controls={};gestureA={};gestureB={};wipeConfirmation={};pressAim={};
   wipeFailed=wipeBlocked=wipeComplete=wipeCheckpointHeld=wipeBootRecovery=wipeRestartRequested=false;
   motionPending=dirty=diagnostics=historyPage=demo=motionDemo=tournamentMode=false;
   extPower=stress=restorePreview=settingsSaveError=displayFlipped=celebrationSound=soundPreview=lastFault=effectWasMoving=false;
   lastDraw=lastStatus=lastRevision=lastBelowMin=newSessionAt=tournamentHintUntil=uiStalls=historyOffset=0;
-  acquisition={};practice={};motionPreps=startMarkNotes=celebrations=0;trainingProgress={};trainingWindow={};trainingBelowMin=0;drawnDrillReady=false;motionEnd=0;personalBests={};minRpmSteps=MinRpm::DEFAULT_STEPS;latestMotion={};motionReady=false;settingsSave.marked=0;M5={};imuAcquisition.available=true;Serial={};restoreRx={};soundPlayer={};soundRequest={};
+  acquisition={};practice={};motionPreps=startMarkNotes=celebrations=0;trainingProgress={};savedTraining={};trainingWindow={};trainingBelowMin=0;drawnDrillReady=false;motionEnd=0;personalBests={};minRpmSteps=MinRpm::DEFAULT_STEPS;latestMotion={};motionReady=false;settingsSave.marked=0;M5={};imuAcquisition.available=true;Serial={};restoreRx={};soundPlayer={};soundRequest={};
   M5.BtnA.setHoldThresh(1000);M5.BtnB.setHoldThresh(1000);
   launchFeedback={};inactivity={};level={};usbAwake={};appearance={};bestEffect={};editorEffect={};sleepReceipt.magic=123;
   prefs={};Store::seed();
   keyPolls=0;clickPending=powerKeyRequested=false;powerKeyRequestedAt=0;HWCDC::plugged=false;
-  shakeWake={};usbStandby={};
+  shakeWake={};usbStandby={};darkDisplay={};emptyBattery={};BleLink::linkUp=false;
 @RESET_POWER@}
 static void stepAt(uint32_t now,bool a=false,bool b=false,bool fresh=true) {
   clockMs=now;M5.rawA=a;M5.rawB=b;imuAcquisition.available=fresh;loop();
@@ -354,7 +392,7 @@ static void tapA(){step(true);step(false);step(false);}
 
 TESTS = r'''
 static void open() {
-  controls.page=Page::Settings;controls.setting=unsigned(Controls::Setting::WipeAll);
+  controls.page=Page::Settings;controls.setting=unsigned(Controls::Setting::WipeAll);syncNavigation();step();
   tapA();assert(controls.page==Page::Wipe && wipeConfirmation.stage()==Stage::Warning);
   assert(wipeConfirmation.active() && !wipeConfirmation.awaitingRelease() && !Store::intents);
 }
@@ -409,6 +447,21 @@ static void physicalAndUsb() {
   step();assert(restarts==1 && wipeRestartRequested && !sleepReceipt.magic);
   step();assert(restarts==1 && normalWrites==writes && !acquisition.resumes);
 }
+// A phone that asks for the history while the wiped stick waits for the button
+// to come up gets nothing: the launches are still in memory until the restart.
+static void phoneAfterWipe() {
+  reset();bluetoothAtBoot=bluetoothOn=true;BleLink::linkUp=true;BleLink::answered=0;BleLink::asked=1;step();
+  assert(BleLink::answered==1);  // before, it is answered
+  open();arm();BleLink::asked=1;step();assert(BleLink::answered==2 && BleLink::linkUp);
+  const auto start=startHold();holdUntil(start,3000);assert(wipeComplete);
+  BleLink::asked=1;for(unsigned i=0;i<50;++i)step(true);
+  if(BleLink::answered!=2 || BleLink::linkUp){std::cerr<<"a phone was answered after the wipe\n";std::exit(1);}
+  step();assert(restarts==1);
+  // Nor from a stick whose wipe failed, until it has restarted.
+  reset();BleLink::linkUp=true;open();arm();Store::failClear=1;{const auto again=startHold();holdUntil(again,3000);}
+  assert(wipeBlocked && !wipeComplete);BleLink::answered=0;BleLink::asked=1;step();step();assert(!BleLink::answered);
+  BleLink::asked=0;BleLink::linkUp=bluetoothAtBoot=bluetoothOn=false;reset();
+}
 static void interruptedHold() {
   for(unsigned kind=0;kind<4;++kind) {
     reset();open();arm();const auto start=startHold();holdUntil(start,2800);
@@ -457,7 +510,7 @@ static void unseenWarningsDuringLaunch() {
     const auto start=startHold();holdUntil(start,3000);assert(wipeComplete);
   }
   // Even entry into Wipe during a burst must wait for a displayed warning.
-  reset();controls.page=Page::Settings;controls.setting=unsigned(Controls::Setting::WipeAll);
+  reset();controls.page=Page::Settings;controls.setting=unsigned(Controls::Setting::WipeAll);syncNavigation();step();draws=0;
   acquisition.state.phase=AnalogTachometer::Phase::Launch;tapA();
   assert(controls.page==Page::Wipe && wipeConfirmation.stage()==Stage::Warning && !draws);
   tapA();assert(wipeConfirmation.stage()==Stage::Warning);noErase();
@@ -519,7 +572,7 @@ static void bootRecovery() {
   reset();Store::marker=DeviceWipe::State::Pending;Store::failClear=2;Store::boot=true;
   actualBootBoundary();Store::boot=false;
   assert(!normalLoads && wipeBlocked && wipeBootRecovery && Store::marker==DeviceWipe::State::Pending);
-  Store::failClear=0;tapA();arm();const auto retry=startHold();holdUntil(retry,3000);
+  Store::failClear=0;step();tapA();arm();const auto retry=startHold();holdUntil(retry,3000);
   assert(wipeComplete && !acquisition.begins && !acquisition.resumes);step();assert(restarts==1);
 }
 // A failed erase, or a boot marker that cannot be resumed, blocks every save
@@ -577,11 +630,75 @@ static void standbyGuard() {
   controls.page=Page::Main;wipeBlocked=true;autoPowerOff(millis(),acquisition.snapshot());
   assert(normalWrites==writes && !acquisition.begins);
 }
+// The loop tells the radio when the stick has lain unused (ble_advertising.h).
+static void slowAdvertising() {
+  reset();inactivity.touch(1000);
+  stepAt(30999);assert(!BleLink::unhurried);stepAt(31000);assert(BleLink::unhurried);
+  for(auto page:{Page::Bluetooth,Page::BeybladeX}){controls.page=page;stepAt(clockMs+10);assert(!BleLink::unhurried);}
+  controls.page=Page::Menu;stepAt(clockMs+10);assert(BleLink::unhurried);
+  stepAt(clockMs+10,true);stepAt(clockMs+10,true);assert(!BleLink::unhurried);
+}
+// A phone can hold the display off (dark_display.h): the panel sleeps until a
+// press, and again ten seconds after the last one.
+static void displayOff() {
+  reset();launchFeedback.visible=false;bluetoothAtBoot=bluetoothOn=BleLink::linkUp=true;darkDisplay.set(true);
+  step();assert(darkDisplay.panelAsleep && M5.Display.asleep);
+}
+static void released(){step();step();}
+// Through 0.22.2 the panel went dark over an armed Wipe all, and the hold that
+// was meant to wake it erased the unit.
+static void wipeOnADarkScreen() {
+  displayOff();step(true);released();assert(!M5.Display.asleep);
+  open();arm();const auto armed=clockMs;
+  while(clockMs-armed<DarkDisplay::WAKE_MS+1000)step();
+  const bool wentDark=M5.Display.asleep;
+  if(wentDark) {
+    const auto start=startHold();holdUntil(start,3000);
+    if(wipeComplete)std::cout<<"a hold to wake the black screen erased everything\n";
+  }
+  assert(controls.page==Page::Wipe && !M5.Display.asleep);noErase();
+  assert(!wentDark);  // the page itself stays lit: a waking press is only the second guard
+  // It is dark again once the player has left the page, and not on leaving it.
+  step(false,true);released();assert(controls.page==Page::Settings && !M5.Display.asleep);
+  const auto left=clockMs;while(clockMs-left<DarkDisplay::WAKE_MS)step();
+  assert(M5.Display.asleep);
+  // Opened over USB while the light under the launcher keeps the panel from
+  // waking (tickDisplayPower): what nobody can see is not confirmed either.
+  displayOff();acquisition.state.opticalIdle=false;
+  beginWipe();step();buttonA();step();buttonA();step();
+  assert(wipeConfirmation.stage()==Stage::Armed && M5.Display.asleep);
+  auto start=startHold();holdUntil(start,3500);noErase();
+  acquisition.state.opticalIdle=true;released();assert(!M5.Display.asleep && controls.page==Page::Wipe);
+  start=startHold();holdUntil(start,3000);assert(wipeComplete);
+}
+// The press that finds the screen dark wakes it and does nothing else, for as
+// long as it is held: not its hold (B opened Analysis, A entered tournament
+// mode), nor the button an app hears on the Beyblade X page.
+static void wakePressOnly() {
+  for(const bool a:{true,false}) {
+    displayOff();
+    for(unsigned i=0;i<100;++i)step(a,!a);
+    assert(!M5.Display.asleep);
+    if(controls.page!=Page::Main || tournamentMode)std::cout<<"the "<<(a?"A":"B")<<" press that woke the screen also did its hold\n";
+    assert(controls.page==Page::Main && !tournamentMode);
+    assert(!gestureA.showsHold(M5.BtnA.isPressed(),1000) && !gestureB.showsHold(M5.BtnB.isPressed(),1000));
+    released();assert(controls.page==Page::Main && !tournamentMode);
+    assert(inactivity.sinceUse(clockMs)<100);  // It is use all the same: the unit stays awake.
+    // The next press is one like any other.
+    step(false,true);released();assert(controls.page==Page::Menu);
+  }
+  displayOff();step(false,true);released();assert(controls.page==Page::Main);  // a tap too
+  displayOff();controls.page=Page::BeybladeX;syncNavigation();
+  for(unsigned i=0;i<10;++i){step(true);if(BattlePassFeed::toldHeld)std::cout<<"the press that woke the screen was sent to the app\n";assert(!BattlePassFeed::toldHeld);}
+  released();assert(!BattlePassFeed::toldHeld && BattlePassFeed::toldPage && controls.page==Page::BeybladeX);
+  step(true);assert(BattlePassFeed::toldHeld && M5.BtnA.isPressed());released();assert(!BattlePassFeed::toldHeld);
+}
 int main() {
   reset();M5.board=m5::board_t::board_M5StickS3;
   step(true,false,false);assert(M5.updates && M5.BtnA.isPressed());
-  physicalAndUsb();pendingUsbPrefix();interruptedHold();busyDoesNotWrite();unseenWarningsDuringLaunch();
-  partialFailureBlocksOldRam();bootRecovery();standbyGuard();blockedPowerOff();
+  physicalAndUsb();phoneAfterWipe();pendingUsbPrefix();interruptedHold();busyDoesNotWrite();unseenWarningsDuringLaunch();
+  partialFailureBlocksOldRam();bootRecovery();standbyGuard();blockedPowerOff();slowAdvertising();
+  wipeOnADarkScreen();wakePressOnly();
   std::cout<<"PASS: actual wipe sketch/loop/USB flow; physical3s, fresh observations, release restart, "
               "busy/late-owner gates, partial-failure old-RAM write exclusion, boot recovery, standby guards and the blocked page's power-off\n";
 }
@@ -596,21 +713,29 @@ def run(tests, args=(), source=SOURCE):
     setup = function(source, "setup", static=False)
     boundary = "if(!recoverWipe())return;"
     recovery = setup.index("if(!recoverWipe())")
-    for load in ('prefs.begin(', 'powerPrefs.begin(', 'practiceStore.begin(',
+    for load in ('NvsRecord::open(prefs,"launchlab-mini")', 'loadPowerLog()', 'practiceStore.begin(',
                  'appearanceStore.begin(', 'bestStore.begin(', 'motionStore.begin(',
                  'startMotion()', 'acquisition.begin('):
         if setup.index(load) < recovery:
             raise RuntimeError("Pending wipe recovery must precede normal load/task: " + load)
     names = ["exportCpuPower", "syncNavigation", "navigate", "buttonA", "buttonB", "holdA", "holdB",
              "beginWipe", "cancelWipe", "restartAfterWipe", "commitWipe", "pollWipe", "tickDisplayPower"]
-    bodies = "static bool displayDark(uint32_t){return false;}\nstatic void wakeDisplayOnPress(bool){}\nstatic void tickDarkDisplay(uint32_t){}\n" + "\n".join(function(source, name) for name in names)
+    # The phone's display-off (dark_display.h) and the press that lights the screen again.
+    dark = (("displayDark", "bool"), ("readPresses", "void"), ("pageStep", "unsigned"), ("screenOnTop", "uint32_t"), ("tickDarkDisplay", "void"))
+    bodies = "\n".join(function(source, name, result=result) for name, result in dark)
+    bodies += "\nstatic uint32_t screenOnTop(){return screenOnTop(false,0);}\n"
+    bodies += "\n" + "\n".join(function(source, name) for name in names)
     # Wear check helpers called by loop() (0.20.4).
     for name, result in (("wearDetectorReady", "bool"), ("observeWearMount", "void"), ("noteWearTap", "void"), ("logWearPull", "void")):
         if f"static {result} {name}(" in source:
             bodies += "\n" + function(source, name, result=result)
     # Training's power base and its launch marking (0.22.0); a sketch without them marks nothing.
     if "static void trainingLaunch(" in source:
-        bodies += "\n" + function(source, "trainingBase", result="float") + "\n" + function(source, "trainingLaunch") + "\n" + function(source, "tickTraining")
+        bodies += "\n" + function(source, "trainingBase", result="float")
+        for name, result in (("trainingSound", "void"), ("trainingSetupChanged", "bool")):  # 1.0.0
+            if f"static {result} {name}(" in source:
+                bodies += "\n" + function(source, name, result=result)
+        bodies += "\n" + function(source, "trainingLaunch") + "\n" + function(source, "tickTraining")
     else:
         bodies += "\nstatic void trainingLaunch(){}\n"
     power = "static void wipeBlockedPowerOff(" in source
@@ -620,14 +745,14 @@ def run(tests, args=(), source=SOURCE):
         bodies += "\nstatic void wipeBlockedPowerOff(uint32_t){}\n"
     # The launch event handler loop() and the shutdown flush share.
     if "static bool routeEvent(" in source:
-        bodies += "\n" + function(source, "routeEvent", result="bool")
+        bodies += "\n" + result_page(source) + function(source, "routeEvent", result="bool")
     hold = re.search(r"static constexpr uint32_t CELEBRATION_HOLD_MS=\d+;", source)
     bodies += "\n" + function(source, "recoverWipe", result="bool")
     bodies += "\n" + function(source, "runUsbCommand") + "\n" + function(source, "pollCommands")
     # Execute the exact earliest standby exclusion; the remaining existing
     # sleep/save behavior has its own full USB/standby production harness.
     off = function(source, "autoPowerOff")
-    bodies += off[:off.index("  if(usbAwake.inhibited(now) && !dry)")] + "normal();}\n"
+    bodies += off[:off.index("  if(usbAwake.inhibited(now) && !usbIgnored)")] + "normal();}\n"
     bodies += function(source, "loop", static=False)
     bodies += "\nstatic void actualBootBoundary(){" + boundary + "++normalLoads;}\n"
     buttons = ROOT / "tests/fakes/m5_button"
@@ -655,4 +780,5 @@ def run(tests, args=(), source=SOURCE):
 
 
 if __name__ == "__main__":
+    check_namespaces()
     run(TESTS)

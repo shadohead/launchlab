@@ -24,6 +24,8 @@ prefix=r'''
 #include "analysis_mode.h"
 static AnalysisMode::Session analysis;
 static bool saveAnalysisResult(){return true;}
+// Training has its own checks (check_training_pipeline, check_save_paths).
+static bool trainingSetupChanged(){return false;}static bool saveTrainingSetup(){return true;}
 static bool saveCalibration(){return true;}
 static bool calibrationCapturePending=false;
 static bool captureStoppedCalibration(){return true;}
@@ -45,6 +47,8 @@ static uint32_t clockMs=10000;static int64_t esp_timer_get_time(){return int64_t
 #include "battle_radio_fake.h"
 #include "shake_wake_setting.h"
 #include "battery_icon_setting.h"
+#include "compass_setting.h"
+static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;
 #include "min_rpm_setting.h"
 #include "display_orientation.h"
 #include "sensor_profile_setting.h"
@@ -52,10 +56,16 @@ static uint32_t clockMs=10000;static int64_t esp_timer_get_time(){return int64_t
 #include "mount_orientation_setting.h"
 #include "level_indicator.h"
 #include "power_status.h"
+#include "press_aim.h"
 #include "practice_ui.h"
 #include "launch_feedback.h"
 #include "wipe_confirmation.h"
 #include "settings_save.h"
+#include "analysis_details.h"
+#include "spin_history_view.h"
+static SpinHistory::Browser spinBrowser;static SpinHistory::Store *spinHistory=nullptr;
+struct AnalysisResultsFake {AnalysisDetails::Summary summary;const AnalysisDetails::Summary *details()const{return &summary;}};
+static AnalysisResultsFake analysisResults;
 #include "milestones.h"
 #include <cassert>
 #include <iostream>
@@ -75,7 +85,7 @@ using Controls::Page;
 static Controls::State controls;
 // Battles: the real session and record, the sketch's own BattleFeed below.
 #define LOOP_HELPER
-static Training::Progress trainingProgress;
+static Training::Progress trainingProgress;static Training::Setup savedTraining;static uint8_t trainingProgressWaits=0,trainingSetupWaits=0;
 static bool battlesOn=BattlesSetting::DEFAULT_ON;static uint8_t battleMatchTo=Battle::MATCH_SHORT;static unsigned matchCheers=0;static void matchWonSound(){++matchCheers;}
 static Battle::Book rivals;static Battle::Session battle;static uint32_t loggedRivals=0;
 static uint32_t esp_random(){return 0x5a5a;}
@@ -150,7 +160,10 @@ struct Acquisition {
 }acquisition;
 // Every NVS write happens inside a checkpoint, except the boot-load fixtures.
 static void writeGuard(){assert(acquisition.held || directWrites);}
-struct {struct {unsigned brightness=light(BRIGHT),rotation=0;void setBrightness(unsigned value){brightness=value;}void setRotation(unsigned value){rotation=value;}uint8_t getRotation()const{return rotation;}}Display;}M5;
+struct {struct {unsigned brightness=light(BRIGHT),rotation=0;void setBrightness(unsigned value){brightness=value;}void setRotation(unsigned value){rotation=value;}uint8_t getRotation()const{return rotation;}}Display;
+  // The handlers are called as a USB key calls them, with no button down (check_press_aim has the buttons).
+  struct {bool wasClicked()const{return false;}bool wasHold()const{return false;}}BtnA,BtnB;}M5;
+static PressAim pressAim;
 struct {std::string last;template<class... T>void printf(const char *format,T...){last=format;}void println(const char *text){last=text;}}Serial;
 '''
 # Exercise the actual startup/wake setting load and LCD mapping, in addition
@@ -195,6 +208,7 @@ prefix+=function('readDeviceFlash')+'\n'
 tests=r'''
 static void reset(){
   controls={};appearance={};appearanceStore={};bestEffect={};tournamentMode=historyPage=dirty=diagnostics=demo=motionDemo=motionPending=settingsSaveError=restorePreview=displayFlipped=false;shakeToWake=ShakeWakeSetting::DEFAULT_ON;
+  compassMode=BeyCompass::Mode::Right;
   batteryIcon=BatteryIconSetting::DEFAULT_ON;bluetoothOn=BluetoothSetting::DEFAULT_ON;bluetoothAtBoot=false;minRpmSteps=MinRpm::DEFAULT_STEPS;
   battlesOn=BattlesSetting::DEFAULT_ON;battleMatchTo=Battle::MATCH_SHORT;matchCheers=0;rivals={};battle={};battle.begin(0x11110001);BattleRadio::reset();
   gestureA={};gestureB={};wipeConfirmation={};wipeFailed=wipeBlocked=false;
@@ -277,6 +291,13 @@ static void bootDefaults() {
   freshStore();assert(prefs.putUChar(ShakeWakeSetting::KEY,9)==1);{const auto before=Preferences::data;shakeToWake=false;boot();
    assert(shakeToWake && Preferences::data==before && !prefs.writes && Serial.last=="SHAKE_WAKE_SETTING_NOTICE invalid_saved_value_retained_using_on");}
   // Battery icon (0.20.8), the same way: On with no saved choice.
+  freshStore();compassMode=BeyCompass::Mode::Off;boot();
+  assert(compassMode==BeyCompass::Mode::Right && !prefs.writes);
+  for(unsigned value:{0u,1u,2u,3u,255u}) {
+    freshStore();assert(prefs.putUChar(CompassSetting::KEY,value)==1);
+    const auto before=Preferences::data;boot();
+    assert(uint8_t(compassMode)==(value<3?value:0) && Preferences::data==before && !prefs.writes);
+  }
   freshStore();batteryIcon=false;boot();assert(batteryIcon && Preferences::data.empty() && !prefs.writes);
   freshStore();assert(prefs.putUChar(BatteryIconSetting::KEY,0)==1);{const auto before=Preferences::data;batteryIcon=true;boot();
    assert(!batteryIcon && Preferences::data==before && !prefs.writes && Serial.last.empty());}
@@ -358,7 +379,7 @@ static void bootCelebrateDefault() {
   bootMilestones();assert(milestones.isDefault() && milestones.mode()==Milestones::DEFAULT_MODE && Serial.last.empty());
   directWrites=false;milestones={};milestoneStore={};
 }
-static void edit(unsigned row){controls.page=Page::Settings;controls.setting=row;syncNavigation();buttonA();assert(controls.page==Page::Edit);}
+static void edit(unsigned row){assert(row!=unsigned(Controls::Setting::Bluetooth));controls.page=Page::Settings;controls.setting=row;syncNavigation();buttonA();assert(controls.page==Page::Edit);}
 // A frame from the rival, as the radio hands it to the loop.
 static const uint32_t RIVAL=0x22220002;
 static void hear(const Battle::LaunchFrame &f){uint8_t bytes[Battle::LAUNCH_BYTES];f.encode(bytes);BattleRadio::push(bytes,sizeof(bytes),-43,millis());}
@@ -441,6 +462,14 @@ static void battles() {
   controls.page=Page::Menu;controls.menu=Controls::BATTLES_ROW;syncNavigation();buttonA();
   assert(controls.page==Page::Battles && historyPage && controls.battleRow==0);
   buttonA();assert(controls.page==Page::EnableBluetooth && battlesOn && !settingsSave.pending());
+  buttonB();assert(controls.page==Page::Battles && !bluetoothOn && !settingsSave.pending());
+  buttonA();buttonA();assert(controls.page==Page::Battles && bluetoothOn && settingsSave.pending()==SettingsSave::Bluetooth);
+  // A launch made from the Battles pages, which ask for one: the rival comes
+  // up on the main screen. From any other page it waits there, as a recap does.
+  for(Page from:{Page::Battles,Page::Rival,Page::Settings}) {
+    reset();controls.bluetoothOn=bluetoothOn=true;controls.page=from;syncNavigation();battleStarts();
+    assert((controls.page==Page::Main)==(from!=Page::Settings) && BattleFeed::cardShown()==(from!=Page::Settings));
+  }
   // With it on, A turns Auto battles off, and the choice is saved like a setting.
   reset();controls.bluetoothOn=bluetoothOn=true;battleStarts();
   controls.page=Page::Battles;controls.battleRow=0;syncNavigation();
@@ -480,9 +509,23 @@ int main(){
   reset();holdB();assert(controls.page==Controls::Page::Analysis);
   analysis.begin(1,true,9000,500000);buttonB();assert(!analysis.running() && !analysis.results());
   buttonB();assert(analysis.results() && analysis.tablePage()==0);
-  for(unsigned i=1;i<=4;++i){buttonB();assert(analysis.results() && analysis.tablePage()==i);}
-  buttonA();assert(!analysis.results() && !analysis.replay());buttonA();assert(analysis.replay());
-  buttonB();assert(analysis.results() && !analysis.replay());holdB();assert(controls.page==Controls::Page::Main && !analysis.number());
+  // Details: B through its two pages and back to the graph; A replays the launch.
+  analysisResults.summary.count=AnalysisDetails::ROWS+1;
+  buttonB();assert(analysis.results() && analysis.tablePage()==1);buttonB();assert(!analysis.results() && !analysis.replay());
+  buttonB();assert(analysis.results() && !analysis.tablePage());buttonA();assert(!analysis.results() && analysis.replay());
+  buttonB();assert(analysis.results() && !analysis.replay());buttonA();buttonA();assert(!analysis.results() && !analysis.replay());
+  // A on a stopped spin compares it with the one before; hold B returns to it, and again leaves.
+  using SpinView=SpinHistory::Browser::View;
+  buttonA();assert(spinBrowser.view()==SpinView::Compare);buttonB();assert(spinBrowser.view()==SpinView::Compare && !analysis.results());
+  holdB();assert(!spinBrowser.open() && controls.page==Controls::Page::Analysis && analysis.number()==1);
+  holdB();assert(controls.page==Controls::Page::Main && !analysis.number());
+  // Before a launch, and after one that was not stopped by hand, A lists the past spins.
+  holdB();buttonA();assert(controls.page==Controls::Page::Analysis && spinBrowser.view()==SpinView::List);holdB();assert(!spinBrowser.open());
+  analysis.begin(2,true,9000,500000);buttonA();assert(!spinBrowser.open() && analysis.replay());buttonA();
+  analysis.interrupt(9000000);buttonA();assert(spinBrowser.view()==SpinView::List);holdB();
+  // Not while the spin is still being captured: B retries that.
+  calibrationCapturePending=true;buttonA();assert(!spinBrowser.open() && !analysis.replay());calibrationCapturePending=false;
+  holdB();assert(controls.page==Controls::Page::Main);
 
   bootDefaults();bootCelebrateDefault();
   reset();restoreMountAtBoot();assert(mountMode==MountOrientation::Mode::Top && !prefs.writes);
@@ -505,9 +548,41 @@ int main(){
   acquisition.state.phase=AnalogTachometer::Phase::Ready;previewSetting();
   assert(M5.Display.brightness==light(BRIGHT+10) && !restorePreview);holdB();assert(M5.Display.brightness==light(BRIGHT) && !prefs.writes);
   reset();buttonA();assert(launchFeedback.shown());buttonB();assert(!launchFeedback.shown() && controls.page==Page::Menu);
-  buttonA();assert(controls.page==Page::HistoryMenu);buttonA();assert(controls.page==Page::History);
-  assert(practice.accept(1,true,6000,millis()));buttonB();holdB();assert(controls.page==Page::HistoryMenu);
-  holdB();holdB();assert(controls.page==Page::Main && !historyPage);
+  // Main to the launches: three presses. A steps through the views, each from
+  // its newest page; hold B returns to the Menu, and again to Main.
+  buttonB();buttonA();assert(controls.page==Page::History && historyPage && historyView==PracticeUI::View::Recent);
+  for(unsigned i=1;i<=7;++i)assert(practice.accept(i,true,6000,millis()));
+  buttonB();assert(historyOffset==PracticeUI::ROWS);
+  buttonA();assert(historyView==PracticeUI::View::Pulls && !historyOffset);buttonA();assert(historyView==PracticeUI::View::Sessions);
+  buttonA();assert(historyView==PracticeUI::View::Recent && controls.page==Page::History);
+  holdB();assert(controls.page==Page::Menu && controls.menu==Controls::HISTORY_ROW);holdB();assert(controls.page==Page::Main && !historyPage);
+  // New session: its row starts one and lands on Main, whose sign for it
+  // ("New session ready") is up. It used to return to the Menu, where the sign
+  // had gone before Main was back; nothing on screen said it had worked.
+  {
+    const auto launches=practice.size();const auto session=practice.session()->number;
+    buttonB();for(unsigned i=0;i<Controls::NEW_SESSION_ROW;++i)buttonB();buttonA();
+    assert(controls.page==Page::Main && !historyPage && newSessionAt==millis() && practice.sessionPending() && practice.size()==launches);
+    assert(practice.accept(8,true,6000,millis()) && practice.session()->number==session+1);
+  }
+  // From the phone it can come on any page, which then stays the one drawn: on
+  // all but Analysis the stick drew Main and the buttons still worked the page.
+  for(unsigned p=0;p<=unsigned(Page::Targets);++p) {
+    reset();controls.page=Page(p);syncNavigation();const bool list=historyPage,tournament=tournamentMode;
+    demo=diagnostics=true;newSession();
+    assert(controls.page==Page(p) && historyPage==list && tournamentMode==tournament && !demo && !diagnostics && dirty);
+    assert(historyPage==(Page(p)!=Page::Main && Page(p)!=Page::Tournament));
+  }
+  // Settings: hold A turns the page and changes nothing; in an editor it steps
+  // the draft back and previews it.
+  reset();buttonB();for(unsigned i=0;i<Controls::SETTINGS_ROW;++i)buttonB();buttonA();
+  assert(controls.page==Page::Settings && historyView==PracticeUI::View::Settings && controls.setting==unsigned(Controls::Setting::Brightness));
+  holdA();assert(controls.page==Page::Settings && controls.setting==unsigned(Controls::Setting::Sleep) && !prefs.writes && !tournamentMode);
+  holdA();holdA();buttonA();holdA();assert(controls.page==Page::Edit && controls.draft==BRIGHT-10 && M5.Display.brightness==light(BRIGHT-10) && brightnessPercent==BRIGHT);
+  holdB();assert(controls.page==Page::Settings && M5.Display.brightness==light(BRIGHT) && !prefs.writes);
+  // The Device page is redrawn as the battery is read; leaving it is not.
+  controls.setting=unsigned(Controls::Setting::About);buttonA();assert(controls.page==Page::Battery && historyView==PracticeUI::View::Battery);
+  buttonA();assert(controls.page==Page::Settings && historyView==PracticeUI::View::Settings);holdB();assert(historyView!=PracticeUI::View::Battery);
   reset();edit(2);buttonB();assert(controls.draft==BRIGHT+10 && brightnessPercent==BRIGHT && M5.Display.brightness==light(BRIGHT+10) && !prefs.writes);
   holdB();assert(controls.page==Page::Settings && brightnessPercent==BRIGHT && M5.Display.brightness==light(BRIGHT) && !prefs.writes);
   edit(2);buttonB();buttonA();assert(controls.page==Page::Settings && brightnessPercent==BRIGHT+10 && M5.Display.brightness==light(BRIGHT+10) && prefs.writes && !settingsSaveError);
@@ -659,6 +734,14 @@ int main(){
   Preferences::failWrite=false;retry(SettingsSave::FAILED_RETRY_MS);
   assert(!settingsSave.pending() && MountOrientationSetting::load(prefs,mountSaved) && mountSaved==mountMode && imuAcquisition.changes==mountChanges+1);
   assert(acquisition.begins==acquisition.ends);
+  reset();edit(unsigned(Controls::Setting::Compass));assert(controls.draft==0);
+  buttonB();assert(controls.draft==1 && compassMode==BeyCompass::Mode::Right);
+  holdB();assert(controls.page==Page::Settings && !prefs.writes);
+  for(unsigned value:{1u,2u,0u}) {
+    edit(unsigned(Controls::Setting::Compass));buttonB();buttonA();
+    assert(uint8_t(compassMode)==value && !settingsSave.pending() && !settingsSaveError);
+    assert(prefs.getUChar(CompassSetting::KEY,0xff)==value);
+  }
   // Min RPM: B steps 500 rpm and wraps from 10,000 to 1,000; drafts change
   // nothing, hold B cancels, Apply takes it at once and saves it inside a
   // checkpoint, and Apply of the same value writes nothing.
@@ -698,7 +781,10 @@ int main(){
     assert(again.begin(fixed,"controls-appearance") && !again.damaged() && fixed.mode()==step(1));
   }
   reset();holdA();assert(tournamentMode && tournamentView==TournamentView::RecordingOnly);
-  buttonA();holdB();assert(tournamentMode && !launchFeedback.shown());buttonB();assert(tournamentView==TournamentView::Rpm);
+  tournamentHintUntil=0;buttonA();
+  // A shows nothing but how to leave, again: the result stays hidden.
+  assert(tournamentHintUntil==millis()+2500 && tournamentView==TournamentView::RecordingOnly);
+  holdB();assert(tournamentMode && !launchFeedback.shown());buttonB();assert(tournamentView==TournamentView::Rpm);
   holdA();assert(!tournamentMode && controls.page==Page::Main);
   reset();edit(3);buttonB();cancelSettingEdit();syncNavigation();assert(controls.page==Page::Settings && M5.Display.rotation==2 && !prefs.writes);
   reset();controls.page=Page::Settings;controls.setting=unsigned(Controls::Setting::WipeAll);buttonA();
@@ -723,11 +809,12 @@ def definition(signature):
     return source[start:cursor]
 prefix+=definition('static uint8_t settingValue(unsigned row)')+'\n'
 # The sketch's own BattleFeed (the definition, after its forward declaration).
+prefix+='static void syncNavigation();\n'
 prefix+=definition('namespace BattleFeed {\nstatic bool allowed()')+'\n'
 names=['syncNavigation','toggleFeedback','previewSetting','beginWipe','cancelWipe','cancelSettingEdit','writeSettings','saveSettings','commitSetting','newSession','browseOlder','navigate','buttonA','buttonB','holdA','holdB']
 with tempfile.TemporaryDirectory(prefix='launchlab-controls-') as directory:
     directory=Path(directory);cpp=directory/'test.cpp';exe=directory/'test'
-    cpp.write_text(prefix+function('applySetting','bool')+'\n'+'\n'.join(function(name) for name in names)+tests)
+    cpp.write_text(prefix+function('applySetting','bool')+'\n'+function('pressSpinHistory','bool')+'\n'+'\n'.join(function(name) for name in names)+tests)
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',
                     '-I'+str(root/'tests/fakes'),'-I'+str(root/'LaunchLabMini'),'-I'+str(root/'LaunchLabRpm'),str(cpp),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

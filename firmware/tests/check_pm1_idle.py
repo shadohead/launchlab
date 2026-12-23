@@ -40,6 +40,7 @@ prefix = r'''
 #include "power_status.h"
 #include "best_effect_sound.h"
 #include "sound_sync.h"
+#include "training_cue.h"
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
@@ -169,23 +170,24 @@ int main(){
   bool cleared=false,unmasked=false;
   for(auto w:pmWrites){if(w.first==0x41 && w.second==0)cleared=true;if(w.first==0x44 && !(w.second&0x02))unmasked=cleared;}
   assert(cleared && unmasked && timerWakeUs==ShakeSleep::USB_RECHECK_US);
-  // With a computer attached there is no timer: the IRQ alone.
-  timerWakeUs=0;M5.Power.M5pm1.offOK=true;assert(!wake.sleep(0) && sleeps==2 && !timerWakeUs);
+  // With a computer attached the timer is slow, unless the unplug IRQ failed its check.
+  constexpr auto HOST=ShakeSleep::HOST_RECHECK_US;static_assert(HOST>ShakeSleep::USB_RECHECK_US);
+  timerWakeUs=0;M5.Power.M5pm1.offOK=true;assert(!wake.sleep(HOST) && sleeps==2 && timerWakeUs==HOST);
   for(bool *fault:{&refuseClear,&stuckMask,&failMaskRead}){
-    *fault=true;assert(!wake.sleep(0) && timerWakeUs==ShakeSleep::USB_RECHECK_US);*fault=false;
-    assert(!wake.sleep(0) && !timerWakeUs);
+    *fault=true;assert(!wake.sleep(HOST) && timerWakeUs==ShakeSleep::USB_RECHECK_US);*fault=false;
+    assert(!wake.sleep(HOST) && timerWakeUs==HOST);
   }
   // The third refusal must never return to restore loads. Even a low G13 leaves a recovery timer.
   const auto before=sleeps,offs=M5.Power.M5pm1.offs;M5.Power.M5pm1.refuse=4;
-  assert(!wake.sleep(0) && sleeps==before);assert(!wake.sleep(0) && sleeps==before);
+  assert(!wake.sleep(HOST) && sleeps==before);assert(!wake.sleep(HOST) && sleeps==before);
   for(bool high:{false,true}){
     lineHigh=high;
-    ShakeSleep reboot;try{reboot.sleep(0);assert(false);}catch(RecoverySleep&){}
+    ShakeSleep reboot;try{reboot.sleep(HOST);assert(false);}catch(RecoverySleep&){}
     assert(irqWake==high && timerWakeUs==ShakeSleep::USB_RECHECK_US);
   }
   assert(M5.Power.M5pm1.offs==offs+4 && sleeps==before+2);
-  assert(!wake.sleep(0) && !timerWakeUs); // a healthy PM1 clears the streak
-  M5.Power.M5pm1.refuse=1;assert(!wake.sleep(0) && sleeps==before+3);
+  assert(!wake.sleep(HOST) && timerWakeUs==HOST); // a healthy PM1 clears the streak
+  M5.Power.M5pm1.refuse=1;assert(!wake.sleep(HOST) && sleeps==before+3);
   assert(imu.locks==imu.unlocks);
   for(auto p:allocations)std::free(p);
   std::cout<<"PM1 production speaker and shutdown fault guards passed\n";

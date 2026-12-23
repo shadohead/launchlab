@@ -89,13 +89,18 @@ public:
     return r;
   }
   typename Store::Result remove(unsigned slot){current_=-1;soundSlot_=-1;const auto r=store_.remove(slot);read(slot);return r;}
-  // Restore every file to its backed-up slot, then read what landed,
-  // including the slots that survived a partial clear or replace.
+  // Restore every file to its backed-up slot (one already there is not
+  // written again), and only then delete what the backup does not have: cut
+  // short, or refused a write, it leaves the device's other effects. Then
+  // read what landed.
   template<class Entry> typename Store::Result restore(const Entry *entries,unsigned count) {
-    auto r=store_.clear();
+    auto r=Store::Result::Ok;uint32_t kept=0;
+    static_assert(SLOTS<=32,"a bit per slot");
     for(unsigned i=0;i<count && r==Store::Result::Ok;++i) {
       const auto &e=entries[i];r=store_.putAt(e.slot,e.file,e.fileBytes,e.source,e.sourceBytes);
+      if(r==Store::Result::Ok)kept|=1u<<e.slot;
     }
+    for(unsigned s=0;s<SLOTS && r==Store::Result::Ok;++s)if(!(kept>>s&1))r=store_.vacate(s);
     refresh();return r;
   }
   typename Store::Result clear(){current_=-1;const auto r=store_.clear();refresh();return r;}

@@ -65,6 +65,9 @@ struct Results {
   Result models[MODEL_COUNT];
   float acousticStart = 0, initialRpm = 0, launcherRpm = 0, launcherTime = 0, lastTime = 0, actualStop = 0;
   float tailRpm = 0, tailSlope = 0; // Last included reading and incoming slope, RPM and RPM/s.
+  // Speed at a manual stop. 0 in records from before 1.0.0, whose curves ran
+  // down to a standstill; a Bey topples long before that (spin_law.h).
+  float endRpm = 0;
   bool fixedRiccati = false; // The Riccati slot uses the shared drag shape.
   bool endpointEstimate = false; // Shape scaled to the IR launch and manual stop, without a mic fit.
   RiccatiSupport support{};

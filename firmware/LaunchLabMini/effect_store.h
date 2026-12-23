@@ -18,6 +18,10 @@
 // a slot without a valid header is free. The old copy of a replaced effect
 // is erased only after the new header is in place; if power fails between
 // the two, the boot scan keeps the higher sequence and erases the other.
+// A copy flash may hold that this store does not count (a replaced one, or a
+// new one whose header was refused or did not read back) is erased, or else
+// its header zeroed; one that takes neither is kept in mind (stray_), and no
+// restore of the slot counts as unchanged and no delete as done before it goes.
 // Delete clears the header's state byte (a tombstone): the effect is gone,
 // but the slot keeps its uid and fallback until it is reused, so a record
 // that still names it plays the designer's stand-in. Nothing here touches NVS.
@@ -54,6 +58,7 @@ public:
     for(auto &e:logical_)e=Entry();
     for(auto &e:gone_)e=Entry();
     for(auto &u:slotUsed_)u=false;
+    for(auto &c:stray_)c=LOGICAL;
     if(!FlashLayout::readSuperblock(flash,table_,copy_))return state_;
     if(copy_==2)return state_=Open::Unformatted;
     if(table_.version>FlashLayout::LAYOUT_VERSION)return state_=Open::Unsupported;
@@ -61,7 +66,8 @@ public:
     if(!r)return state_=Open::Unformatted;
     if(r->offset!=FlashLayout::EFFECTS_OFFSET || r->size!=FlashLayout::EFFECTS_BYTES)return state_=Open::Unsupported;
     if(!scan())return state_;
-    return state_=Open::Ready;
+    state_=Open::Ready;dropDuplicates();
+    return state_;
   }
   Open state()const{return state_;}
   bool isOpen()const{return state_==Open::Ready;}
@@ -112,6 +118,12 @@ public:
   const Entry &entry(unsigned slot)const{static const Entry none;return slot<LOGICAL?logical_[slot]:none;}
   // A slot's fallback: its effect's, or a deleted effect's until the slot is reused.
   uint8_t fallback(unsigned slot)const{return slot<LOGICAL?(logical_[slot].used?logical_[slot].fallback:gone_[slot].fallback):LoadableFx::Program::NO_FALLBACK;}
+  // The slot already holds exactly this file and source, whole.
+  bool holds(unsigned slot,uint64_t uid,const uint8_t *file,size_t fileBytes,const uint8_t *source,size_t sourceBytes)const {
+    const Entry &e=entry(slot);
+    return isOpen() && e.used && e.state==State::Ok && e.uid==uid && e.fileBytes==fileBytes && e.sourceBytes==sourceBytes &&
+      e.crc==FlashLayout::crc32(source,sourceBytes,FlashLayout::crc32(file,fileBytes));
+  }
   int slotOf(uint64_t uid)const{for(unsigned i=0;i<LOGICAL;++i)if(logical_[i].used && logical_[i].uid==uid)return int(i);return -1;}
 
   // Installs a file and its packed source. The file must load at this
@@ -137,8 +149,10 @@ private:
     if(e==LoadableFx::Error::Engine)return Result::Engine;
     if(e!=LoadableFx::Error::None)return Result::Invalid;
     int target=forced>=0?forced:slotOf(p.uid);
-    // The same uid in another slot (a restore placing it elsewhere) goes: one copy per uid.
-    if(forced>=0){const int other=slotOf(p.uid);if(other>=0 && other!=forced && remove(unsigned(other))!=Result::Ok)return Result::WriteFailed;}
+    if(forced>=0 && retireStrays(unsigned(forced)) && holds(unsigned(forced),p.uid,file,fileBytes,source,sourceBytes)){slot=unsigned(forced);return Result::Ok;}
+    // The same uid in another slot (a restore placing it elsewhere) goes once
+    // the new copy is whole: one copy per uid.
+    int other=forced>=0?slotOf(p.uid):-1;if(other==forced)other=-1;
     if(target<0)for(unsigned i=0;i<LOGICAL;++i)if(!logical_[i].used && !referenced(i)){target=int(i);break;}
     if(target<0)return Result::Full;
     // A free slot in rotation, one without a tombstone first: a tombstone's
@@ -153,22 +167,24 @@ private:
     next_=(unsigned(physical)+1)%PHYSICAL;
     const uint32_t at=slotOffset(unsigned(physical));
     uint32_t crc=FlashLayout::crc32(file,fileBytes);crc=FlashLayout::crc32(source,sourceBytes,crc);
-    const uint32_t sequence=highest_+1;
+    const uint32_t sequence=++highest_;  // never one a refused header may have put in flash
     // Erase, payload, read back, header last.
     if(!flash_->erase(at,SLOT_BYTES))return Result::WriteFailed;
+    stray_[physical]=LOGICAL;
     if(!flash_->write(at+HEADER,file,fileBytes) || (sourceBytes && !flash_->write(at+HEADER+fileBytes,source,sourceBytes)))return Result::WriteFailed;
     uint32_t verified;
     if(!payloadCrc(at,uint32_t(fileBytes)+uint32_t(sourceBytes),verified) || verified!=crc)return Result::WriteFailed;
     uint8_t h[HEADER];encodeHeader(h,uint8_t(target),p.fallback,sequence,uint16_t(fileBytes),uint16_t(sourceBytes),p.uid,crc);
-    if(!flash_->write(at,h,HEADER))return Result::WriteFailed;
     Entry fresh;
-    if(!readHeader(unsigned(physical),fresh) || !fresh.used || fresh.sequence!=sequence)return Result::WriteFailed;
-    slotUsed_[physical]=true;highest_=sequence;
+    if(!flash_->write(at,h,HEADER) || !readHeader(unsigned(physical),fresh) || !fresh.used || fresh.sequence!=sequence) {
+      retire(unsigned(physical),unsigned(target));return Result::WriteFailed;
+    }
+    slotUsed_[physical]=true;
     // The replaced copy goes only now that the new one is whole.
     const Entry old=logical_[target];
     logical_[target]=fresh;gone_[target]=Entry();slot=unsigned(target);
-    if(old.used){slotUsed_[old.physical]=false;flash_->erase(slotOffset(old.physical),SECTOR);}
-    return Result::Ok;
+    if(old.used){slotUsed_[old.physical]=false;retire(old.physical,unsigned(target));}
+    return other<0?Result::Ok:remove(unsigned(other));
   }
 public:
   // Tombstones the slot (one byte): the effect is gone, its uid and fallback
@@ -176,15 +192,23 @@ public:
   Result remove(unsigned slot) {
     if(!isOpen())return Result::Unavailable;
     if(slot>=LOGICAL || !logical_[slot].used)return Result::NotFound;
-    const Entry e=logical_[slot];const uint8_t gone=0;
-    if(!flash_->write(slotOffset(e.physical)+7,&gone,1))return Result::WriteFailed;
+    // Another copy would be the effect again at a boot: a newer one here, any one in 0.22 and before.
+    if(!retireStrays(slot))return Result::WriteFailed;
+    const Entry e=logical_[slot];const uint8_t gone=0;Entry now;
+    if(!flash_->write(slotOffset(e.physical)+7,&gone,1) && !(readHeader(e.physical,now) && now.deleted))return Result::WriteFailed;
     logical_[slot]=Entry();slotUsed_[e.physical]=false;
     gone_[slot]=e;gone_[slot].used=false;gone_[slot].deleted=true;
     return Result::Ok;
   }
+  // The slot has no effect, here or at the next boot: also one with nothing
+  // here may have a stray that boot would load.
+  Result vacate(unsigned slot) {
+    if(slot>=LOGICAL || logical_[slot].used)return remove(slot);
+    return !isOpen() || retireStrays(slot)?Result::Ok:Result::WriteFailed;
+  }
   Result clear() {
     if(!isOpen())return Result::Unavailable;
-    for(unsigned i=0;i<LOGICAL;++i)if(logical_[i].used && remove(i)!=Result::Ok)return Result::WriteFailed;
+    for(unsigned i=0;i<LOGICAL;++i)if(vacate(i)!=Result::Ok)return Result::WriteFailed;
     return Result::Ok;
   }
   // The stored file (or packed source) of a slot into `out`; false if
@@ -194,6 +218,17 @@ public:
 
 private:
   static uint32_t slotOffset(unsigned physical){return FlashLayout::EFFECTS_OFFSET+physical*SLOT_BYTES;}
+  // Takes a copy of `slot` that does not count out of flash: false when it may still be there.
+  bool retire(unsigned physical,unsigned slot) {
+    const uint8_t none[4]={};
+    const bool gone=flash_->erase(slotOffset(physical),SECTOR) || flash_->write(slotOffset(physical),none,sizeof(none));
+    stray_[physical]=uint8_t(gone?LOGICAL:slot);return gone;
+  }
+  bool retireStrays(unsigned slot) {
+    bool all=true;
+    for(unsigned i=0;i<PHYSICAL;++i)if(stray_[i]==slot)all=retire(i,slot) && all;
+    return all;
+  }
   bool holdsTombstone(unsigned physical)const{for(const auto &g:gone_)if(g.deleted && g.physical==physical)return true;return false;}
   static void encodeHeader(uint8_t *h,uint8_t logical,uint8_t fallback,uint32_t sequence,uint16_t fileBytes,uint16_t sourceBytes,uint64_t uid,uint32_t crc) {
     std::memset(h,0xff,HEADER);
@@ -223,6 +258,14 @@ private:
     }
     return true;
   }
+  // Of two copies: the whole one, else the newer.
+  static bool better(const Entry &a,const Entry &b){return a.state!=b.state?a.state==State::Ok:int32_t(a.sequence-b.sequence)>0;}
+  // Two slots with one uid: power went between a restore's new copy and the
+  // old one's delete.
+  void dropDuplicates() {
+    for(unsigned i=0;i<LOGICAL;++i)for(unsigned j=i+1;j<LOGICAL;++j)
+      if(logical_[i].used && logical_[j].used && logical_[i].uid==logical_[j].uid)remove(better(logical_[i],logical_[j])?j:i);
+  }
   // Every slot: a valid header claims its logical slot (the higher sequence
   // wins; the other copy is erased now, finishing a replace that power cut
   // short), a payload whose CRC fails is reported damaged, a tombstone keeps
@@ -243,13 +286,19 @@ private:
       if(crc!=e.crc)e.state=State::Damaged;
       Entry &have=logical_[slot];
       if(have.used) {
-        const bool newer=int32_t(e.sequence-have.sequence)>0;
-        const Entry &loser=newer?have:e;
-        flash_->erase(slotOffset(loser.physical),SECTOR);
-        if(!newer)continue;
+        const bool wins=better(e,have);
+        retire(wins?have.physical:e.physical,slot);
+        if(!wins)continue;
         slotUsed_[have.physical]=false;
       }
       have=e;slotUsed_[i]=true;
+    }
+    // A copy older than its slot's tombstone is one a replace could not erase
+    // before the effect was deleted (through 0.22.2): it stays deleted.
+    for(unsigned slot=0;slot<LOGICAL;++slot) {
+      Entry &e=logical_[slot];
+      if(!e.used || !gone_[slot].deleted || int32_t(gone_[slot].sequence-e.sequence)<0)continue;
+      retire(e.physical,slot);slotUsed_[e.physical]=false;e=Entry();
     }
     return true;
   }
@@ -264,5 +313,6 @@ private:
   Flash *flash_=nullptr;Open state_=Open::Failed;
   FlashLayout::Superblock table_;unsigned copy_=2,prepared_=0;
   Entry logical_[LOGICAL],gone_[LOGICAL];bool slotUsed_[PHYSICAL]={};
+  uint8_t stray_[PHYSICAL]={};  // the logical slot of a copy that may still be in this one, else LOGICAL
   unsigned next_=0;uint32_t highest_=0;
 };

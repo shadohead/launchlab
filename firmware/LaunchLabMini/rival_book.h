@@ -80,6 +80,7 @@ public:
   // and otherwise of the rival battled longest ago.
   const Rival &begin(uint32_t id,uint16_t myTag,uint16_t theirTag,uint16_t myRpm,uint16_t theirRpm,uint8_t matchTo=MATCH_SHORT) {
     Rival *r=mine(id);
+    undoCount_=count_;undo_=r?*r:Rival{};
     if(!r) {
       if(count_<CAPACITY)r=&rivals_[count_++];
       else {
@@ -90,14 +91,25 @@ public:
           if(stranger!=chosenStranger?stranger:c.stamp<r->stamp)r=&c;
         }
       }
-      *r=Rival{};r->id=id;
+      undo_=*r;*r=Rival{};r->id=id;
     }
+    undoId_=id;undoTag_=myTag;
     r->myTag=myTag;r->theirTag=theirTag;r->myRpm=myRpm;r->theirRpm=theirRpm;
     r->claim=Claim{};r->preMe=r->matchMe;r->preThem=r->matchThem;
     if(!r->matchMe && !r->matchThem)r->matchTo=validMatch(matchTo)?matchTo:MATCH_SHORT;
     bump(r->duels);if(myRpm>theirRpm)bump(r->duelWins);
     r->stamp=++clock_;++generation_;
     return *r;
+  }
+  // Takes back the last begin(), for a battle that turned out to have only
+  // this side: the launch together, and the rival whose place a new one took.
+  // Only while nothing has been entered for it.
+  bool withdraw(uint32_t id,uint16_t myTag) {
+    Rival *r=mine(id);
+    if(!r || !myTag || undoId_!=id || undoTag_!=myTag || r->myTag!=myTag || r->claim.rev)return false;
+    if(undoCount_<count_)*r=Rival{},count_=undoCount_;  // a new one is always the last
+    else *r=undo_;
+    undoId_=0;undoTag_=0;++generation_;return true;
   }
   // The rival's own name, when it differs. False for a stick never battled.
   bool rename(uint32_t id,const char *name) {
@@ -202,6 +214,7 @@ private:
     ++generation_;
   }
   Rival rivals_[CAPACITY];
+  Rival undo_;uint32_t undoId_=0;uint16_t undoTag_=0;unsigned undoCount_=0;  // not saved: withdraw() is for the battle just begun
   unsigned count_=0;
   uint32_t generation_=0,clock_=0,totalWins_=0,totalLosses_=0,totalPoints_=0;
 };

@@ -173,6 +173,67 @@ int main() {
     assert(again.remove(slot)==Store::Result::Ok);
     assert(s.open(f)==Store::Open::Ready);
   }
+  // The erase of the replaced copy fails (power still on), then the effect is
+  // deleted: the copy that erase left must not come back at the next boot.
+  // Nor may it stand in for a newer install in that slot. `left`: as firmware
+  // through 0.22.2 leaves flash, the copy whole after the delete.
+  {
+    const auto first=effect(0x510,2),second=effect(0x510,6),third=effect(0x511,3);
+    for(bool left:{false,true})for(bool again:{false,true}) {
+      Nor g;Store a;unsigned n=0;assert(a.open(g)==Store::Open::Unformatted);prepare(a,n);
+      install(a,first);const uint32_t at=FlashLayout::EFFECTS_OFFSET+a.entry(0).physical*Store::SLOT_BYTES;const auto copy=bytes(g,at,Store::SLOT_BYTES);
+      g.failEraseIn=2;assert(install(a,second)==0 && !g.failEraseIn && file(a,0)==second);
+      assert(a.remove(0)==Store::Result::Ok && !a.installed());
+      if(left)std::copy(copy.begin(),copy.end(),g.bytes.begin()+at);
+      if(again)assert(install(a,third)==0);
+      Store b;assert(b.open(g)==Store::Open::Ready);
+      if(b.installed()!=unsigned(again))std::cerr<<"a deleted effect came back: "<<b.installed()<<" installed\n";
+      assert(b.installed()==unsigned(again) && file(b,0)==(again?third:std::vector<uint8_t>()));
+      Store c;assert(c.open(g)==Store::Open::Ready && c.installed()==unsigned(again) && c.freeSlots()==36u-again);
+    }
+  }
+  // The header of a replacement goes in whole but reports a failure, or does
+  // not read back: refused, so the old effect stays, also at the next boot.
+  // Restoring it, deleting it, or installing again all mean what they say
+  // there too. `stuck`: the copy can be neither erased nor written over at once.
+  {
+    const auto first=effect(0x530,2),second=effect(0x530,6),third=effect(0x530,9);
+    unsigned wrong=0;
+    for(bool unread:{false,true})for(unsigned stuck=0;stuck<3;++stuck)for(int then=0;then<5;++then) {
+      Nor g;Store a;unsigned n=0,slot=0;assert(a.open(g)==Store::Open::Unformatted);prepare(a,n);
+      install(a,first);
+      if(unread)g.unreadAfter=2;else {g.failWriteIn=2;g.failedWriteBytes=Store::HEADER;}
+      if(stuck)g.failEraseIn=2;
+      if(stuck>1){if(!unread)continue;g.failWriteIn=3;}
+      assert(a.put(second.data(),second.size(),nullptr,0,never,slot)==Store::Result::WriteFailed && file(a,0)==first);
+      std::vector<uint8_t> want=first;const char *what="nothing";
+      if(then==1){what="restored";assert(a.putAt(0,first.data(),first.size(),nullptr,0)==Store::Result::Ok);}
+      if(then==2){what="deleted";assert(a.remove(0)==Store::Result::Ok);want.clear();}
+      if(then==3){what="installed again";assert(install(a,second)==0);want=second;}
+      if(then==4){what="another installed";assert(install(a,third)==0);want=third;}
+      if(!then && stuck>1)continue;  // it has to be tried again for the flash to take anything
+      Store b;assert(b.open(g)==Store::Open::Ready);
+      if(file(b,0)==want && b.installed()==unsigned(!want.empty()))continue;
+      ++wrong;std::cerr<<"a replacement refused after its header went in ("<<(unread?"unread":"write failed")<<", stuck "<<stuck<<"), then "<<what<<": the next boot has another\n";
+    }
+    assert(!wrong);
+  }
+  // A delete whose byte went in but reported a failure is a delete.
+  {
+    const auto e=effect(0x540,2);
+    Nor g;Store a;unsigned n=0;assert(a.open(g)==Store::Open::Unformatted);prepare(a,n);install(a,e);
+    g.failWriteIn=1;g.failedWriteBytes=1;assert(a.remove(0)==Store::Result::Ok && !a.installed());
+    assert(a.putAt(0,e.data(),e.size(),nullptr,0)==Store::Result::Ok);
+    Store b;assert(b.open(g)==Store::Open::Ready && file(b,0)==e);
+  }
+  // Two copies left in one slot, the newer one damaged since: the whole one stays.
+  {
+    const auto first=effect(0x520,2),second=effect(0x520,6);
+    Nor g;Store a;unsigned n=0;assert(a.open(g)==Store::Open::Unformatted);prepare(a,n);
+    install(a,first);g.failEraseIn=2;g.failWriteIn=3;install(a,second);assert(!g.failWriteIn);
+    g.bytes[FlashLayout::EFFECTS_OFFSET+a.entry(0).physical*Store::SLOT_BYTES+Store::HEADER+20]^=0x10;
+    Store b;assert(b.open(g)==Store::Open::Ready && b.installed()==1 && b.entry(0).state==Store::State::Ok && file(b,0)==first);
+  }
   // Power cut at every point of a fresh install, a replace and a delete: on
   // the next boot the slot holds the old effect or the new one, whole, and
   // never two copies.

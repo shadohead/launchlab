@@ -72,6 +72,7 @@ inline void timeMarkers(lgfx::LGFXBase &g, const Palette::Colors &c, int left, i
 // everything from the RPM row down every frame. It also remembers the shown
 // finish estimate so a new value can decode into place.
 struct FittedCache;
+constexpr unsigned FINISH_CHARS = 12;
 struct Cache {
   FittedCache *plot = nullptr;
   bool valid = false, ready = false, running = false;
@@ -83,7 +84,7 @@ struct Cache {
   AnalysisMode::StopReason reason = AnalysisMode::StopReason::Timeout;
   Palette::Colors colors;
   char state[32] = {};
-  char finish[8] = {}, previous[8] = {};
+  char finish[FINISH_CHARS] = {}, previous[FINISH_CHARS] = {};
   uint64_t finishSince = 0;
   void invalidate() { valid = false; finish[0] = previous[0] = 0; }
   bool matches(const AnalysisMode::Session &s, const Palette::Colors &c, int w, const char *name,
@@ -162,6 +163,21 @@ inline void computing(lgfx::LGFXBase &g, const Palette::Colors &c, uint64_t now,
 // m:ss, which Font6 draws: Analysis stops itself at five minutes.
 inline void clock(char *out, unsigned size, uint64_t seconds) {
   std::snprintf(out, size, "%u:%02u", unsigned(seconds / 60), unsigned(seconds % 60));
+}
+// After this long without a finish, say why there is none.
+constexpr uint64_t UNHEARD_US = 20000000;
+// The finish as a range, "1:55-2:25", in the five seconds it is good for. Its
+// start gives way to the clock; a spin that outlives the end shows "2:25+",
+// one that may outlive the five-minute recording its start, "4:50+".
+inline void finishRange(char *out, unsigned size, const EarlySpin::Forecast &f, float elapsed) {
+  constexpr unsigned STEP = 5, LIMIT = AnalysisMode::Session::LIMIT_US / 1000000;
+  const unsigned hi = unsigned(std::ceil(f.hi / STEP)) * STEP;
+  const unsigned lo = std::min(unsigned(std::max(f.lo, elapsed) / STEP) * STEP, hi - STEP);
+  const unsigned past = elapsed >= hi ? hi : hi > LIMIT ? std::min(lo, LIMIT) : 0;
+  if (past)
+    std::snprintf(out, size, "%u:%02u+", past / 60, past % 60);
+  else
+    std::snprintf(out, size, "%u:%02u-%u:%02u", lo / 60, lo % 60, hi / 60, hi % 60);
 }
 // A colour key, the label muted, and its value on the right. The key matches
 // what the row draws on the graph: white launch, cyan readings, orange finish.
@@ -293,8 +309,10 @@ inline void fittedPlot(lgfx::LGFXBase &g, const Palette::Colors &c, const Decay:
   if (livePreview)
     timeMarkers(g, c, left, right, top, bottom, elapsed, span, predictedFinish, raining, now);
   // Keep measured times intact and stretch only the projected tail to the
-  // displayed finish. The stamina forecast can differ from the raw Riccati end.
+  // displayed finish. The forecast can differ from the raw fit's end, and with
+  // none on screen the line stops at the last reading.
   const bool retime = livePreview && winner && winner->end > fit.lastTime && predictedFinish > fit.lastTime;
+  const float limit = livePreview ? std::min(span, fit.lastTime) : span;
   auto curveX = [&](float t) {
     if (retime && t > fit.lastTime)
       t = fit.lastTime + (t - fit.lastTime) * (predictedFinish - fit.lastTime) / (winner->end - fit.lastTime);
@@ -310,9 +328,9 @@ inline void fittedPlot(lgfx::LGFXBase &g, const Palette::Colors &c, const Decay:
   if (!reuse && winner)
     for (unsigned i = 1; i < Decay::CURVE_POINTS; ++i) {
       const float start = winner->seconds(i - 1), end = winner->seconds(i);
-      if (!retime && start >= span)
+      if (!retime && start >= limit)
         break;
-      const float visibleEnd = retime ? end : std::min(end, span);
+      const float visibleEnd = retime ? end : std::min(end, limit);
       const float a = winner->rpm[i - 1], b = winner->rpm[i];
       if (!std::isfinite(a) || !std::isfinite(b) || end <= start)
         continue;
@@ -350,7 +368,7 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
                  bool capturing, bool flipped, const Palette::Colors &c, const AnalogTachometer::Curve &curve,
                  const char *detectorState = "READY", bool sensorReady = true, Cache *cache = nullptr,
                  const Decay::Results *fit = nullptr, const Decay::Session *input = nullptr,
-                 const Decay::Curve *winner = nullptr, bool fitting = false, float activeFinish = NAN,
+                 const Decay::Curve *winner = nullptr, bool fitting = false, const EarlySpin::Forecast &active = {},
                  bool capturePending = false, uint32_t plotRevision = 0) {
   char text[32];
   if (session.replay() && !capturePending) {
@@ -414,7 +432,7 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
   // A constant, so it stays in flash: a Trace keeps no mutable state of its own.
   static constexpr MicTrace::Trace empty{};
   const auto &t = trace && trace->launch() == session.number() && launched ? *trace : empty;
-  const float predictedFinish = session.running() ? activeFinish : NAN;
+  const float predictedFinish = session.running() ? active.seconds : NAN;
   const bool measured = mic == MicView::Mic::On && t.started();
   // The RPM row: the latest heard reading, cyan as the readings on the graph.
   if (!launched) {
@@ -453,12 +471,11 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
                          : mic == MicView::Mic::Starting ? "Mic warming up"
                                                          : nullptr;
     if (std::isfinite(predictedFinish)) {
-      // "~" marks it as the current estimate; orange, as the finish line on the
-      // graph. A new value decodes into place, its changed digits cycling.
-      char value[8];
-      value[0] = '~';
-      clock(value + 1, sizeof(value) - 1, uint64_t(std::lround(predictedFinish)));
-      bool settled[8];
+      // Orange, as the finish line on the graph, which stands at its middle.
+      // A new value decodes into place, its changed digits cycling.
+      char value[FINISH_CHARS];
+      finishRange(value, sizeof(value), active, float(elapsedUs) / 1000000.f);
+      bool settled[FINISH_CHARS];
       std::fill(std::begin(settled), std::end(settled), true);
       if (cache) {
         if (std::strcmp(cache->finish, value)) {
@@ -483,11 +500,12 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
     } else if (status) {
       centered(g, c, FINISH_Y, status, mic == MicView::Mic::Starting ? c.muted : c.warning);
     } else if (measured) {
-      // Gathering the first ten seconds: the value cycles until there is one.
-      label(g, c, FINISH_Y, "Finish", c.warning);
-      static constexpr bool none[8] = {};
-      decodingValue(g, c, FINISH_Y, "~0:00", none, c.warning, now / MODEL_STEP_US);
-      computing(g, c, now, float(elapsedUs) / (EarlySpin::FIRST_MS * 1000.f), Work::Listening);
+      // Gathering the first ten seconds, or too little was heard to say.
+      row(g, c, FINISH_Y, "Finish", c.warning, "-:--", c.muted);
+      if (elapsedUs < UNHEARD_US)
+        computing(g, c, now, float(elapsedUs) / (EarlySpin::FIRST_MS * 1000.f), Work::Listening);
+      else
+        centered(g, c, CAPTION_Y, "Not enough heard yet", c.muted, 1);
     } else {
       row(g, c, FINISH_Y, "Finish", c.warning, "-:--", c.muted);
     }
@@ -513,7 +531,8 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session, uint64
   }
   ControlsUI::footer(g, capturePending      ? "B Retry"
                         : session.running() ? "A Replay  B Stop"
-                        : launched          ? "A Replay  B Details"
-                                            : "Hold B Exit");
+                        : !launched         ? "A Spins  Hold B Exit"
+                        : session.hasManualStop() ? "A Compare  B Details"
+                                                  : "A Spins  B Details");
 }
 }

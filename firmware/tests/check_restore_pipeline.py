@@ -16,7 +16,7 @@ import pathlib
 import subprocess
 import tempfile
 
-from history_log_glue import function
+from history_log_glue import boot_from, function
 
 TESTS = pathlib.Path(__file__).resolve().parent
 SKETCH = TESTS.parent / 'LaunchLabMini'
@@ -58,9 +58,13 @@ PREFIX = r'''
 #include "display_flip_setting.h"
 #include "mount_orientation_setting.h"
 #include "shake_wake_setting.h"
+#include "compass_setting.h"
 #include "battery_icon_setting.h"
 #include "brightness.h"
 #include "power_status.h"
+#include "settings_save.h"
+#include "nvs_budget.h"
+#include "start_mark_reference.h"
 #include "analog_tachometer.h"
 #if __has_include("device_restore.h")
 #include "device_restore.h"
@@ -149,8 +153,22 @@ constexpr unsigned MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
 static unsigned buffers=0;
 static void *heap_caps_malloc(size_t n,unsigned){++buffers;return std::malloc(n);}
 static void heap_caps_free(void *p){if(p){assert(buffers);--buffers;std::free(p);}}
+static ShutdownSaveGuard restoreSaves;static uint8_t trainingProgressWaits=0;static bool saveError=false;
 static uint32_t now=1000;
 static uint32_t millis(){return now;}
+// Choices a backup does not carry, still waiting for their save (settings_save.h, rival_book.h).
+static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;static bool rivalsPending=false;static SettingsSave settingsSave;
+static void writeSettings() {
+  assert(acquisition.suspended);const uint32_t items=settingsSave.pending();if(!items)return;
+  uint32_t saved=0;
+  if((items&SettingsSave::Compass) && CompassSetting::save(prefs,compassMode))saved|=SettingsSave::Compass;
+  if((items&SettingsSave::Brightness) && prefs.putUChar(Brightness::KEY,brightnessPercent)==1)saved|=SettingsSave::Brightness;
+  if((items&SettingsSave::Training) && TrainingSetting::save(prefs,trainingProgress))saved|=SettingsSave::Training;
+  settingsSave.wrote(saved);
+}
+static bool nvsAvailable(unsigned &available){available=158;return true;}
+static bool rivalsUnsaved(){return rivalsPending;}
+static bool logRivals(){assert(acquisition.suspended);Battle::Book book;book.begin(7,3,2,6000,5900);if(!historyLog.saveRivals(book))return false;rivalsPending=false;return true;}
 static struct {bool mid=false;void refused(uint32_t,bool inside){mid=inside;}}usbCommands;
 '''
 
@@ -165,10 +183,11 @@ static void powerOff() {
 }
 template<class T> static void fresh(T &t){t.~T();new(&t) T();}
 static bool logOpen=true;
-// setup()'s loads, in its order.
-static void boot() {
+// setup()'s loads, in its order. `unread`: the flash does not answer for the log's bests (1), its history (2).
+static void boot(unsigned unread=0) {
   cut=false;cutAt=-1;Preferences::failWrite=false;Preferences::failWritePrefixes.clear();spiffsFlash.restore();effectStore.fail=false;
   restarts=0;lines.clear();
+  settingsSave={};rivalsPending=false;bootFrom={};restoreSaves={};trainingProgressWaits=0;
   fresh(historyLog);if(logOpen && historyLog.open(spiffsFlash)==HistoryLog::Store<SpiffsFlash>::Log::Open::Failed)std::abort();
   prefs.begin("launchlab-mini",false);
   uint8_t minutes=prefs.getUChar("sleep_min",InactivityTimer::DEFAULT_MINUTES);if(!inactivity.setMinutes(minutes))std::abort();
@@ -177,23 +196,15 @@ static void boot() {
   shakeToWake=true;ShakeWakeSetting::load(prefs,shakeToWake);batteryIcon=true;BatteryIconSetting::load(prefs,batteryIcon);MinRpmSetting::load(prefs,minRpmSteps);
   appearance={};fresh(appearanceStore);appearanceStore.begin(appearance,"ll-appearance","cfg0","cfg1");
   personalBests={};fresh(bestStore);
-  const bool bestsInNvs=bestStore.begin(personalBests,"ll-bests","best0","best1") && bestStore.present();
-  {Appearance::Bests logged;uint32_t mirrored=0;const bool inLog=historyLog.isOpen() && historyLog.loadBests(logged,mirrored);
-   const auto nvs=bestsInNvs?HistoryLog::Nvs::Found:bestStore.ready() && !bestStore.present()?HistoryLog::Nvs::Absent:HistoryLog::Nvs::Unreadable;
-   const auto from=HistoryLog::pick(inLog,mirrored,nvs,personalBests.generation());
-   if(from==HistoryLog::Source::Log)personalBests=logged;
-   loggedBests=from==HistoryLog::Source::Log?personalBests.generation():~personalBests.generation();}
+  bestStore.begin(personalBests,"ll-bests","best0","best1");
+  if(unread&1)spiffsFlash.failReads=1000;
+  pickLoggedBests();spiffsFlash.failReads=0;
   themeLibrary={};fresh(themeStore);themeStore.begin(themeLibrary);
   milestones={};fresh(milestoneStore);milestoneStore.begin(milestones);
   effectSet={};fresh(effectSetStore);effectSetStore.begin(effectSet,"ll-appearance","eset0","eset1",true);
   practice={};fresh(practiceStore);if(!practiceStore.begin(practice))std::abort();
-  if(historyLog.isOpen()) {
-    PracticeHistory logged;uint32_t mirrored=0;const bool inLog=historyLog.loadHistory(logged,mirrored);
-    const auto nvs=practiceStore.found()?HistoryLog::Nvs::Found:practiceStore.ready()?HistoryLog::Nvs::Absent:HistoryLog::Nvs::Unreadable;
-    const auto from=HistoryLog::pick(inLog,mirrored,nvs,practiceStore.savedGeneration());
-    if(from==HistoryLog::Source::Log)practice=logged;
-    loggedHistory=from==HistoryLog::Source::Log?practice.generation():~practice.generation();
-  }
+  if(unread&2)spiffsFlash.failReads=1000;
+  pickLoggedHistory();spiffsFlash.failReads=0;
   referenceMotion={};fresh(motionStore);motionStore.begin(referenceMotion);
 }
 
@@ -392,6 +403,68 @@ int main() {
   check("plain restore: RESTORE_OK and restart",reply.find("RESTORE_OK")==0 && restarts==1,reply);
   boot();check("plain restore: the next boot loads the backup",backupShown(),history());
 
+  // 8a. The compass turned and a battle won just before the restore, their saves
+  // still waiting for a quiet moment: a backup carries neither, and the restart
+  // after the restore must not lose them.
+  {
+    makeDevice(true);compassMode=BeyCompass::Mode::Left;settingsSave.mark(SettingsSave::Compass);rivalsPending=true;
+    reply=restore(backup(false));boot();
+    BeyCompass::Mode held;Battle::Book book;
+    check("compass choice waiting for its save: there after the restore's restart",CompassSetting::load(prefs,held) && held==BeyCompass::Mode::Left,reply);
+    check("battle record waiting for its save: there after the restore's restart",historyLog.loadRivals(book) && book.count()==1);
+    check("both waiting: the backup is restored as well",backupShown(),history());
+  }
+
+  // 8a'. Their save fails. A fault that passes costs nothing: written again before
+  // the restore. One that stays refuses the restore, which can be asked for again
+  // and has the choice still in RAM; the third in a row goes ahead, or a unit whose
+  // NVS takes nothing more could never be restored. What the backup replaces anyway
+  // (the brightness) or carries holds nothing up.
+  {
+    BeyCompass::Mode held;Battle::Book book;
+    const auto turn=[]{makeDevice(true);compassMode=BeyCompass::Mode::Left;settingsSave.mark(SettingsSave::Compass);};
+    turn();Preferences::failWrites=1;reply=restore(backup(false));boot();
+    check("compass choice refused once: there after the restore's restart",CompassSetting::load(prefs,held) && held==BeyCompass::Mode::Left && backupShown(),reply);
+    turn();Preferences::failWritePrefixes={"launchlab-minibey_compass"};
+    for(unsigned n=1;n<ShutdownSaveGuard::LIMIT;++n) {
+      reply=restore(backup(false));
+      check("compass choice refused: the restore too, nothing written",reply=="RESTORE_ERROR reason=choice_unsaved written=0" && !restarts && deviceShown() && !acquisition.suspended,reply);
+    }
+    auto again=[&]{Preferences::failWritePrefixes.clear();reply=restore(backup(false));const bool restored=reply.find("RESTORE_OK")==0;boot();return restored && backupShown();};
+    check("compass choice taken again: restored, the choice kept",again() && CompassSetting::load(prefs,held) && held==BeyCompass::Mode::Left,reply);
+    turn();rivalsPending=true;Preferences::failWritePrefixes={"launchlab-minibey_compass"};
+    for(unsigned n=1;n<ShutdownSaveGuard::LIMIT;++n)restore(backup(false));
+    const bool waited=!restarts;reply=restore(backup(false));
+    check("compass choice refused for good: the restore goes ahead at the third",waited && reply.find("RESTORE_OK")==0 && restarts==1,reply);
+    boot();check("compass choice refused for good: the battle record beside it is kept",historyLog.loadRivals(book) && book.count()==1 && backupShown());
+    makeDevice(true);rivalsPending=true;spiffsFlash.failWrites=100;reply=restore(backup(false));spiffsFlash.failWrites=0;
+    check("battle record refused: the restore too, nothing written",reply=="RESTORE_ERROR reason=battles_unsaved written=0" && !restarts && deviceShown(),reply);
+    check("battle record taken again: restored, the record kept",again() && historyLog.loadRivals(book) && book.count()==1,reply);
+    for(unsigned unread:{1u,2u}) {
+      const std::string what=unread==1?"the log's bests":"the log's history";
+      makeDevice(true);if(!logHistory() || !logBests())std::abort();
+      boot(unread);device.take();spiffsFlash.failReads=1000;reply=restore(backup(false));spiffsFlash.failReads=0;
+      check((what+" not loaded: the restore refused, nothing written").c_str(),reply=="RESTORE_ERROR reason=history_unread written=0" && !restarts && deviceShown(),reply);
+      check((what+" loaded: restored").c_str(),again(),reply);
+    }
+    makeDevice(true);settingsSave.mark(SettingsSave::Training);Preferences::failWritePrefixes={"launchlab-minitraining"};reply=restore(backup(false));
+    check("Training refused, a backup without it: the restore too, nothing written",reply=="RESTORE_ERROR reason=choice_unsaved written=0" && !restarts,reply);
+    makeDevice(true);settingsSave.mark(SettingsSave::Brightness);Preferences::failWrites=1;reply=restore(backup(false));
+    check("a setting the backup replaces, refused: restored",reply.find("RESTORE_OK")==0,reply);
+    boot();
+  }
+
+  // 8a''. The start floor this unit's pulls set (start_mark_reference.h) is not in
+  // the backup: learned since the last sleep, it is there after the restart too.
+  for(bool refused:{false,true}) {
+    makeDevice(true);startMarks.clear(uint8_t(sensorProfile));for(unsigned i=0;i<3;++i)startMarks.add(900);
+    startMarksDirty=true;const float learned=startMarks.floor(80);
+    if(refused)Preferences::failWrites=1;
+    reply=restore(backup(false));boot();loadStartMarks();
+    check(refused?"start marks NVS refused once: there after the restore's restart":"start marks learned since the last sleep: there after the restore's restart",
+          startMarks.floor(80)==learned && learned==400 && backupShown(),std::to_string(startMarks.floor(80)));
+  }
+
   // 8b. Training's record (format 8): restored with the rest; a restore NVS
   // refuses at it leaves the device's own, in RAM and in NVS.
   {
@@ -406,6 +479,22 @@ int main() {
     reply=restore(c);
     check("Training: RESTORE_OK and restart",reply.find("RESTORE_OK")==0 && restarts==1,reply);
     boot();check("Training: the next boot loads the backup's record with the rest",backupShown() && TrainingSetting::load(prefs,held) && held==theirs,history());
+  }
+
+  // 8c. The device's own Training record did not read at boot, so RAM has an empty
+  // one: a restore that then fails puts back what NVS held, not the empty one.
+  {
+    Training::Progress own,theirs,held;own.setBase(9000);own.finish(0,2);theirs.setBase(12500);
+    auto c=backup(false);c.hasTraining=true;c.training=theirs;
+    for(bool answers:{true,false}) {
+      makeDevice(true);if(!TrainingSetting::save(prefs,own))std::abort();
+      trainingProgress={};trainingProgressWaits=3;Preferences::failWritePrefixes={"ll-motionref"};
+      if(!answers)Preferences::zeroLengthKeys.insert("launchlab-minitraining");
+      reply=restore(c);Preferences::failWritePrefixes.clear();Preferences::zeroLengthKeys.clear();
+      check(answers?"Training unread at boot, a restore refused later: the device's own record is back":"Training still unread: the restore refused, the device's own record untouched",
+            reply.find("written=0")!=std::string::npos && (answers || reply.find("reason=training_unread")!=std::string::npos) && !restarts && TrainingSetting::load(prefs,held) && held==own,reply);
+    }
+    trainingProgress={};
   }
 
   // 9. A power cut after every durable write of a restore, of one that fails
@@ -434,12 +523,13 @@ int main() {
 }
 '''
 
-HELPERS = ('historyUnsaved', 'bestsUnsaved', 'logHistory', 'logBests')
+START_MARKS = SOURCE[SOURCE.index('static NvsBudget::Room optionalRoom('):SOURCE.index('static void loadStartMarks()')]
+HELPERS = ('loadStartMarks', 'saveStartMarks', 'historyUnsaved', 'bestsUnsaved', 'logHistory', 'logBests', 'pickLoggedBests', 'pickLoggedHistory', 'resolveUnread')
 
 with tempfile.TemporaryDirectory() as tmp:
     cpp = pathlib.Path(tmp) / 'restore.cpp'
     receiver = SOURCE[SOURCE.index('struct RestoreReceiver:'):SOURCE.index('static RestoreReceiver restoreRx;') + len('static RestoreReceiver restoreRx;')]
-    cpp.write_text(PREFIX + receiver + '\n' + '\n'.join(function(SOURCE, name) for name in HELPERS) + '\n' + restore_glue(SOURCE) + HARNESS)
+    cpp.write_text(PREFIX + boot_from(SOURCE) + START_MARKS + receiver + '\n' + '\n'.join(function(SOURCE, name) for name in HELPERS) + '\n' + restore_glue(SOURCE) + HARNESS)
     exe = pathlib.Path(tmp) / 'restore'
     subprocess.run(['c++', '-std=c++17', '-O1', '-g', '-DVQF_SINGLE_PRECISION', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     '-I' + str(TESTS / 'fakes'), '-I' + str(SKETCH), '-I' + str(SKETCH.parent / 'LaunchLabRpm'), str(cpp),

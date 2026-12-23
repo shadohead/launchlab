@@ -2,145 +2,64 @@
 #include <cassert>
 #include <iostream>
 
-static void testEarlyReference() {
-  StaminaFinish::EarlyReference ref;
-  assert(ref.adjust(9999, 150, true) == 150);
-  assert(ref.adjust(10000, 100, true) == 100);
-  ref.adjust(10999, 170, true);  // A second redraw cannot vote twice.
-  ref.adjust(11000, 140, false);
-  ref.adjust(12000, 110, true);
-  auto sparse = ref;
-  assert(sparse.adjust(16000, 80, true) == 80);
-  assert(ref.adjust(15999, 106, true) == 106);
-  assert(ref.adjust(16000, 96, false) == 101);  // Median 106, spread exactly ten.
-  assert(ref.adjust(17000, 108, true) == 108);
-  assert(ref.adjust(18000, 60, false) == 72);
-
-  ref = {};
-  assert(ref.adjust(16000, 80, true) == 80);
-  ref = {};
-  for (unsigned i = 0; i < 6; ++i)
-    assert(ref.adjust(10000 + i * 1000, 105 - i, true) == 105 - i);
-  assert(ref.adjust(16000, 100, true) == 101.25);  // Even median is 102.5.
-
-  ref = {};
-  for (unsigned i = 0; i < 5; ++i) ref.adjust(10000 + i * 1000, 99, true);
-  ref.adjust(15999, 110, true);
-  assert(ref.adjust(16000, 80, true) == 80);  // The last early estimate breaks agreement.
+// A spin on the law, heard ten times a second from its first second on.
+static float lawRpm(float launch, float rate, float t) {
+  return 1000 * SpinLaw::speed(SpinLaw::clock(launch / 1000) - rate * t);
 }
-
-static void testPaceWindows() {
-  using namespace StaminaFinish;
-  Scratch scratch{};
-  auto sampleWindow = [&](bool falling) -> Paces {
-    PaceSampler sampler(3);
-    for (unsigned i = 0; i < 3; ++i) {
-      const float rpm = falling ? 5000 - 1000 * i : 3000 + 1000 * i;
-      sampler.add(scratch.live, i, 2000 + 3000 * i, rpm);
-    }
-    return scratch.live.measurements(sampler.size(), scratch.clock);
-  };
-  const auto falling = sampleWindow(true);
-  for (const auto &p : falling) {
-    assert(p.secondsPerUnit > 0);
-    assert(std::abs(p.timeAt3k - 8.f) < .001f);
+static void hear(MicTrace::Trace &trace, uint32_t launch, float rpm, float rate, unsigned from, unsigned to, unsigned every = 1) {
+  for (unsigned i = from; i < to; ++i) {
+    MicTrace::Step s;
+    s.launch = launch;
+    s.index = uint16_t(i);
+    if (i % every == 0) s.rpm = s.rawRpm = uint16_t(std::lround(lawRpm(rpm, rate, MicTrace::Trace::seconds(i))));
+    trace.add(s);
   }
-  // Revising a trace in place can remove or restore a measurable decline.
-  for (const auto &p : sampleWindow(false)) assert(!std::isfinite(p.secondsPerUnit));
-  assert(sampleWindow(true)[0].secondsPerUnit == falling[0].secondsPerUnit);
-  for (const auto &p : scratch.live.measurements(0, scratch.clock))
-    assert(!std::isfinite(p.secondsPerUnit));
-
-  auto model = WEIGHTS;
-  for (auto &r : model.pace) {
-    r.beta = {};
-    r.beta[0] = 140.;
-  }
-  auto finish = [&](unsigned ms, const Paces &live, const Paces &opening) {
-    return blendFinish({ms, 7000, 0, 0}, 100., live, opening, model);
-  };
-  assert(finish(10999, falling, falling) == 100.);
-  assert(std::abs(finish(11000, falling, falling) - 104.) < .001);
-  assert(std::abs(finish(14999, falling, falling) - 116.) < .001);
-  assert(std::abs(finish(15000, falling, falling) - 120.) < .001);
-  assert(std::abs(finish(20000, Paces{}, falling) - 120.) < .001);
-  assert(finish(20000, Paces{}, Paces{}) == 100.);
-}
-
-static void testAppendOnlyForecast() {
-  AudioFinish::RpmHistory history;
-  AcousticClock::Scratch scratch;
-  StaminaFinish::Counts counts;StaminaFinish::Publications published;
-  StaminaFinish::Scratch a,b;StaminaFinish::EarlyReference earlyA,earlyB;
-  unsigned calls=0;
-  auto get=[&](unsigned i){
-    ++calls;return StaminaFinish::Observation{200+i*100,float(i%7?7000-i:0),i%11==0,i%13==0};
-  };
-  for(unsigned ms:{10000u,10199u,10200u,16000u,31000u,150000u,295000u}) {
-    for(unsigned slots:{ms/100-10,ms/100+3}) { // a late delivery, then windows still in flight
-      StaminaFinish::LiveFit fit{ms,7500,0,0};
-      calls=0;
-      const double whole=StaminaFinish::predict(fit,published,slots,get,a,earlyA);
-      const unsigned fullCalls=calls;calls=0;
-      assert(whole==StaminaFinish::predict(fit,published,slots,get,b,earlyB,StaminaFinish::WEIGHTS,&counts));
-      if(ms>=150000 && slots==ms/100+3)assert(calls+slots-36<fullCalls);
-      calls=0;
-      const auto cached=AudioFinish::rpmFeatures(ms,7500,slots,get,scratch,history);
-      if(ms>=150000 && slots==ms/100+3)assert(calls<slots+32);
-      const auto full=AudioFinish::rpmFeatures(ms,7500,slots,get,scratch);
-      assert(cached.launch==full.launch && cached.logCount==full.logCount && cached.ratio==full.ratio);
-      assert(cached.log10==full.log10 && cached.openingRatio==full.openingRatio && cached.neighbor==full.neighbor);
-      assert(cached.live.timeAt3k==full.live.timeAt3k && cached.live.secondsPerUnit==full.live.secondsPerUnit);
-      assert(cached.opening.timeAt3k==full.opening.timeAt3k && cached.opening.secondsPerUnit==full.opening.secondsPerUnit);
-    }
-  }
-}
-static void testLiveAudioForecast() {
-  AnalysisResult::Service service;
-  AnalysisMode::Session spin;
-  AudioMetadata::Recorder audio;
-  audio.reset(17);
-  AudioMetadata::Measurement frame{180, 0, 98, 127, 20, 132, 64, 3,
-                                   73, 80, 77, 76, 72, 62, 61, 60};
-  for (unsigned ms : {1000, 2000, 3000, 4000}) audio.add(ms, ms, frame);
-  audio.add(9800, 10020, frame);
-  spin.begin(17, true, 4300, 1000000);
-  service.tick(true, spin, nullptr, 11000000, &audio);
-  assert(std::abs(service.forecast(17).seconds - 129.80848f) < .001f); // Fifth bin still in flight.
-  service.tick(true, spin, nullptr, 12000000, &audio);
-  assert(std::abs(service.forecast(17).seconds - 41.78203f) < .001f); // Frozen model reference.
-  service.tick(true, spin, nullptr, 31000000, &audio);
-  assert(std::abs(service.forecast(17).seconds - 43.61843f) < .001f);
-  spin.begin(18, true, 4300, 32000000);
-  service.tick(true, spin, nullptr, 42000000, &audio);
-  assert(std::abs(service.forecast(18).seconds - 129.80848f) < .001f); // Previous launch's recorder.
 }
 
 int main(){
-  testAppendOnlyForecast();testLiveAudioForecast();
-  testEarlyReference();
-  testPaceWindows();
-  // The frozen stamina fallback starts at ten seconds with no mic. It keeps
-  // ticking through silence and the last live snapshot survives manual stop.
+  // The forecast starts at ten seconds and moves once a second. It shows
+  // nothing until enough was heard, stands through silence, survives the stop
+  // and is never the last launch's.
   {
     AnalysisResult::Service service;
     AnalysisMode::Session spin;
-    spin.begin(41,true,4300,1000000);
-    service.tick(true,spin,nullptr,10999000);
-    assert(!std::isfinite(service.forecast(41).seconds));
-    service.tick(true,spin,nullptr,11000000);
-    auto first=service.forecast(41);
-    assert(first.atMs==10000 && first.rawCount==0 && std::abs(first.seconds-129.80848f)<.001f);
-    service.tick(true,spin,nullptr,11999000);
+    static uint16_t slots[3000],raw[3000];static uint8_t recovery[375],confidence[3000];
+    MicTrace::Trace trace(slots,3000,raw,recovery,confidence);
+    const float finish = SpinLaw::clock(7) / 1.1f;
+    spin.begin(41,true,7300,1000000);trace.begin(41,7300);
+    hear(trace,41,7000,1.1f,0,98);
+    service.tick(true,spin,&trace,10999000);
+    assert(!service.forecast(41));
+    service.tick(true,spin,&trace,11000000);
+    const auto first=service.forecast(41);
+    assert(first && first.atMs==10000 && first.rawCount==98 && std::fabs(first.seconds-finish)<.02f*finish);
+    assert(first.lo<finish*.89f && first.hi>finish*1.11f && first.hi<finish*1.27f);
+    hear(trace,41,7000,1.1f,98,300);
+    service.tick(true,spin,&trace,11999000);
     assert(service.forecast(41).atMs==10000);
-    service.tick(true,spin,nullptr,31000000);
-    const auto last=service.forecast(41);
-    assert(last.atMs==30000 && last.seconds!=first.seconds);
-    spin.stop(31500000);
-    assert(service.forecast(41).seconds==last.seconds);
-    spin.begin(42,true,4300,32000000);
-    service.tick(true,spin,nullptr,32000000);
-    assert(!std::isfinite(service.forecast(42).seconds) && !std::isfinite(service.forecast(41).seconds));
+    service.tick(true,spin,&trace,31000000);
+    const auto later=service.forecast(41);
+    assert(later.atMs==30000 && later.rawCount==300 && std::fabs(later.seconds-finish)<.01f*finish);
+    service.tick(true,spin,&trace,60000000); // Nothing heard since.
+    assert(service.forecast(41).atMs==59000 && service.forecast(41).seconds==later.seconds);
+    spin.stop(61500000);
+    assert(service.forecast(41).seconds==later.seconds);
+    while(service.busy()){service.tick(false,spin,&trace);vTaskDelay(1);}
+    spin.begin(42,true,7300,62000000);
+    service.tick(true,spin,&trace,62000000);
+    assert(!service.forecast(42) && !service.forecast(41));
+    service.tick(true,spin,&trace,73000000); // Still the last launch's trace.
+    assert(service.forecast(42).atMs==11000 && !service.forecast(42));
+    // Weak readings and refused ones are no evidence.
+    trace.begin(42,7300);
+    for(unsigned i=0;i<150;++i){MicTrace::Step s;s.launch=42;s.index=uint16_t(i);
+      s.rawRpm=uint16_t(std::lround(lawRpm(7000,1.1f,MicTrace::Trace::seconds(i))));
+      if(i%2){s.recovered=true;s.rpm=s.rawRpm;}else s.rejectedRpm=s.rawRpm;
+      trace.add(s);}
+    service.tick(true,spin,&trace,78000000);
+    assert(service.forecast(42).rawCount==150 && !service.forecast(42));
+    while(service.busy()){service.tick(false,spin,&trace);vTaskDelay(1);}
+    service.tick(false,spin,&trace);assert(allocations==0);
   }
   // Generate a spin on the shared drag shape, starting below the IR launch RPM.
   // A harmonic spike is withheld; its raw value is still in the snapshot.
@@ -173,7 +92,8 @@ int main(){
     assert(stopped.fixedRiccati && stopped.manualAnchor && stopped.opticalAnchor);
     assert(stopped.sampleCount==59 && curve.rpm[0]==spin.launcherRpm && curve.end==80);
     assert(curve.joinTime==stopped.lastTime && curve.rpm[curve.joinIndex]==stopped.tailRpm);
-    assert(curve.rpm[Decay::CURVE_POINTS-1]==0 && stopped.models[stopped.best].stopSeconds==80);
+    // It ends as the Bey topples, not at a standstill (0.22.2).
+    assert(curve.rpm[Decay::CURVE_POINTS-1]==578 && stopped.endRpm==578 && stopped.models[stopped.best].stopSeconds==80);
     Decay::Record::Image packed;
     Decay::Record::encode(stopped,stopped.best,packed);
     Decay::Results unpacked;unsigned slot;
@@ -185,8 +105,9 @@ int main(){
     auto flat=Decay::fitLiveModels(spin,scratch,curve);
     assert(!flat.fixedRiccati && !flat.models[unsigned(Decay::Model::Riccati)].valid);
   }
-  // A sparse, discontinuous Wizard Rod LF trace declines the fixed shape
-  // but still produces an endpoint-anchored, validated Free Riccati curve.
+  // A sparse, discontinuous Wizard Rod LF trace: too few of its readings can
+  // be one spin, so the result is an estimate that says so. The free fit that
+  // used to answer stays for the offline comparison.
   {
     static Decay::Session spin;
     static Decay::Workspace work;
@@ -196,7 +117,11 @@ int main(){
       {21900,2580},{22100,2610},{22600,2490},{22800,2520},{23300,2400},{24000,2310}};
     spin.hasStop=true;spin.stopMs=43074;spin.launcherRpm=7765.985f;
     for(const auto &p:trace)spin.samples[spin.count++]=p;
-    const auto fits=Decay::fitStoppedModels(spin,work,curve);
+    const auto stopped=Decay::fitStoppedModels(spin,work,curve);
+    assert(stopped.endpointEstimate && stopped.fixedRiccati && !stopped.sampleCount && !work.count);
+    assert(curve.rpm[0]==spin.launcherRpm && curve.end==43.074f && curve.rpm[Decay::CURVE_POINTS-1]==578);
+    const auto fits=Decay::fitFreeRiccati(spin,work,nullptr,nullptr);
+    Decay::makeRiccatiCurve(fits,curve);
     assert(!fits.fixedRiccati && fits.best==int(Decay::Model::Riccati));
     assert(fits.models[fits.best].validation.valid && curve.rpm[Decay::CURVE_POINTS-1]==0);
     for(unsigned i=0;i<Decay::MODEL_COUNT;++i)
@@ -208,8 +133,7 @@ int main(){
   }
   AnalysisResult::Service service;AnalysisMode::Session session;
   uint16_t slots[3000]={},raw[3000]={};uint8_t recovery[(3000+7)/8]={},confidence[3000]={};
-  MicTrace::Trace::ForecastHistory history;
-  MicTrace::Trace trace(slots,3000,raw,recovery,confidence,&history);
+  MicTrace::Trace trace(slots,3000,raw,recovery,confidence);
   session.begin(1,true,10000,1000000);trace.begin(1,10000);
   for(unsigned i=0;i<150;++i){MicTrace::Step s;s.launch=1;s.index=i;s.rpm=9000-i*20;s.rawRpm=s.rpm+10;
     if(i==10){s.recovered=true;s.pitchConfidence=192;}
@@ -218,8 +142,6 @@ int main(){
   assert(trace.rawRpm(10)==8810 && trace.rejectedRpm(10)==0);
   uint64_t now=17000000; // 16 seconds elapsed; the trace contains a fresh reading.
   assert(service.tick(true,session,&trace,now) && service.busy());
-  // The live forecast keeps its running sums in the history the trace's owner gave.
-  assert(history.stamina.next>0 && history.stamina.last>0);
   MicTrace::Step returned;returned.launch=1;returned.index=152;returned.rpm=5960;returned.rawRpm=5960;
   trace.add(returned);
   for(unsigned wait=0;service.busy() && wait<10000;++wait){service.tick(true,session,&trace,now);vTaskDelay(1);}
@@ -227,13 +149,9 @@ int main(){
   assert(service.input()->samples[10].recovered && service.input()->samples[10].pitchConfidence==192);
   assert(service.input()->samples[11].recovered && !service.input()->samples[11].pitchConfidence);
   assert(!service.input()->samples[12].recovered && !service.input()->samples[12].pitchConfidence);
-  auto published=service.publishedFinish(1);
   const auto shown=service.plot(session);
   assert(shown.fit==service.results() && shown.input==service.input() && shown.curve==service.winner());
   const auto oldCurve=*shown.curve;
-  const auto support=service.publishedSupport(1);
-  assert(support.original && support.accepted==support.original && !service.publishedSupport(2).original);
-  assert(std::isfinite(published) && !std::isfinite(service.publishedFinish(2)));
   assert(!service.tick(true,session,&trace,now+1999999));
   assert(service.tick(true,session,&trace,now+2000000) && service.busy());
   const auto refitting=service.plot(session);
@@ -241,8 +159,6 @@ int main(){
   assert(refitting.input->count==150 && refitting.curve->end==oldCurve.end);
   for(unsigned i=0;i<Decay::CURVE_POINTS;++i)assert(refitting.curve->rpm[i]==oldCurve.rpm[i]);
   assert(!service.matches(session) && !service.results() && !service.input()); // No extra exporter publication.
-  assert(service.publishedFinish(1)==published);
-  assert(service.publishedSupport(1).original==support.original);
   for(unsigned wait=0;service.busy() && wait<10000;++wait){service.tick(true,session,&trace,now+2000000);vTaskDelay(1);}
   assert(service.input()->count==151 && !service.tick(true,session,&trace,now+7000000));
   assert(service.plot(session).revision!=shown.revision && service.plot(session).input==service.input() && service.plot(session).input->count==151 && allocations==1);
@@ -253,7 +169,6 @@ int main(){
     failOnAllocation=failure<5?failure:0;failTask=failure==5;
     assert(service.tick(true,session,&trace,now+uint64_t(2+2*failure)*1000000) && !service.busy());
     assert(service.plot(session).input==prior.input && service.plot(session).curve==prior.curve && allocations==1);
-    assert(service.publishedFinish(1)==prior.curve->end);
     failOnAllocation=0;failTask=false;
   }
   // Keep the rest of the fixture's raw trace unchanged.
@@ -283,7 +198,7 @@ int main(){
     service.tick(true,session,&trace);
     assert(service.failed() && !service.busy() && allocations==0);
     assert(service.ready() && service.results()->endpointEstimate && service.winner()->end==100);
-    assert(service.winner()->rpm[0]==session.rpm() && service.winner()->rpm[Decay::CURVE_POINTS-1]==0);
+    assert(service.winner()->rpm[0]==session.rpm() && service.winner()->rpm[Decay::CURVE_POINTS-1]==578);
     session.nextResult();service.tick(true,session,&trace);
     assert(service.recordPending() && Decay::Record::decode(service.record(),saved,selected) && saved.endpointEstimate);
     service.recordHandled();
@@ -293,7 +208,6 @@ int main(){
   assert(service.ready() && service.results()->endpointEstimate && service.details()->complete);
   service.tick(false,session,&trace);assert(!service.ready() && !service.plot(session).curve);
   service.tick(false,session,&trace);session.begin(2,true,9000,2000000);session.tick(302000000);session.nextResult();trace.begin(2,9000);
-  assert(!history.stamina.next && !history.stamina.last); // A new launch starts its sums again.
   service.tick(true,session,&trace);tries=0;while(service.busy() && ++tries<10000){service.tick(true,session,&trace);vTaskDelay(1);}
   assert(service.ready() && !service.input()->hasStop && !service.results()->actualStopValid);
   assert(!service.results()->endpointEstimate && !service.winner());

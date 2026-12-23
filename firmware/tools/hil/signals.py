@@ -46,6 +46,19 @@ def standard_pull(peak_rpm, depth=1000, noise=4, ramp_ms=400, hold_ms=120, decay
     return OpticalPull(keys, baseline=baseline, expected_rpm=peak_rpm, label=label or f'{peak_rpm:.0f} rpm')
 
 
+def lead_turn_pull(peak_rpm, lead_rpm, depth=1000, noise=4, label=''):
+    """A pull after one fast turn, as the hand moved before launch 1538 of
+    2026-11-02: a 22 ms turn at 2,733 RPM against a 1,601 RPM result. The
+    single-turn peak never judges it, so the recap must not draw it."""
+    pull = standard_pull(peak_rpm, depth=depth, noise=noise, start_rpm=peak_rpm * 0.7, ramp_ms=250, hold_ms=100, decay_ms=350,
+                         end_fraction=0.5)
+    turn_ms = 60000 / lead_rpm
+    pull.keys = [(0, lead_rpm, depth, noise), (turn_ms, lead_rpm, depth, noise)] + \
+        [(t + turn_ms + 0.1, rpm, d, n) for t, rpm, d, n in pull.keys]
+    pull.label = label or f'{peak_rpm:.0f} rpm after a {lead_rpm:.0f} rpm turn'
+    return pull
+
+
 def retraction(peak_rpm, depth=1000, noise=4, ramp_ms=350, hold_ms=200, stop_ms=120, extend_rpm=0, extend_ms=1500, pause_ms=1500,
                baseline=1800, label=''):
     """The wear check's pull: the string rewinds from rest to its speed, and when
@@ -123,6 +136,38 @@ def program_optical(dev, pull):
     for ms, rpm, depth, noise in pull.keys:
         dev.hil(f'gen key {ms:.1f} {rpm:.1f} {depth:.1f} {noise:.2f}'.replace('.0 ', ' '))
     dev.hil('opt gen')
+
+
+def light_shift_clip(peak_rpm=5600, shift=-300, at_ms=78, dark=650, contrast=1000, noise=5, seed=3, hard=False):
+    """Samples of a pull whose light level moves by shift counts within 2 ms,
+    at_ms into it, as a mark arrives. The mark steps to 80% and climbs slowly
+    to the rest, as the gear's does, so that one rising edge crosses late and
+    the turn after it reads short. A recorded 5,600 rpm pull read 7,454 this
+    way before 1.0.0. The level returns slowly, long after the pull. hard: a
+    pull at full speed from its second turn, whose peak is in the three turns
+    that start the launch."""
+    rng = random.Random(seed)
+    rise = [(100, 300), (112, peak_rpm * 0.97), (180, peak_rpm)] if hard else [(100, 300), (150, peak_rpm * 0.8), (180, peak_rpm)]
+    keys = rise + [(210, peak_rpm * 0.98), (260, peak_rpm * 0.5), (280, 0)]
+    out, angle = [], 0.6
+    for i in range(int(1.2 * SAMPLE_HZ)):
+        ms = i * 1000 / SAMPLE_HZ
+        rpm = 0
+        for (a, x), (b, y) in zip(keys, keys[1:]):
+            if a <= ms < b:
+                rpm = x + (y - x) * (ms - a) / (b - a)
+        angle = (angle + rpm / 60 / SAMPLE_HZ) % 1
+        if angle >= 0.52:
+            mark = 0
+        elif angle < 0.05:
+            mark = 0.8 * angle / 0.05
+        else:
+            mark = 0.8 + 0.2 * min(1, (angle - 0.05) / 0.42)
+            if angle >= 0.47:
+                mark = 1 - (angle - 0.47) / 0.05
+        moved = min(1, max(0, (ms - 100 - at_ms) / 2)) * min(1, max(0, (1150 - ms) / 400))
+        out.append(int(min(4095, max(0, dark + shift * moved + contrast * mark + noise * rng.gauss(0, 1)))))
+    return out
 
 
 def load_clip(path, start_s, end_s):

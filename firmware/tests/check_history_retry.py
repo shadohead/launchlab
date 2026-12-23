@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import argparse
 import re
-from history_log_glue import HELPERS, glue
+from history_log_glue import HELPERS, glue, result_page
 
 parser = argparse.ArgumentParser()
 parser.add_argument("sketch", nargs="?", type=pathlib.Path,
@@ -66,7 +66,7 @@ static DarkDisplay darkDisplay;
 static bool analysisHoldsShutdown(uint32_t,uint32_t){return false;}
 static unsigned micPageLeaves=0;static void leaveMicPage(){++micPageLeaves;micListener.running=false;}
 // No drill is open in these checks (check_training_pipeline has them).
-static void trainingLaunch(){}
+static void trainingLaunch(){}static struct {void pull(uint64_t){}} trainingWindow;
 static bool wipeBlocked=false;
 static Appearance::Config appearance;static Appearance::Bests personalBests;
 static AppearanceStore<Appearance::Bests> bestStore;static AppearanceStore<Appearance::Config> appearanceStore;static Appearance::Celebration bestEffect;
@@ -269,6 +269,22 @@ int main(){
   assert(!reachedSleep && bestStore.pending(personalBests) && saveError && !acquisition.suspended);
   Preferences::failWrite=false;spin(HISTORY_COALESCE_MS+HISTORY_SAVE_RETRY_MS);assert(!bestStore.pending(personalBests));
   std::cout<<"PB shutdown: verified forced flush survives reboot; failed second-store write prevents standby and resumes ADC\n";
+  // NVS's bests cannot be decoded and the log's loaded: the player's best is beaten as ever.
+  // Without the log's there is nothing to beat, as before.
+  for(bool inLog:{true,false}) {
+    reset();personalBests={};bestStore={};spiffsFlash=NorFlash{};historyLog={};historyLog.open(spiffsFlash);
+    {Appearance::Bests held;for(unsigned p=0;p<2;++p)for(unsigned e=0;e<2;++e)held.observe(p,e,true,5000);if(inLog)assert(historyLog.saveBests(held,0));}
+    for(const char *key:{"best0","best1"})Preferences::data[std::string("damaged-best")+key]=std::vector<unsigned char>(32,7);
+    assert(!bestStore.begin(personalBests,"damaged-best","best0","best1") && !bestStore.ready());
+    HistoryLog::choose(historyLog,bestStore,personalBests,bootFrom.bests,loggedBests,false,true);
+    loggedHistory=practice.generation();pull();
+    const float best=personalBests.rpm[unsigned(StickS3SensorProfile::DEFAULT_MODE)*2+unsigned(RpmEstimator::DEFAULT_MODE)];
+    if(inLog && best<=5000)std::cerr<<"a pull over the log's best of 5000: the best stays "<<best<<"\n";
+    assert(inLog?best>5000:!best);
+    spin(HISTORY_COALESCE_MS);assert(!bestsUnsaved() || !inLog);
+  }
+  historyLog={};
+  std::cout<<"damaged bests in NVS: a pull still beats the best the log holds\n";
   std::cout<<"PASS: exact production prepare/capture/save/sleep; real VQF/ring/stores/detector; quiet coalescing, no forced mid-bout writes, longer fault backoff, output retention and forced flush\n";
 }
 '''
@@ -277,7 +293,7 @@ constants='\n'.join(re.search(r'static constexpr uint32_t '+name+r'=\d+;',source
 prefix=prefix.replace('static constexpr uint32_t HISTORY_COALESCE_MS=10000,HISTORY_SAVE_RETRY_MS=5000;',constants)
 with tempfile.TemporaryDirectory() as tmp:
     cpp=pathlib.Path(tmp)/"test.cpp"
-    cpp.write_text(prefix+glue(source)+'\n'.join(function(name) for name in ['prepareMotion','finishMotion','saveHistory'])+'\n'+shutdown_flush()+'\n'+function('autoPowerOff')+tests)
+    cpp.write_text(prefix+result_page(source)+glue(source)+'\n'.join(function(name) for name in ['prepareMotion','finishMotion','saveHistory'])+'\n'+shutdown_flush()+'\n'+function('autoPowerOff')+tests)
     exe=pathlib.Path(tmp)/"test"
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O1','-g','-DVQF_SINGLE_PRECISION','-fsanitize=address,undefined','-fno-omit-frame-pointer',
       '-I'+str(pathlib.Path(__file__).resolve().parent/'fakes'),'-I'+str(args.sketch.parent),'-I'+str(args.sketch.parent.parent/'LaunchLabRpm'),str(cpp),

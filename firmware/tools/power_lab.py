@@ -24,6 +24,8 @@ Profiles are the firmware's knob text (power_lab.h), each 0 = shipped:
   l<raw>  backlight value 1-26 while dimmed (shipped 26, the 10% level)
   r<s>    seconds still before the ADC rests (shipped 30)
   p1      push every frame whole (shipped: only the rows that changed)
+  s1      the ADC rests on Main alone (shipped: on the Menu, History, Settings and the other lists too)
+  v1      Bluetooth always advertises every 30-60 ms (shipped: every 211 ms once unused for 30 s)
 
 Only pyserial is needed. Ports are chosen by USB serial number, never by name.
 """

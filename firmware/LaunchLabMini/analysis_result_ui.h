@@ -31,9 +31,8 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session,
   row("Launch", text, c.text);
   snprintf(text, sizeof(text), "%.1f s", duration);
   row(manual ? "Spin time" : "Recorded", text, c.text);
-  if (manual && duration > 0)
-    snprintf(text, sizeof(text), "%.0f RPM/s", session.rpm() / duration);
-  else if (estimated)
+  // Speed lost per second, down to the speed it ended at, not to a standstill.
+  if (estimated)
     snprintf(text, sizeof(text), "%.0f RPM/s", details->decayRate);
   else
     snprintf(text, sizeof(text), "--");
@@ -62,10 +61,9 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session,
   g.setTextDatum(top_right);
   g.drawString("Time", g.width() - 4, TABLE_Y, 1);
   g.drawFastHLine(4, TABLE_Y + 11, g.width() - 8, c.faint);
-  unsigned pages = 1;
+  const unsigned last = AnalysisDetails::pages(details) - 1, page = std::min(session.tablePage(), last);
   if (details && details->count) {
-    pages = (details->count + AnalysisDetails::ROWS - 1) / AnalysisDetails::ROWS;
-    const unsigned first = session.tablePage() % pages * AnalysisDetails::ROWS;
+    const unsigned first = page * AnalysisDetails::ROWS;
     // One scale for every page, so bars compare across pages.
     float longest = 0;
     for (unsigned i = 0; i < details->count; ++i)
@@ -94,6 +92,6 @@ inline void draw(lgfx::LGFXBase &g, const AnalysisMode::Session &session,
                            : "No winning model",
                  cx, BAND_Y + 20, 2);
   }
-  ControlsUI::footer(g, pages > 1 ? "A Back  B More" : "A Back");
+  ControlsUI::footer(g, page < last ? "A Replay  B More" : "A Replay  B Graph");
 }
 }

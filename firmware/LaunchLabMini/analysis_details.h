@@ -1,5 +1,6 @@
 #pragma once
 #include "decay_types.h"
+#include "spin_law.h"
 
 namespace AnalysisDetails {
 constexpr unsigned ROWS = 6;
@@ -13,7 +14,7 @@ struct Summary {
 // Integrate the same piecewise-linear graph the user sees, clipped to recording time.
 inline Summary summarize(const Decay::Curve &curve, float launchRpm, float duration) {
   Summary result;
-  if (duration <= 0 || launchRpm <= 0)
+  if (!(duration > 0) || !(launchRpm > 0) || !std::isfinite(launchRpm))
     return result;
   if (launchRpm <= 1000)
     result.battleStaminaSeconds = 0;
@@ -43,8 +44,15 @@ inline Summary summarize(const Decay::Curve &curve, float launchRpm, float durat
     if (until == duration) {
       result.complete = true;
       result.decayRate = (launchRpm - rpm) / duration;
+      // The last band ends with the topple: from there it is not spinning.
+      if (!boundary && std::isfinite(entered) && duration >= curve.end && rpm <= 1000 * SpinLaw::TOPPLE + 1)
+        result.seconds[result.count++] = duration - entered;
     }
   }
   return result;
+}
+// Details' pages: the bands are a table of ROWS a page.
+inline unsigned pages(const Summary *details) {
+  return details && details->count ? (details->count + ROWS - 1) / ROWS : 1;
 }
 }

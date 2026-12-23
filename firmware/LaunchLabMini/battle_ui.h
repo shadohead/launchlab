@@ -91,19 +91,24 @@ inline void versus(lgfx::LGFXBase &g,const Palette::Colors &c,const char *status
 }
 
 // Entering the result: the four finishes, B moving down them and A sending.
-inline void picker(lgfx::LGFXBase &g,const Palette::Colors &c,const Battle::Rival &r,Battle::Outcome outcome,Battle::Finish finish) {
+// Changing one that stands adds a fifth row, which takes it back.
+inline void picker(lgfx::LGFXBase &g,const Palette::Colors &c,const Battle::Rival &r,Battle::Outcome outcome,Battle::Finish finish,bool standing=false,bool none=false) {
   const int cx=g.width()/2;
   cardTitle(g,c,r);
   const bool won=outcome==Battle::Outcome::Won;
   g.setTextColor(won?c.ready:c.warning,c.background);g.drawString(won?"WON":"LOST",cx,34,4);
   g.setTextColor(c.muted,c.background);g.drawString(won?"How did you win?":"How did you lose?",cx,66,1);
-  for(unsigned i=0;i<Battle::FINISHES;++i) {
-    const auto f=Battle::Finish(i);const int y=86+int(i)*27;
-    char line[20];snprintf(line,sizeof(line),"%s  +%u",Battle::label(f),Battle::points(f));
-    if(f==finish)g.drawRoundRect(12,y-4,g.width()-24,25,4,c.accent);
-    g.setTextColor(f==finish?c.accent:c.text,c.background);g.drawString(line,cx,y,2);
+  const unsigned chosen=none?Battle::FINISHES:unsigned(finish),rows=Battle::FINISHES+(standing?1:0);
+  const int pitch=standing?24:27,top=standing?81:86;
+  for(unsigned i=0;i<rows;++i) {
+    const auto f=Battle::Finish(i);const int y=top+int(i)*pitch;
+    char line[20];
+    if(i<Battle::FINISHES)snprintf(line,sizeof(line),"%s  +%u",Battle::label(f),Battle::points(f));
+    else snprintf(line,sizeof(line),"No result");
+    if(i==chosen)g.drawRoundRect(12,y-(standing?3:4),g.width()-24,standing?22:25,4,c.accent);
+    g.setTextColor(i==chosen?c.accent:c.text,c.background);g.drawString(line,cx,y,2);
   }
-  g.setTextColor(c.muted,c.background);g.drawString("Hold B: back",cx,202,1);
+  g.setTextColor(c.muted,c.background);g.drawString("Hold B: back",cx,standing?207:202,1);
   ControlsUI::footer(g,"A Send  B Next");
 }
 

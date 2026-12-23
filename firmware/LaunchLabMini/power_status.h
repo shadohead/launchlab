@@ -205,8 +205,9 @@ constexpr SleepPlan sleepPlan(bool shakeToWake) {
 // kept in RTC memory: whether only the side key wakes it (the power key's
 // off, Shake to wake Off, an IMU that could not be armed), so the unplug that
 // wakes it can finish that same power-off on battery. Lost, as it should be,
-// when PM1 really powers off.
-struct UsbStandby {static constexpr uint32_t MAGIC=0x55534231;uint32_t magic;bool keyOnly;};
+// when PM1 really powers off. recheckUs: how often its timer looks at the
+// cable; what it was begun on is not known again after a wake.
+struct UsbStandby {static constexpr uint32_t MAGIC=0x55534232;uint32_t magic;bool keyOnly;uint64_t recheckUs;};
 // How a boot out of a USB-retained standby goes on. finish: unplugged (PM1's
 // 5VIN-removed IRQ woke it, or the timer re-check found no 5 V) and 5 V
 // checked absent now, so power off again by the same path, on battery; a
@@ -257,7 +258,14 @@ struct StickS3Battery {
     estimateMillivolts=mv<=3300?mv:sorted[count_/2];
     const int estimate=percentFor(estimateMillivolts,charging);
     if(holding_ && (now-holdSince_>=HOLD_MS || mv<=3300 || (charging?estimate>=hold_:(estimate<=hold_ || estimate==100))))holding_=false;
-    percent=!holding_?estimate:charging?std::max(estimate,hold_):std::min(estimate,hold_);
+    int shown=!holding_?estimate:charging?std::max(estimate,hold_):std::min(estimate,hold_);
+    // The load moves the reading too: without this the number ticked back up
+    // after a sound or a dim. A change against the current that small is not one.
+    if(fresh && !changed && chargeKnown && wasPercent>=0 && mv>3300) {
+      const int back=charging?wasPercent-shown:shown-wasPercent;
+      if(back>0 && back<NOISE_PERCENT)shown=wasPercent;
+    }
+    percent=shown;
   }
   // CHARGE_RISE_MV is the rise over a charge, not at the plug. The one
   // recorded plug-in (0.10.8, awake, firmware/evidence/
@@ -278,12 +286,26 @@ struct StickS3Battery {
   // 84%), so a unit taken off the charger early looked far fuller than it
   // was. A StickS3 charged from flat at constant current (2026-11-12,
   // docs/battery/README.md) puts the rise at about 150 mV: with it taken
-  // off, the percentage stays within 7 points of the charge put in, and
-  // reads 100% only once the charger has finished.
+  // off, the percentage follows the charge put in, and reads 100% only once
+  // the charger has finished.
   static constexpr uint16_t CHARGE_RISE_MV=150;
+  static constexpr int NOISE_PERCENT=3;
+  // What a cell holds at the voltage it shows with the unit awake. Through
+  // 0.22.2 this was one line from 3,300 to 4,100 mV: 22% at 3,480 mV, where a
+  // unit ran 25 more minutes, the last seventh of a charge (2026-11-12). The
+  // points follow that unit's charge from flat, less CHARGE_RISE_MV, within 2
+  // points; 4,124 to 3,956 mV in 41 minutes awake (2026-12-09) is a fifth on
+  // it too. One unit's cell, so still an estimate and not a fuel gauge.
+  struct Point {uint16_t mv;uint8_t percent;};
+  static constexpr Point CURVE[]={{3300,0},{3480,15},{3600,32},{3750,49},{3860,66},{3980,84},{4100,100}};
   static int percentFor(uint16_t estimateMv,bool chargerRunning) {
     const int mv=int(estimateMv)-(chargerRunning?CHARGE_RISE_MV:0);
-    return std::max(0,std::min(100,(mv-3300)*100/800));
+    if(mv<=CURVE[0].mv)return 0;
+    for(unsigned i=1;i<sizeof(CURVE)/sizeof(CURVE[0]);++i) {
+      const Point &a=CURVE[i-1],&b=CURVE[i];
+      if(mv<b.mv)return a.percent+(mv-a.mv)*(b.percent-a.percent)/(b.mv-a.mv);
+    }
+    return 100;
   }
   bool valid(uint32_t now)const{return voltageOk && now-sampledAt<=STALE_MS;}
   const char *chargeName()const{return !chargeKnown?"unknown":charging?"charging":"not_charging";}

@@ -2,6 +2,7 @@
 // agreeing on a result, as whole sticks. Each has its own clock and its own
 // record, and all they share is the frames one tells while another listens,
 // passed here as the bytes that go on the air.
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <string>
@@ -415,6 +416,140 @@ int main() {
       LaunchFrame peer;peer.id=KAI;peer.tag=3;peer.age=uint16_t((12000-(9000+apart))/10);
       one.heard(12000,peer,-40,oneBook);assert(one.candidates()==(std::abs(apart)<=2000?1u:0u));
     }
+  }
+  // A stick that took a battle with one that then plays somebody else (it
+  // chose this one and changed its mind, 0.21.0-0.22.2 do) takes it back,
+  // record and all, and still finds its own opponent in the window left.
+  {
+    Session s;Book book;s.begin(KAI);
+    book.begin(MAX,70,71,5000,5100);book.claim(MAX,Outcome::Won,Finish::Over);  // they have played before
+    const Rival before=*book.find(MAX);
+    const auto frame=[](uint32_t id,uint16_t tag,uint32_t now,uint32_t peer,uint16_t peerTag){
+      LaunchFrame f;f.id=id;f.tag=tag;f.age=uint16_t((now-400)/10);f.rpm=6100;f.peer=peer;f.peerTag=peerTag;return f;};
+    s.launch(1000,400,6000,1,book);
+    s.heard(4000,frame(MAX,2,4000,KAI,1),-43,book);
+    assert(s.inBattle() && s.rivalId()==MAX && book.find(MAX)->duels==2 && (s.take()&Session::Matched));
+    // A single frame that names another is no proof.
+    s.heard(4300,frame(MAX,2,4300,ZOE,3),-43,book);s.heard(4400,frame(MAX,2,4400,KAI,1),-43,book);
+    s.heard(5200,frame(MAX,2,5200,ZOE,3),-43,book);assert(s.inBattle());
+    s.heard(5200+Session::WITHDRAW_MS-50,frame(MAX,2,5950,ZOE,3),-43,book);assert(s.inBattle());
+    s.heard(5200+Session::WITHDRAW_MS,frame(MAX,2,6000,ZOE,3),-43,book);
+    assert(!s.inBattle() && s.detecting() && s.view()==View::None && (s.take()&Session::Withdrawn));
+    const Rival &after=*book.find(MAX);
+    assert(after.duels==before.duels && after.duelWins==before.duelWins && after.myTag==before.myTag && after.theirTag==before.theirTag &&
+      after.claim==before.claim && after.matchMe==before.matchMe && after.wins==1 && after.myRpm==before.myRpm);
+    // Another stick, new to it, is its opponent after all.
+    s.heard(6100,frame(0x44440004,9,6100,KAI,1),-43,book);s.heard(6700,frame(0x44440004,9,6700,KAI,1),-43,book);
+    assert(s.inBattle() && s.rivalId()==0x44440004 && book.count()==2);
+    // Taken back after the window, a new rival leaves no trace and the radio goes quiet.
+    s.heard(9100,frame(0x44440004,9,9100,ZOE,3),-43,book);s.heard(10000,frame(0x44440004,9,10000,ZOE,3),-43,book);
+    assert(!s.active() && !book.find(0x44440004) && book.count()==1 && !s.beacon(10000) && s.scan(10000)==Scan::Off);
+    // Once a result stands it was in the battle, whatever it names now.
+    s.launch(20000,19400,6000,5,book);
+    LaunchFrame f=frame(MAX,6,0,KAI,5);f.age=300;s.heard(22900,f,-43,book);assert(s.inBattle());
+    s.press(23000,Button::A,book);s.press(23100,Button::A,book);
+    f.peer=ZOE;f.peerTag=3;s.heard(23200,f,-43,book);s.heard(25000,f,-43,book);
+    assert(s.inBattle() && book.find(MAX)->claim.scored());
+  }
+  // A full record: the rival whose place a withdrawn one took is back.
+  {
+    Book book;for(uint32_t i=1;i<=Book::CAPACITY;++i){book.begin(i,uint16_t(i),uint16_t(i),6000,5000);book.claim(i,Outcome::Won,Finish::Spin);}
+    book.begin(99,50,51,6000,5000);assert(!book.find(1) && book.find(99));
+    assert(!book.withdraw(99,49) && !book.withdraw(2,2) && book.withdraw(99,50) && !book.withdraw(99,50));
+    assert(book.count()==Book::CAPACITY && !book.find(99) && book.find(1)->wins==1 && book.totalWins()==Book::CAPACITY);
+    Book::Image image;book.encode(image);Book read;assert(read.decode(image.data(),image.size()));
+  }
+
+  // The last frame lost: Max shows the result back while Kai hears nothing.
+  // Kai still telling it is what tells Max to show it again.
+  {
+    Stick kai(KAI,0,"Kai"),max(MAX,5,"Max");World w{&kai,&max};
+    w.launch(kai,6000,1);w.launch(max,6100,2);w.run(Session::DETECT_MS+500);
+    w.link(0,1,0);w.press(kai,Button::A);w.press(kai,Button::A);
+    w.rssi[0][1]=-43;w.run(Session::ECHO_MS+1500);  // Max hears Kai; Kai hears nothing
+    assert(max.session.synced() && !kai.session.synced() && kai.session.beacon(w.at(kai)));
+    w.link(0,1,-43);w.run(3500);
+    assert(kai.session.synced() && max.session.synced() && agree(kai,max));
+    w.run(2500);assert(!kai.session.beacon(w.at(kai)) && !max.session.beacon(w.at(max)));
+    // Deaf for good, Kai gives up; Max has not told on and on either.
+    w.press(kai,Button::B);w.press(kai,Button::B);w.rssi[1][0]=0;w.press(kai,Button::A);
+    uint32_t told=0;for(uint32_t i=0;i<40000;i+=World::STEP){w.step();told+=max.session.beacon(w.at(max))?World::STEP:0;}
+    assert(!kai.session.synced() && !kai.session.beacon(w.at(kai)) && !max.session.beacon(w.at(max)) && told<=(Session::ECHOES+1)*(Session::ECHO_MS+World::STEP));
+  }
+
+  // The other player's result arrives while this one is entering theirs: it
+  // is a card of its own, so the presses meant for the picker do not change it
+  // (check_press_aim). What this player opens by pressing is the same card, a
+  // step on, and every step has a name of its own.
+  {
+    Stick kai(KAI,0,"Kai"),max(MAX,5,"Max");World w{&kai,&max};
+    const auto came=[](const Stick &s){return s.session.card()>>8;};
+    const uint32_t none=came(kai);
+    w.launch(kai,6000,1);w.launch(max,6100,2);w.run(MATCHED);
+    const uint32_t versus=came(kai);assert(versus!=none);
+    std::vector<uint32_t> steps{kai.session.card()};
+    w.press(kai,Button::A);assert(kai.session.view()==View::Pick && came(kai)==versus);steps.push_back(kai.session.card());
+    for(unsigned i=1;i<Battle::FINISHES;++i){w.press(kai,Button::B);assert(came(kai)==versus);steps.push_back(kai.session.card());}
+    std::sort(steps.begin(),steps.end());assert(std::unique(steps.begin(),steps.end())==steps.end());
+    const uint32_t own=came(max);
+    w.press(max,Button::B);w.press(max,Button::A);assert(max.session.view()==View::Result && came(max)==own);
+    while(kai.session.view()!=View::Result)w.step();
+    const uint32_t result=came(kai);assert(result!=versus && result!=none);
+    assert(kai.book.find(MAX)->claim.rev==1 && kai.book.find(MAX)->wins==1);
+    // A correction is another one again, and so is the card a picker left alone gives back.
+    w.press(max,Button::B);w.press(max,Button::A);w.press(max,Button::A);w.run(1500);
+    assert(kai.book.find(MAX)->losses==1 && kai.session.view()==View::Result && came(kai)!=result);
+    const uint32_t corrected=came(kai);
+    w.press(kai,Button::B);w.press(kai,Button::A);assert(kai.session.view()==View::Pick && came(kai)==corrected);
+    w.run(Session::PICK_MS+100);assert(kai.session.view()==View::Versus && came(kai)!=corrected);
+  }
+
+  // Taken back: B (Change), A, down past Xtreme to "No result", A. Neither
+  // stick holds a result then, and one can be entered again.
+  {
+    Stick kai(KAI,0,"Kai"),max(MAX,5,"Max");World w{&kai,&max};
+    w.launch(kai,6000,1);w.launch(max,6100,2);w.run(MATCHED);
+    w.press(kai,Button::A);w.press(kai,Button::A);w.run(1500);assert(max.book.find(KAI)->losses==1);
+    w.press(kai,Button::B);assert(kai.session.view()==View::Versus && kai.session.scored(kai.book));
+    w.press(kai,Button::A);for(unsigned i=0;i<4;++i){assert(!kai.session.pickNone());w.press(kai,Button::B);}
+    assert(kai.session.pickNone());w.press(kai,Button::B);assert(!kai.session.pickNone() && kai.session.pickFinish()==Finish::Spin);
+    for(unsigned i=0;i<4;++i)w.press(kai,Button::B);
+    w.press(kai,Button::A);
+    assert(kai.session.view()==View::Result && !kai.session.scored(kai.book) && kai.book.find(MAX)->claim.outcome==Outcome::None && !kai.book.find(MAX)->wins);
+    w.run(1500);
+    assert(max.book.find(KAI)->claim.rev==2 && !max.book.find(KAI)->losses && !max.book.totalLosses() && agree(kai,max) && kai.session.synced());
+    // Nothing stands now, so there is nothing to take back: four rows again.
+    w.press(kai,Button::B);w.press(kai,Button::A);for(unsigned i=0;i<4;++i)w.press(kai,Button::B);
+    assert(!kai.session.pickNone() && kai.session.pickFinish()==Finish::Spin);
+    w.press(kai,Button::HoldB);w.press(kai,Button::HoldB);assert(kai.session.view()==View::None && kai.book.find(MAX)->claim.rev==2);
+    w.run(1000);w.press(max,Button::B);w.press(max,Button::A);w.press(max,Button::A);w.run(1500);
+    assert(max.book.find(KAI)->wins==1 && kai.book.find(MAX)->losses==1 && agree(kai,max));
+  }
+
+  // Names: only the rival's, and once a battle, so a stick that keeps
+  // changing its name cannot keep the record being saved.
+  {
+    Session s;Book book;s.begin(KAI);book.begin(ZOE,1,1,1,1);
+    s.launch(1000,400,6000,1,book);
+    LaunchFrame f;f.id=MAX;f.tag=2;f.age=350;f.rpm=6000;f.peer=KAI;f.peerTag=1;s.heard(4000,f,-43,book);assert(s.inBattle());
+    const uint32_t generation=book.generation();
+    NameFrame n;n.id=ZOE;snprintf(n.name,sizeof(n.name),"Other");s.heard(n,book);assert(book.generation()==generation);
+    for(unsigned i=0;i<50;++i){n.id=MAX;snprintf(n.name,sizeof(n.name),"Max%u",i);s.heard(n,book);}
+    assert(book.generation()==generation+1 && std::string(book.find(MAX)->name)=="Max0" && !book.find(ZOE)->name[0]);
+  }
+
+  // A stick that names this one, then another, over and over holds the radio
+  // no longer than the window and its short grace.
+  {
+    Session s;Book book;s.begin(KAI);s.launch(1000,400,6000,1,book);
+    LaunchFrame other;other.id=ZOE;other.tag=5;other.age=360;other.rpm=1;s.heard(4000,other,-43,book);
+    uint32_t now=4000;
+    for(;s.active() && !s.inBattle() && now<30000;now+=100) {
+      LaunchFrame f;f.id=MAX;f.tag=2;f.age=uint16_t((now-400)/10);f.rpm=6000;
+      if((now/100)%4){f.peer=KAI;f.peerTag=1;}
+      s.heard(now,f,-43,book);s.tick(now);
+    }
+    assert(!s.active() && now<=1000+Session::DETECT_MS+Session::CLOSING_MS+200);
   }
   std::cout<<"battle session ok\n";
 }

@@ -11,6 +11,8 @@ import zlib
 from pathlib import Path
 
 MODELS = ("Coulomb-Viscous", "Coulomb-Quadratic", "Riccati", "Power-Law Damping")
+# The forecasts an LLCA record can hold (EarlySpin::Source): 0.21.0 to 0.22.2, then 1.0.0.
+FORECASTS = {8: "Stamina predictor", 9: "Spin law"}
 MAX_POINTS = 3000
 HEADER = 608
 AUDIO_MAX_BYTES = 32 + 420 * 19 + 4
@@ -93,10 +95,14 @@ def decode_fit(blob):
     result["tail_rpm"], result["tail_slope_rpm_s"] = struct.unpack_from(
         "<2f", blob, offset
     )
-    estimate, = struct.unpack_from("<I", blob, offset + 8)
+    estimate, end_rpm = struct.unpack_from("<If", blob, offset + 8)
     if estimate > 1:
         raise ValueError("Invalid endpoint estimate marker")
+    if not 0 <= end_rpm <= 65535:
+        raise ValueError("Invalid end speed")
     result["endpoint_estimate"] = bool(estimate)
+    # The speed the curve ends at; before 1.0.0 every curve ran on to a standstill.
+    result["end_rpm"] = end_rpm
     return result
 
 
@@ -184,7 +190,7 @@ def decode(blob):
         or manual > (2 if endpoint_reason else 1)
         or not math.isfinite(rpm)
         or rpm <= 0
-        or (best not in (0, 8) if stamina else best > (7 if diagnostic else 5))
+        or (best not in (0, *FORECASTS) if stamina else best > (7 if diagnostic else 5))
         or kind > 2
         or used > count
     ):
@@ -260,7 +266,7 @@ def decode(blob):
         )
         offset += 26
     if shadow:
-        sources = {8: "Stamina predictor"} if stamina else {
+        sources = FORECASTS if stamina else {
             5: "Fixed Riccati",
             6: "Early mic estimate",
             7: "Population estimate",
@@ -355,8 +361,8 @@ def decode(blob):
         "latest_preview": {
             "at_ms": at,
             "raw_count": used,
-            "winner": "Stamina predictor"
-            if best == 8
+            "winner": FORECASTS[best]
+            if best in FORECASTS
             else "Population estimate"
             if best == 7
             else "Early mic estimate"
@@ -369,7 +375,7 @@ def decode(blob):
             "forecast": ("unavailable", "single", "range")[kind],
             "finish_s": [lo, hi] if kind else None,
             "candidate_finish_s": {}
-            if best in (6, 7, 8)
+            if best in (6, 7, *FORECASTS)
             else {"Fixed Riccati": stops[2]}
             if best == 5
             else {name: (value or None) for name, value in zip(MODELS, stops)},

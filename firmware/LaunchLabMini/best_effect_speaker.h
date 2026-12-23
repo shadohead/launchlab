@@ -8,6 +8,7 @@
 #include "es8311_power.h"
 #include "sound_sync.h"
 #include "music_stream.h"
+#include "training_cue.h"
 #include "freertos/semphr.h"
 
 // Plays personal-best sounds on the StickS3 speaker (ES8311 codec and amp).
@@ -122,6 +123,8 @@ public:
     return ready(s);
   }
   bool prepared(Appearance::Effect e)const{return ready(source(e));}
+  // Samples of the sound being rendered so far.
+  size_t rendering()const{return target_==SOUNDS?0:progress_;}
   bool muted=false;  // the mic holds the codec and its clock pins (mic_listener.h)
   // Powers the codec if it is off (under the IMU owner's gate).
   bool power() {
@@ -143,27 +146,45 @@ public:
       const uint8_t *file=nullptr;size_t bytes=0;
       if(level==Appearance::Sound::Off || !loaded_->readSong(unsigned(e),file,bytes) || !power())return false;
       M5.Speaker.setVolume(level==Appearance::Sound::High?HIGH_VOLUME:LOW_VOLUME);
-      outputUs_=SoundSync::outputUs(M5.Speaker.isPlaying());
+      outputUs_=aheadUs();
       if(!music_->start(file,bytes,uint32_t(skip),255,channel_))return false;
-      xTaskNotifyGive(musicTask_);playingIndex_=SOUNDS;++plays_;songStartMs_=uint32_t(esp_timer_get_time()/1000);return true;
+      sounding_=true;soundingAt_=uint32_t(esp_timer_get_time()/1000);xTaskNotifyGive(musicTask_);playingIndex_=SOUNDS;++plays_;songStartMs_=uint32_t(esp_timer_get_time()/1000);return true;
     }
     if(level==Appearance::Sound::Off || !ready(s) || skip>=s.samples || !power())return false;
     M5.Speaker.setVolume(level==Appearance::Sound::High?HIGH_VOLUME:LOW_VOLUME);
     const unsigned i=s.index;
-    outputUs_=SoundSync::outputUs(M5.Speaker.isPlaying());
+    outputUs_=aheadUs();
     if(!M5.Speaker.playRaw(buffers_[i]+skip,s.samples-skip,BestEffectSound::RATE,false,1,0,true))return false;
-    used_[i]=++clock_;playingIndex_=i;++plays_;return true;
+    sounding_=true;soundingAt_=uint32_t(esp_timer_get_time()/1000);used_[i]=++clock_;playingIndex_=i;++plays_;return true;
+  }
+  // Training's hit or miss sound (training_cue.h), on the effect sounds'
+  // channel, so a pull's start stops it as it does them. Each is rendered
+  // once and kept (6 KB of PSRAM). It never cuts off a sound that is playing.
+  bool cue(bool hit,Appearance::Sound level) {
+    static_assert(TrainingCue::RATE==BestEffectSound::RATE);
+    if(level==Appearance::Sound::Off || !configured_ || playing())return false;
+    int16_t *&buffer=cues_[hit];
+    if(!buffer) {
+      buffer=static_cast<int16_t *>(heap_caps_malloc(TrainingCue::samples(hit)*sizeof(int16_t),MALLOC_CAP_SPIRAM));
+      if(!buffer)return false;
+      TrainingCue::render(hit,buffer);
+    }
+    if(!power())return false;
+    M5.Speaker.setVolume(level==Appearance::Sound::High?HIGH_VOLUME:LOW_VOLUME);
+    if(!M5.Speaker.playRaw(buffer,TrainingCue::samples(hit),TrainingCue::RATE,false,1,0,true))return false;
+    sounding_=true;soundingAt_=uint32_t(esp_timer_get_time()/1000);playingIndex_=SOUNDS;++plays_;return true;
   }
   // The latency of the last play's first sample (SoundSync::outputUs), and
   // what the next would have now.
   uint32_t outputUs()const{return outputUs_;}
-  uint32_t nextOutputUs(){return SoundSync::outputUs(begun_ && M5.Speaker.isPlaying());}
+  uint32_t nextOutputUs()const{return aheadUs();}
   // Silence now: no bus traffic, safe during a measured pull.
-  void stop(){if(music_)music_->stop(channel_);if(begun_ && M5.Speaker.isPlaying()){M5.Speaker.stop();++stops_;}}
+  void stop(){sounding_=false;if(music_)music_->stop(channel_);if(begun_ && M5.Speaker.isPlaying()){M5.Speaker.stop();++stops_;}}
   // A pull begins: effect sounds stop at once, a song fades out within 20
   // ms (no bus traffic either way).
   void fadeOut() {
     if(music_ && music_->active())music_->fade(uint32_t(esp_timer_get_time()/1000));
+    else sounding_=false;
     if(begun_ && M5.Speaker.isPlaying(0)){M5.Speaker.stop(0);++stops_;}
   }
   // Whether the effect's sound is a song, streamed as it plays.
@@ -181,7 +202,10 @@ public:
   void feedSong(){if(music_)music_->feed(uint32_t(esp_timer_get_time()/1000),channel_);}
   void tick(bool measuring) {
     feedSong();
-    if(!begun_ || measuring || M5.Speaker.isPlaying() || streaming() || !imu_.lock())return;
+    const uint32_t now=uint32_t(esp_timer_get_time()/1000);
+    if(begun_ && (M5.Speaker.isPlaying() || streaming()))soundingAt_=now;
+    else if(uint32_t(now-soundingAt_)>=DRAIN_MS)sounding_=false;
+    if(!begun_ || measuring || playing() || !imu_.lock())return;
     powerDownLocked();imu_.unlock();
   }
   // Before sleep or power-off: silence and power down at once, so neither the
@@ -194,7 +218,10 @@ public:
     powerDownLocked();imu_.unlock();
   }
   bool powered()const{return begun_;}
-  bool playing()const{return begun_ && (M5.Speaker.isPlaying() || streaming());}
+  // A sound is being heard: M5's isPlaying() ends when the last samples are
+  // mixed, a whole DMA ring before they are heard, so a sound that ends by
+  // itself plays on for DRAIN_MS (33 of the 81 built-ins still sound there).
+  bool playing()const{return begun_ && (M5.Speaker.isPlaying() || streaming() || sounding_);}
   void status(Appearance::Sound level) {
     unsigned buffers=0;for(const auto *b:buffers_)buffers+=b!=nullptr;
     static char rendered[512],loaded[160];std::strcpy(rendered,"none");std::strcpy(loaded,"none");size_t used=0,usedLoaded=0;
@@ -217,6 +244,17 @@ public:
   static constexpr unsigned SOUNDS=Appearance::DRAWN+Appearance::LOADED;
 private:
   static constexpr uint8_t LOW_VOLUME=72,HIGH_VOLUME=160;
+  // The ring, and the buffer being mixed when isPlaying() ended.
+  static constexpr uint32_t DRAIN_MS=(SoundSync::outputUs(true)+SoundSync::outputUs(false))/1000+1;
+  // What a sound started now waits behind: the whole ring while another
+  // plays, what is left of it after one ended, else one buffer.
+  uint32_t aheadUs()const {
+    const uint32_t ring=SoundSync::outputUs(true),one=SoundSync::outputUs(false);
+    if(!begun_)return one;
+    if(M5.Speaker.isPlaying())return ring;
+    const uint32_t gone=(uint32_t(esp_timer_get_time()/1000)-soundingAt_)*1000;
+    return sounding_ && gone<ring-one?ring-gone:one;
+  }
   // The speaker off, under the IMU owner's gate: end() only switches the
   // amplifier off (M5Unified on StickS3), so the codec's own power-down.
   void powerDownLocked() {
@@ -225,7 +263,7 @@ private:
     M5.Speaker.end();
     if(!Es8311Power::down(M5.In_I2C))++codecFailures_;
     endUs_=std::max(endUs_,uint32_t(esp_timer_get_time()-started));
-    begun_=false;
+    begun_=sounding_=false;
   }
   // What an effect sounds like: a loaded effect's own sound (its slot's
   // buffer, keyed by its file), else the built-in it stands for.
@@ -263,11 +301,13 @@ private:
   Music *music_=nullptr;TaskHandle_t musicTask_=nullptr;MusicChannel channel_;
   // More sounds than a 64-bit mask holds since 0.18: one flag each.
   int16_t *buffers_[SOUNDS]={};bool rendered_[SOUNDS]={};uint32_t used_[SOUNDS]={},clock_=0,evictions_=0;unsigned playingIndex_=SOUNDS;
+  int16_t *cues_[2]={};  // Training's miss and hit
   // A loaded slot's rendered sound: its file's key and its length.
   uint32_t loadedKey_[Appearance::LOADED]={};size_t loadedSize_[Appearance::LOADED]={};
   BestEffectSound::Synth synth_{Appearance::Effect::Off,0};
   unsigned target_=SOUNDS;uint32_t targetKey_=0;size_t progress_=0;  // the sound being rendered and how far
   bool configured_=false,begun_=false;
+  bool sounding_=false;uint32_t soundingAt_=0;  // a sound started and not stopped, and when it was last being mixed
   uint32_t plays_=0,stops_=0,lockMisses_=0,renderUs_=0,maxSliceUs_=0,beginUs_=0,endUs_=0,outputUs_=0,codecFailures_=0,songStartMs_=0;
 };
 

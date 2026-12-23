@@ -24,10 +24,13 @@ class ReplayTests(unittest.TestCase):
             helper = build_helper(Path(tmp))
             dense = replay(run, 1000, helper)
             sparse = replay(run, 10000, helper)
-        self.assertAlmostEqual(dense[10000][1][0], 129.80848, places=4)
-        self.assertAlmostEqual(dense[11000][1][0], 41.78203, places=4)
-        self.assertAlmostEqual(sparse[30000][1][0], 43.61843, places=4)
-        self.assertEqual(sparse[30000][1], dense[30000][1])
+        # The earlier forecast answers from the launch and the sound alone.
+        self.assertAlmostEqual(dense[10000][2][0], 129.80848, places=4)
+        self.assertAlmostEqual(dense[11000][2][0], 41.78203, places=4)
+        self.assertAlmostEqual(sparse[30000][2][0], 43.61843, places=4)
+        self.assertEqual(sparse[30000][2], dense[30000][2])
+        # This firmware's shows none without readings.
+        self.assertEqual({state[1] for state in dense.values()}, {None})
 
     def test_compiled_replay_counts_only_original_locks(self):
         run = {
@@ -38,7 +41,7 @@ class ReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             helper = build_helper(Path(tmp))
             states = replay(run, 10000, helper)
-            self.assertAlmostEqual(states[10000][1][0], 136.0522358, places=4)
+            self.assertAlmostEqual(states[10000][2][0], 136.0522358, places=4)
             for recovered, confidence in ((0, 127), (1, 256)):
                 malformed = f"4300 1\n10000 1\n600 400 4000 {recovered} {confidence} 0\n"
                 self.assertNotEqual(subprocess.run([str(helper)], input=malformed, text=True,
@@ -56,11 +59,11 @@ class ReplayTests(unittest.TestCase):
             dense = replay(run, 1000, helper)
             sparse = replay(run, 10000, helper)
         for ms in sparse:
-            self.assertEqual(sparse[ms][1], dense[ms][1])
+            self.assertEqual(sparse[ms][1:], dense[ms][1:])
         # Reference values from the offline candidate before, at, and after full blend weight.
-        self.assertAlmostEqual(dense[10000][1][0], 168.5415, places=3)
-        self.assertAlmostEqual(dense[15000][1][0], 170.8457, places=3)
-        self.assertAlmostEqual(sparse[30000][1][0], 153.0722, places=3)
+        self.assertAlmostEqual(dense[10000][2][0], 168.5415, places=3)
+        self.assertAlmostEqual(dense[15000][2][0], 170.8457, places=3)
+        self.assertAlmostEqual(sparse[30000][2][0], 153.0722, places=3)
 
     def test_recovery_provenance_reaches_both_helpers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,7 +83,7 @@ class ReplayTests(unittest.TestCase):
             run = load_runs(folder)[0][0]
             self.assertEqual(run["recovered"], {600, 800})
             self.assertEqual(run["pitch_confidence"], {800: 127})
-            with patch("replay_calibration.subprocess.check_output", return_value="10000 3 .8 3800 -500 -1 -1") as call:
+            with patch("replay_calibration.subprocess.check_output", return_value="10000 3 .8 3800 -500 -1 -1 -1") as call:
                 replay(run, 10000, Path("helper"))
                 self.assertIn("600 400 4000 0 0 0\n1000 800 3800 1 127 0\n1200 600 3900 1 0 0", call.call_args.kwargs["input"])
             with patch("replay_calibration.subprocess.check_output", return_value="0 1 1 1 1 3") as call:
@@ -127,7 +130,7 @@ class ReplayTests(unittest.TestCase):
                 "name": name,
                 "order": order,
                 "stop": stop,
-                "states": {ms: (feature, None) for ms in ticks},
+                "states": {ms: (feature, None, None) for ms in ticks},
             }
 
         runs = [
@@ -139,7 +142,7 @@ class ReplayTests(unittest.TestCase):
         ]
         rows = evaluate(runs)
         for r in rows:
-            if r["archive"] == "test" and r["method"] != "firmware":
+            if r["archive"] == "test" and r["method"] in ("survivor median", "similar launches"):
                 self.assertEqual(r["low_s"], 47.5 if r["elapsed_s"] == 10 else 80)
         self.assertEqual(empirical([], 10000, feature), (None, None))
 

@@ -116,10 +116,11 @@ def load_runs(folder):
 def build_helper(folder, historical=False):
     source = Path(__file__).with_name("compare_decay_models.cpp" if historical else "replay_calibration.cpp")
     include = ROOT / "firmware" / "LaunchLabMini"
+    earlier = ROOT / "firmware/tools/spin_forecast/rc5"  # The forecast of 0.21.0 to 0.22.2.
     exe = folder / ("replay.exe" if os.name == "nt" else "replay")
     if os.name == "nt" and (shutil.which("cl") or not shutil.which("c++")):
         commands = []
-        env = dict(os.environ, REPLAY_SRC=str(source), REPLAY_INCLUDE=str(include))
+        env = dict(os.environ, REPLAY_SRC=str(source), REPLAY_INCLUDE=str(include), REPLAY_EARLIER=str(earlier))
         if not shutil.which("cl"):
             locator = (
                 Path(os.environ["ProgramFiles(x86)"])
@@ -145,7 +146,7 @@ def build_helper(folder, historical=False):
             env["REPLAY_VCVARS"] = str(Path(dest) / "VC/Auxiliary/Build/vcvars64.bat")
             commands.append('call "%REPLAY_VCVARS%" >nul || exit /b 1')
         commands.append(
-            'cl /nologo /EHsc /O2 /std:c++17 /I"%REPLAY_INCLUDE%" "%REPLAY_SRC%" /Fe:replay.exe'
+            'cl /nologo /EHsc /O2 /std:c++17 /I"%REPLAY_INCLUDE%" /I"%REPLAY_EARLIER%" "%REPLAY_SRC%" /Fe:replay.exe'
         )
         (folder / "compile.cmd").write_text("@echo off\n" + "\n".join(commands))
         subprocess.run(
@@ -159,6 +160,8 @@ def build_helper(folder, historical=False):
                 "-std=c++17",
                 "-I",
                 str(include),
+                "-I",
+                str(earlier),
                 str(source),
                 "-o",
                 str(exe),
@@ -190,11 +193,12 @@ def replay(run, step, helper):
     output = subprocess.check_output([str(helper)], input="\n".join(lines), text=True)
     states = {}
     for line in output.splitlines():
-        ms, count, last, rpm, rate, low, high = map(float, line.split())
+        ms, count, last, rpm, rate, low, high, previous = map(float, line.split())
         silence = max(0, ms / 1000 - last) if count else math.nan
         states[int(ms)] = (
             (run["launch"], rpm, rate, silence),
             (low, high) if low >= 0 else None,
+            (previous, previous) if previous >= 0 else None,
         )
     return states
 
@@ -233,10 +237,11 @@ def evaluate(runs):
     rows = []
     for run in runs:
         history = [r for r in runs if r["order"] < run["order"]]
-        for ms, (feature, firmware) in run["states"].items():
+        for ms, (feature, firmware, previous) in run["states"].items():
             baseline, similar = empirical(history, ms, feature)
             estimates = [
                 ("firmware", firmware),
+                ("0.21-0.22 forecast", previous),
                 ("survivor median", None if baseline is None else (baseline, baseline)),
                 ("similar launches", None if similar is None else (similar, similar)),
             ]
@@ -340,7 +345,7 @@ def main():
     print(
         "Errors use the midpoint of a range. Counts are checkpoints, not independent launches."
     )
-    for method in ("firmware", "survivor median", "similar launches"):
+    for method in ("firmware", "0.21-0.22 forecast", "survivor median", "similar launches"):
         subset = [r for r in rows if r["method"] == method]
         summarize(subset, method)
         for silence in ("no RPM", "<5s", "5-20s", "20s+"):
@@ -348,7 +353,7 @@ def main():
             if group:
                 summarize(group, f"  paired / {silence}")
     if not any(r["paired"] for r in rows):
-        print("No shared checkpoints for a three-way accuracy comparison yet.")
+        print("No shared checkpoints for an accuracy comparison of every method yet.")
     if args.csv:
         with args.csv.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(

@@ -100,7 +100,11 @@ public:
   // Draws nothing once elapsed reaches Appearance::duration(effect). Every
   // pixel not of the theme's `background` color is UI ink.
   void draw(const Surface &s,Appearance::Effect effect,uint32_t elapsed,uint16_t accent){draw(s,effect,elapsed,accent,Anchor());}
-  void draw(const Surface &s,Appearance::Effect effect,uint32_t elapsed,uint16_t accent,const Anchor &anchor,uint16_t background=0) {
+  void draw(const Surface &s,Appearance::Effect effect,uint32_t elapsed,uint16_t accent,const Anchor &anchor,uint16_t background=0)
+#ifdef BEST_EFFECT_DRAW_LINKED  // host tests only: they link one compiled copy (firmware/tests/effect_renderer.cpp)
+  ;
+#else
+  {
     plots_=probes_=scans_=fills_=spans_=touches_=roots_=0;bg_=store(background);
 #ifdef BEST_EFFECT_PROFILE
     for(auto &s:stage)s=0;
@@ -150,6 +154,7 @@ public:
       }
     }
   }
+#endif
   // The device cost of the primitives a frame is built from, for HIL
   // `!effectbench`: the cycles `clock` (the cycle counter) reads over `n`
   // calls of each. BENCH_LOOP is the bare loop every other one includes. The

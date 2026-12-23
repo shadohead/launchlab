@@ -5,9 +5,9 @@
 using namespace AudioMetadataStore;
 struct Flash {
   std::vector<uint8_t> bytes=std::vector<uint8_t>(FlashLayout::PARTITION_BYTES,0xff);
-  unsigned writes=0,failAt=0,reads=0;bool afterWrite=false;
+  unsigned writes=0,failAt=0,reads=0,sectors=0;bool afterWrite=false;
   bool read(unsigned at,void *out,size_t n){++reads;assert(at+n<=bytes.size());std::memcpy(out,bytes.data()+at,n);return true;}
-  bool erase(unsigned at,size_t n){assert(at%4096==0 && n%4096==0);std::fill_n(bytes.data()+at,n,0xff);return true;}
+  bool erase(unsigned at,size_t n){assert(at%4096==0 && n%4096==0);sectors+=n/4096;std::fill_n(bytes.data()+at,n,0xff);return true;}
   bool write(unsigned at,const void *in,size_t n){
     bool fail=++writes==failAt;if(fail && !afterWrite)return false;
     auto p=static_cast<const uint8_t*>(in);
@@ -61,6 +61,21 @@ int main(){
   f.failAt=0;assert(save(f,41,123,data.data(),n));
   assert(scan(f,index));f.bytes[index.entries[index.count-1].offset+HEADER+100]^=1;
   assert(!read(f,41,123,out.data(),used));
+  // Only the sectors a recording needs are erased (each stops sampling for
+  // 14-30 ms): one up to a minute and a half, two for a full session, and a
+  // long one may follow a short one in the same slot.
+  {
+    Flash g;g.seed(false);Index i;assert(scan(g,i,true));
+    std::vector<uint8_t> minute(AudioMetadata::MAX_BYTES);
+    const auto shortBytes=AudioMetadata::pack(minute.data(),nullptr,60000,0,0,true);
+    g.sectors=0;assert(save(g,1,5,minute.data(),shortBytes));
+    if(g.sectors!=1)std::fprintf(stderr,"a 60 s recording's %zu bytes erased %u sectors\n",shortBytes,g.sectors);
+    assert(g.sectors==1);
+    g.sectors=0;assert(save(g,2,5,data.data(),n) && g.sectors==2);
+    for(unsigned k=3;k<=70;++k)assert(k%2?save(g,k,5,minute.data(),shortBytes):save(g,k,5,data.data(),n));
+    assert(scan(g,i) && i.count==33);
+    for(unsigned k=39;k<=70;++k)assert(read(g,k,5,out.data(),used) && used==(k%2?shortBytes:n));
+  }
   // Refuse an overlapping non-WAV region without touching any flash.
   Flash occupied;occupied.seed(false);auto table=FlashLayout::historyLayout(5);
   table.regions[table.count++]={7,0,BASE,OLD_WAV_BYTES};FlashLayout::Superblock::Image image;table.encode(image);

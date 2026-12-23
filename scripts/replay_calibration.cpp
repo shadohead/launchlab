@@ -1,7 +1,10 @@
 // Host-side adapter for replaying a live Analysis snapshot. Input contains only
 // the launch RPM, observation times and RPMs, and the requested clock ticks.
+// Each tick prints the forecast this firmware would show (its range, or -1 -1
+// when it shows none) and, last, the one 0.21.0 to 0.22.2 showed.
 #include "fixed_riccati.h"
 #include "early_spin.h"
+#include "spin_forecast.h"
 #include "stamina_finish.h"
 #include "audio_finish.h"
 #include <vector>
@@ -41,7 +44,9 @@ int main() {
     const auto &s = session.samples[j];
     return StaminaFinish::Observation{s.ms, s.rpm, s.recovered, s.rejected};
   };
-  double finish = NAN;
+  double previous = NAN;
+  SpinForecast::Follower heard(session.launcherRpm);
+  SpinForecast::Finish finish;
   Decay::Results pending;
   Decay::Curve pendingCurve;
   unsigned fittedCount = 0, lastFitMs = 0, readyAt = 0, cursor = 0, nextMs = 100;
@@ -84,10 +89,15 @@ int main() {
       // The Stick updates its forecast each second, even between reported checkpoints.
       if (nextMs >= EarlySpin::FIRST_MS && nextMs % 1000 == 0) {
         const StaminaFinish::LiveFit input{nextMs, session.launcherRpm, fits.support.original, fits.support.accepted};
-        finish = StaminaFinish::predict(input, published, session.count, get, scratch, early);
+        previous = StaminaFinish::predict(input, published, session.count, get, scratch, early);
         if (!audio.empty())
-          finish = audioPredictor.predict(nextMs, session.launcherRpm, finish, session.count, get,
+          previous = audioPredictor.predict(nextMs, session.launcherRpm, previous, session.count, get,
               [&](unsigned i) { return i < audio.size() ? audio[i].data() : nullptr; }, scratch.clock);
+        heard.follow(cursor, [&](unsigned j) {
+          const auto &s = arrivals[j].sample;
+          return SpinForecast::Reading{s.ms, s.recovered || s.rejected ? 0.f : s.rpm};
+        });
+        finish = heard.line().finish();
       }
     }
     session.stopMs = ms;
@@ -109,7 +119,8 @@ int main() {
                      : NAN;
     std::cout << ms << ' ' << work.count << ' ' << lastTime << ' '
               << (work.count ? 1000 * end.x : NAN) << ' ' << rate << ' '
-              << (std::isfinite(finish) ? finish : -1) << ' '
-              << (std::isfinite(finish) ? finish : -1) << '\n';
+              << (std::isfinite(finish.lo) ? finish.lo : -1) << ' '
+              << (std::isfinite(finish.hi) ? finish.hi : -1) << ' '
+              << (std::isfinite(previous) ? previous : -1) << '\n';
   }
 }

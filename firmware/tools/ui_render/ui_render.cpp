@@ -4,7 +4,7 @@
 // directory it also writes each frame as a PPM.
 //
 //   ui_render [--out DIR] [--custom HEX16x8 NAME] [--celebrations] [--legibility] [--settled] [--costs FILE]
-//             [--bench-hashes STEP_MS]
+//             [--bench-hashes STEP_MS] [--text]
 //   ui_render --fx FILE.fx...
 //   ui_render --fx-sound FILE.fx...
 //
@@ -42,6 +42,11 @@
 // --training renders Training's pages, in both flips.
 // --analysis renders the Analysis page's screens.
 //
+// Pages are drawn with the device's own text path (canvas_text.h). --text
+// holds that path to the library's: every glyph of every font a page uses,
+// inside the canvas, cut by each edge and by a clip, plain and scaled, with
+// and without a background, and prints how many draws differ.
+//
 // tests/check_ui_render.py compares the hashes with fixtures/ui_render.txt,
 // so any change to how a built-in theme draws is caught.
 #include <M5GFX.h>
@@ -53,6 +58,53 @@
 #include <string>
 #include <vector>
 #include "fx_preview.h"
+#include "canvas_text.h"
+
+// Text drawn by canvas_text.h against the library's, on two canvases that
+// start from the same pattern.
+static int checkText() {
+  constexpr int W=UiCatalog::WIDTH,H=UiCatalog::HEIGHT;
+  lgfx::LGFX_Sprite library,here;
+  for(auto *g:{&library,&here}){g->setColorDepth(16);if(!g->createSprite(W,H))return 1;}
+  CanvasText::begin(here); // the library draws on every other canvas
+  auto *a=static_cast<uint16_t *>(library.getBuffer()),*b=static_cast<uint16_t *>(here.getBuffer());
+  unsigned draws=0,differ=0,direct=0;
+  auto compare=[&](auto draw) {
+    for(int i=0;i<W*H;++i)a[i]=b[i]=uint16_t(i*40503u);
+    const auto wa=draw(library),wb=draw(here);
+    ++draws;differ+=wa!=wb || std::memcmp(a,b,size_t(W)*H*2)!=0;
+  };
+  for(const int font:{0,1,2,4,6})for(const bool fill:{true,false}) {
+    for(auto *g:{&library,&here}){if(fill)g->setTextColor(0x07ff,0x0006);else g->setTextColor(0xf81f);}
+    for(unsigned c=0;c<0x300;++c)compare([&](auto &g){return g.drawChar(uint16_t(c),40,100,uint8_t(font));});
+    {
+      lgfx::TextStyle style=here.getTextStyle();CanvasText::Pen pen;
+      direct+=CanvasText::pen(pen,&here,40,100,14,26,&style);
+      style.size_x=2;if(CanvasText::pen(pen,&here,40,100,14,26,&style))++differ;
+      style.size_x=1;
+      for(const auto &at:{std::pair<int,int>{-1,0},{0,-1},{W-13,0},{0,H-25}})if(CanvasText::pen(pen,&here,at.first,at.second,14,26,&style))++differ;
+      if(CanvasText::pen(pen,&library,40,100,14,26,&style))++differ;
+    }
+    for(const char c:{'8','W','.',' '})for(int x=-30;x<W+4;++x)for(const int y:{-30,-9,-1,0,H-26,H-16,H-8,H-3,H})
+      compare([&](auto &g){return g.drawChar(uint16_t(c),x,y,uint8_t(font));});
+    for(auto *g:{&library,&here})g->setClipRect(50,60,40,40);
+    for(int x=20;x<100;++x)for(int y=30;y<110;y+=3)compare([&](auto &g){return g.drawChar(uint16_t('8'),x,y,uint8_t(font));});
+    for(auto *g:{&library,&here})g->clearClipRect();
+    for(const float size:{2.0f,1.5f}) {
+      for(auto *g:{&library,&here})g->setTextSize(size);
+      for(unsigned c=0x20;c<0x80;++c)compare([&](auto &g){return g.drawChar(uint16_t(c),30,90,uint8_t(font));});
+      for(auto *g:{&library,&here})g->setTextSize(1);
+    }
+    for(const auto datum:{top_left,top_center,top_right,middle_center,bottom_right})
+      for(const char *text:{"6500 RPM","New personal best","Tilt 12\xC2\xB0","+3.5%","a name far too wide for this small screen",""}) {
+        for(auto *g:{&library,&here})g->setTextDatum(datum);
+        compare([&](auto &g){return g.drawString(text,W/2,90,uint8_t(font));});
+      }
+    for(auto *g:{&library,&here})g->setTextDatum(top_left);
+  }
+  std::printf("text draws=%u direct=%u differ=%u\n",draws,direct,differ);
+  return differ!=0 || direct!=10;
+}
 
 static uint64_t fnv64(const uint8_t *p,size_t n){uint64_t h=0xcbf29ce484222325ull;while(n--){h^=*p++;h*=1099511628211ull;}return h;}
 
@@ -72,11 +124,12 @@ int main(int argc,char **argv) {
     else if(arg=="--analysis")analysis=true;
     else if(arg=="--legibility")legibility=true;
     else if(arg=="--settled")settled=true;
+    else if(arg=="--text")return checkText();
     else if(arg=="--costs" && i+1<argc)costs=argv[++i];
     else if(arg=="--bench-hashes" && i+1<argc)benchStep=unsigned(std::max(20,std::atoi(argv[++i])));
     else if(arg=="--fx" && i+1<argc)effects.assign(argv+i+1,argv+argc),i=argc;
     else if(arg=="--fx-sound" && i+1<argc)sounds.assign(argv+i+1,argv+argc),i=argc;
-    else {std::fprintf(stderr,"usage: ui_render [--out DIR] [--custom ROLES_HEX NAME] [--celebrations] [--legibility] [--settled] [--costs FILE] [--bench-hashes STEP_MS] | --fx FILE.fx... | --fx-sound FILE.fx...\n");return 2;}
+    else {std::fprintf(stderr,"usage: ui_render [--out DIR] [--custom ROLES_HEX NAME] [--celebrations] [--legibility] [--settled] [--costs FILE] [--bench-hashes STEP_MS] [--text] | --fx FILE.fx... | --fx-sound FILE.fx...\n");return 2;}
   }
   // --fx-sound: each effect's own sound as the device renders it
   // (FxPreview::sound): its sample count and the hash of its samples, or none.
@@ -92,6 +145,7 @@ int main(int argc,char **argv) {
   if(!sounds.empty())return 0;
   lgfx::LGFX_Sprite canvas;canvas.setColorDepth(16);
   if(!canvas.createSprite(UiCatalog::WIDTH,UiCatalog::HEIGHT)){std::fprintf(stderr,"no canvas\n");return 1;}
+  CanvasText::begin(canvas);
   auto write=[&](const std::string &name) {
     const auto *pixels=static_cast<const uint8_t *>(canvas.getBuffer());
     const size_t bytes=size_t(UiCatalog::WIDTH)*UiCatalog::HEIGHT*2;

@@ -9,75 +9,97 @@ int main() {
   assert(s.tapB()==Effect::AnalysisStop && s.holdA()==Effect::None && s.page==Page::Analysis);
   assert(s.holdB()==Effect::None && s.page==Page::Main);
   s.tapB();assert(s.page==Page::Menu && s.menu==0 && !s.autoRecap());
-  s.tapA();assert(s.page==Page::HistoryMenu);
-  for(unsigned view=0;view<3;++view) {
-    s.history=view;s.tapA();assert(s.page==Page::History && s.tapB()==Effect::Older);
-    s.holdB();assert(s.page==Page::HistoryMenu && s.history==view);
+  // History opens the launches at once (1.0.0; a list of its views came
+  // first): A steps through the views, B goes back in time, hold B leaves.
+  s.menu=HISTORY_ROW;assert(s.tapA()==Effect::None && s.page==Page::History && s.history==0);
+  for(unsigned view=0;view<HISTORY_VIEWS;++view) {
+    assert(s.history==view && s.tapB()==Effect::Older && s.holdA()==Effect::None && s.history==view);
+    assert(s.tapA()==Effect::HistoryView && s.page==Page::History);
   }
-  s.history=3;s.tapA();assert(s.page==Page::Menu);
-  s.menu=NEW_SESSION_ROW;s.tapA();assert(s.page==Page::NewSession && !s.startSession);
-  assert(s.tapA()==Effect::None && s.page==Page::Menu);
-  s.tapA();s.tapB();assert(s.tapA()==Effect::NewSession && s.page==Page::Menu);
-  // The Menu's order (0.20.9, Battles and Training added since): a session's
-  // rows, the tools (Training first), the device, Back, and B walks them top to bottom.
-  static_assert(HISTORY_ROW==0 && NEW_SESSION_ROW==1 && TOURNAMENT_ROW==2 && BATTLES_ROW==3 && TRAINING_ROW==4 && WEAR_ROW==5 && ANALYSIS_ROW==6 &&
-                BATTERY_ROW==7 && BLUETOOTH_ROW==8 && SETTINGS_ROW==9 && BACK_ROW==10 && MENU_COUNT==11);
-  static_assert(MENU_GROUPS==((1u<<TRAINING_ROW)|(1u<<BATTERY_ROW)|(1u<<BACK_ROW)));
+  assert(s.history==0);s.tapA();
+  assert(s.holdB()==Effect::None && s.page==Page::Menu && s.menu==HISTORY_ROW);
+  s.tapA();assert(s.history==0);s.holdB();
+  // New session starts at one press and lands on Main, where "New session
+  // ready" shows. Before 1.0.0 it asked first, then returned to the Menu.
+  s.menu=NEW_SESSION_ROW;assert(s.tapA()==Effect::NewSession && s.page==Page::Main);
+  s.page=Page::Menu;
+  // The Menu's order (1.0.0), and B walks it top to bottom. Presses from Main,
+  // the opening B included: Training 2, the launches 3, New session 4, Settings 5.
+  static_assert(TRAINING_ROW==0 && HISTORY_ROW==1 && NEW_SESSION_ROW==2 && SETTINGS_ROW==3 && BATTLES_ROW==4 && TOURNAMENT_ROW==5 &&
+                ANALYSIS_ROW==6 && WEAR_ROW==7 && BACK_ROW==8 && MENU_COUNT==9);
+  static_assert(MENU_GROUPS==((1u<<BATTLES_ROW)|(1u<<BACK_ROW)));
   {State m;m.page=Page::Menu;for(unsigned row=0;row<MENU_COUNT;++row){assert(m.menu==row);m.tapB();}assert(m.menu==0);}
-  s.menu=BATTERY_ROW;s.tapA();assert(s.page==Page::Battery);s.tapA();assert(s.page==Page::Menu && s.menu==BATTERY_ROW);
+  auto presses=[](State &m,uint8_t row){unsigned n=1;m.tapB();while(m.menu!=row){m.tapB();++n;}m.tapA();return n+1;};
+  {State m;assert(presses(m,TRAINING_ROW)==2 && m.page==Page::Training);}
+  {State m;assert(presses(m,HISTORY_ROW)==3 && m.page==Page::History);}
+  {State m;assert(presses(m,NEW_SESSION_ROW)==4 && m.page==Page::Main);}
+  // A new unit's Settings open on Brightness, with Sound under it.
+  {State m;assert(presses(m,SETTINGS_ROW)==5 && m.page==Page::Settings && m.setting==unsigned(Setting::Brightness));
+   m.tapB();assert(m.setting==unsigned(Setting::Sound) && m.tapA()==Effect::BeginEdit);}
   s.menu=SETTINGS_ROW;s.tapA();assert(s.page==Page::Settings);
   // Every row but Wipe all and About has an editor, Battery icon (0.20.8) too.
   assert(!editable(unsigned(Setting::WipeAll)) && !editable(unsigned(Setting::About)) && editable(unsigned(Setting::BatteryIcon)));
   assert(!editable(SETTING_COUNT));
   // The corner battery shows on the Menu, Battles and Settings pages only, not Main (owner, 2026-11-05).
-  for(unsigned page=0;page<=unsigned(Page::Drill);++page) {
+  for(unsigned page=0;page<=unsigned(Page::Targets);++page) {
     const Page p=Page(page);
-    const bool menus=p==Page::Menu || p==Page::HistoryMenu || p==Page::Settings || p==Page::Edit || p==Page::About || p==Page::Battles ||
-      p==Page::Training || p==Page::Drills;
+    const bool menus=p==Page::Menu || p==Page::Settings || p==Page::Edit || p==Page::Battles ||
+      p==Page::Drills || p==Page::Targets;
     assert(showsCornerBattery(p)==menus);
   }
   assert(!showsCornerBattery(Page::Main) && !showsCornerBattery(Page::History) && !showsCornerBattery(Page::Battery));
   // Main shows it while the unit charges, and only Main adds that (owner, 2026-11-11).
-  for(unsigned page=0;page<=unsigned(Page::Drill);++page)assert(showsChargingBattery(Page(page))==(Page(page)==Page::Main));
+  for(unsigned page=0;page<=unsigned(Page::Targets);++page)assert(showsChargingBattery(Page(page))==(Page(page)==Page::Main));
+  // Main shows it while charging, and from 10% down on battery (1.0.0).
+  assert(mainShowsBattery(true,80) && mainShowsBattery(false,10) && mainShowsBattery(false,0) && !mainShowsBattery(false,11) && !mainShowsBattery(false,-1));
   for(unsigned row=0;row<SETTING_COUNT;++row) {
-    if(!editable(row))continue;
+    // Bluetooth's row opens its page; HIL alone reaches its editor.
+    if(!editable(row) || row==unsigned(Setting::Bluetooth))continue;
     s.setting=row;assert(s.tapA()==Effect::BeginEdit && s.page==Page::Edit);
     assert(s.tapA()==Effect::Apply && s.page==Page::Edit); // Backend must confirm success.
-    assert(s.holdA()==Effect::None);assert(s.holdB()==Effect::CancelEdit && s.page==Page::Settings);
+    assert(s.holdB()==Effect::CancelEdit && s.page==Page::Settings);
   }
   s.page=Page::Settings;s.setting=unsigned(Setting::WipeAll);
   assert(s.tapA()==Effect::BeginWipe && s.page==Page::Wipe);
   assert(s.tapA()==Effect::ConfirmWipe && s.holdA()==Effect::None);
   assert(s.tapB()==Effect::CancelWipe && s.holdB()==Effect::CancelWipe);
   s.page=Page::Settings; // The sketch consumes CancelWipe before navigating.
-  // Min RPM (0.21.0) follows RPM method, where Brightness was; Brightness
-  // opens the appearance page and Flip display follows Mounting on the last.
-  // Battery icon (0.20.8) follows them. About (0.20.8): after Wipe all and
-  // before Back, it opens a page that edits nothing; A or hold B returns to its
-  // row, B does nothing there.
-  assert(nextRow(unsigned(Setting::Rpm))==unsigned(Setting::MinRpm) && nextRow(unsigned(Setting::MinRpm))==unsigned(Setting::Sensor));
-  assert(position(unsigned(Setting::MinRpm))==3 && position(unsigned(Setting::Brightness))==PAGE_ROWS && position(unsigned(Setting::Mount))==LAST_PAGE);
-  assert(nextRow(unsigned(Setting::Mount))==unsigned(Setting::Flip) && nextRow(unsigned(Setting::Flip))==unsigned(Setting::BatteryIcon));
-  assert(nextRow(unsigned(Setting::BatteryIcon))==unsigned(Setting::WipeAll));
-  assert(nextRow(unsigned(Setting::WipeAll))==unsigned(Setting::About) && nextRow(unsigned(Setting::About))==SETTING_COUNT);
-  assert(nextRow(SETTING_COUNT)==unsigned(Setting::Sleep) && position(unsigned(Setting::BatteryIcon))==12);
-  assert(position(unsigned(Setting::WipeAll))==13 && position(unsigned(Setting::About))==14 && position(SETTING_COUNT)==ROWS);
+  // Settings (1.0.0): three full pages by use. B walks every row once; hold A
+  // turns the page, to its first row, from any row of the page before.
+  {
+    static_assert(SETTINGS_PAGES==3 && PAGE_ROWS==6);
+    const Setting firsts[]={Setting::Brightness,Setting::Sleep,Setting::Sensor};
+    unsigned row=unsigned(ORDER[0]),seen=0,mask=0;
+    do{assert(position(row)==seen);mask|=1u<<row;row=nextRow(row);++seen;}while(row!=unsigned(ORDER[0]) && seen<40);
+    assert(seen==ROWS+1 && mask==(1u<<(SETTING_COUNT+1))-1);
+    State p;p.page=Page::Settings;
+    for(unsigned at=0;at<=ROWS;++at) {
+      p.setting=uint8_t(rowAt(at));
+      assert(p.holdA()==Effect::None && p.page==Page::Settings && p.setting==unsigned(firsts[(at/PAGE_ROWS+1)%3]));
+    }
+    assert(position(SETTING_COUNT)==ROWS && nextRow(SETTING_COUNT)==unsigned(Setting::Brightness));
+    assert(position(unsigned(Setting::WipeAll))==ROWS-1);
+  }
+  // The Device row (Setting::About) opens the Device page, which edits
+  // nothing: A or hold B returns to its row, B does nothing there.
   s.setting=unsigned(Setting::About);
-  assert(s.tapA()==Effect::None && s.page==Page::About && !s.autoRecap());
-  assert(s.tapB()==Effect::None && s.holdA()==Effect::None && s.page==Page::About);
+  assert(s.tapA()==Effect::None && s.page==Page::Battery && !s.autoRecap());
+  assert(s.tapB()==Effect::None && s.holdA()==Effect::None && s.page==Page::Battery);
   assert(s.tapA()==Effect::None && s.page==Page::Settings && s.setting==unsigned(Setting::About));
   s.tapA();assert(s.holdB()==Effect::None && s.page==Page::Settings && s.setting==unsigned(Setting::About));
   s.setting=SETTING_COUNT;s.tapA();assert(s.page==Page::Menu);
   s.menu=WEAR_ROW;s.tapA();assert(s.page==Page::WearCheck && !s.autoRecap() && s.wear.totalAccepted()==0);
   assert(s.wear.observePull(1,true,3250,WearCheck::Tilt(true,1.0f,0.0f,0.0f))==WearCheck::Outcome::Accepted && s.wear.totalAccepted()==1);
   assert(s.tapB()==Effect::None && s.page==Page::WearCheck && s.wear.totalAccepted()==1);
-  assert(s.tapA()==Effect::None && s.page==Page::WearCheck && s.wear.totalAccepted()==0);
+  // A takes back the last pull, not the whole check (test_wear_check.cpp).
+  assert(s.wear.observePull(2,true,3260,WearCheck::Tilt(true,1.0f,0.0f,0.0f))==WearCheck::Outcome::Accepted && s.wear.totalAccepted()==2);
+  assert(s.tapA()==Effect::None && s.page==Page::WearCheck && s.wear.totalAccepted()==1);
   assert(s.holdB()==Effect::None && s.page==Page::Menu && s.menu==WEAR_ROW);
   s.menu=BACK_ROW;s.tapA();assert(s.page==Page::Main);s.page=Page::Menu;s.menu=WEAR_ROW;
   s.holdB();assert(s.page==Page::Main);
   assert(s.holdA(true)==Effect::None && s.page==Page::Main);
   assert(s.holdA()==Effect::Tournament && s.page==Page::Tournament && !s.autoRecap());
-  assert(s.tapA()==Effect::None && s.holdB()==Effect::None && s.page==Page::Tournament);
+  assert(s.tapA()==Effect::TournamentHint && s.holdB()==Effect::None && s.page==Page::Tournament);
   assert(s.tapB()==Effect::Tournament && s.page==Page::Tournament);
   assert(s.holdA()==Effect::Tournament && s.page==Page::Main);
   // Best effect cycles Random, the offered effects (the default set: the 16
@@ -86,9 +108,16 @@ int main() {
     if(!editable(row))continue;
     const bool minRpm=row==unsigned(Setting::MinRpm);
     s.page=Page::Edit;s.setting=row;s.draft=row==0?3:row==2?40:minRpm?MinRpm::DEFAULT_STEPS:0;
-    const unsigned original=s.draft,cycle=row==0 || row==2?10:row==5?Appearance::THEMES:row==6?EffectSet::count(s.offeredEffects)+2:row==7 || row==8?3:
+    const unsigned original=s.draft,cycle=row==0 || row==2?10:row==5?Appearance::THEMES:row==6?EffectSet::count(s.offeredEffects)+2:row==7 || row==8 || row==unsigned(Setting::Compass)?3:
       minRpm?MinRpm::MAX_STEPS-MinRpm::MIN_STEPS+1:2;
     for(unsigned i=0;i<cycle;++i)assert(s.tapB()==Effect::Preview);
+    assert(s.draft==original);
+    // Hold A is the exact reverse of B, from every value, all the way round.
+    for(unsigned i=0;i<cycle;++i) {
+      const uint8_t at=s.draft;s.tapB();
+      assert(s.holdA()==Effect::Preview && s.page==Page::Edit && s.draft==at);
+      s.holdA();
+    }
     assert(s.draft==original);
   }
   // Every theme is reachable exactly once from every saved starting choice.
@@ -98,36 +127,58 @@ int main() {
     for(unsigned i=0;i<Appearance::THEMES;++i){visited|=1u<<s.draft;assert(s.tapB()==Effect::Preview);}
     assert(s.draft==start && visited==(1u<<Appearance::THEMES)-1);
   }
+  // A custom theme is stepped back over too, and a removed one stays put.
+  s.setting=unsigned(Setting::Theme);s.customThemes=0b101;s.draft=0;
+  s.holdA();assert(s.draft==Appearance::THEMES+2);s.holdA();assert(s.draft==Appearance::THEMES);s.holdA();assert(s.draft==Appearance::THEMES-1);
+  s.draft=Appearance::THEMES+1;s.holdA();assert(s.draft==Appearance::THEMES+1);
+  s.customThemes=0;
   // Hold/release must never execute both actions, including a synthetic
   // library release click and a new short press immediately afterwards.
-  Gesture gesture;assert(!gesture.click(true,false,false));
-  assert(gesture.click(false,false,true));
-  assert(!gesture.click(true,false,false));assert(!gesture.click(false,true,false));
-  assert(!gesture.click(false,false,true));assert(!gesture.click(true,false,false));
-  assert(gesture.click(false,false,true));
-  for(unsigned page=0;page<=unsigned(Page::Drill);++page)
+  {
+    Gesture hold;hold.press(7);assert(!hold.hold(false) && !hold.click(false));
+    assert(!hold.showsHold(true,0) && !hold.showsHold(true,HOLD_SHOWS_MS-1) && hold.showsHold(true,HOLD_SHOWS_MS));
+    assert(!hold.showsHold(false,HOLD_SHOWS_MS));              // released: a tap never showed it
+    assert(hold.hold(true) && !hold.showsHold(true,2000));      // acted on: nothing left to show
+  }
+  Gesture gesture;gesture.press(7);assert(!gesture.click(false));
+  assert(gesture.click(true));
+  gesture.press(7);assert(gesture.hold(true));
+  assert(!gesture.click(true));gesture.press(7);
+  assert(gesture.click(true));
+  // A press is its own screen's: once that is not on top the rest of it does
+  // nothing, also when it comes back. A press on none does nothing at all.
+  gesture.press(7);gesture.aim(7);assert(gesture.showsHold(true,HOLD_SHOWS_MS));
+  gesture.aim(8);assert(!gesture.showsHold(true,HOLD_SHOWS_MS) && !gesture.hold(true) && !gesture.click(true));
+  gesture.aim(7);assert(!gesture.click(true));
+  gesture.press(8);gesture.aim(8);assert(gesture.click(true));
+  gesture.press(0);assert(!gesture.showsHold(true,HOLD_SHOWS_MS) && !gesture.hold(true) && !gesture.click(true));
+  for(unsigned page=0;page<=unsigned(Page::Targets);++page)
     for(unsigned menu=0;menu<MENU_COUNT;++menu)for(unsigned setting=0;setting<=SETTING_COUNT;++setting)for(uint8_t view=0;view<2;++view) {
       State before;before.page=Page(page);before.menu=menu;before.setting=setting;before.history=2;
       State after;uint8_t saved=99;
+      // Wear check, the Battles pages and Training's wake on their Menu rows
+      // (a fresh check, no drill open), Analysis on Main (the mic off) and the
+      // Bluetooth pages on their Settings row: no page value beyond Wipe is
+      // ever saved. The three pages 1.0.0 retired are never open; a record of
+      // one still opens what took its place.
+      const Page p=before.page;
+      const bool wear=p==Page::WearCheck,analysis=p==Page::Analysis,battles=p==Page::Battles || p==Page::Rival;
+      const bool bluetooth=p==Page::Bluetooth || p==Page::ForgetPhones || p==Page::EnableBluetooth || p==Page::BeybladeX;
+      const bool training=p==Page::Training || p==Page::Drills || p==Page::Targets,session=p==Page::NewSession;
+      if(p==Page::About){assert(!decodeWake(encodeWake(before,view),after,saved));continue;}
       assert(decodeWake(encodeWake(before,view),after,saved));
-      // Wear check, the Bluetooth pages, the Battles pages and Training's wake
-      // on their Menu rows (a fresh check, no drill open), Analysis on Main (the mic off) and About on
-      // its Settings row: no page value beyond Wipe is ever saved. Bluetooth's
-      // editor has no Settings row, so it wakes on Back.
-      const bool wear=before.page==Page::WearCheck,analysis=before.page==Page::Analysis,about=before.page==Page::About;
-      const bool bluetooth=before.page==Page::Bluetooth || before.page==Page::ForgetPhones || before.page==Page::EnableBluetooth || before.page==Page::BeybladeX;
-      const bool battles=before.page==Page::Battles || before.page==Page::Rival;
-      const bool training=before.page==Page::Training || before.page==Page::Drills || before.page==Page::Drill;
-      assert(after.page==((before.page==Page::Edit || before.page==Page::Wipe || about)?Page::Settings:analysis?Page::Main:wear || bluetooth || battles || training?Page::Menu:before.page));
-      assert(after.menu==(wear?WEAR_ROW:bluetooth?BLUETOOTH_ROW:battles?BATTLES_ROW:training?TRAINING_ROW:menu) && after.history==2 && saved==view);
+      assert(after.page==(p==Page::Edit || p==Page::Wipe || bluetooth?Page::Settings:analysis?Page::Main:
+        wear || battles || training || session?Page::Menu:p==Page::HistoryMenu?Page::History:p));
+      assert(after.menu==(wear?WEAR_ROW:battles?BATTLES_ROW:training?TRAINING_ROW:session?NEW_SESSION_ROW:menu) && after.history==(p==Page::HistoryMenu?0:2) && saved==view);
       assert(!after.run.active());
-      assert(after.setting==(about?unsigned(Setting::About):setting==unsigned(Setting::Bluetooth)?SETTING_COUNT:setting));
+      assert(after.setting==(bluetooth?unsigned(Setting::Bluetooth):setting));
     }
   State out;uint8_t view=0;
   // Older menus were in the order their rows were added: History, New session,
   // Battery, Settings, Tournament, then String wear check (0.20.3) and Mic RPM
-  // (0.20.7), with Back last. A saved row wakes on the same thing in today's order.
-  const uint8_t was[]={HISTORY_ROW,NEW_SESSION_ROW,BATTERY_ROW,SETTINGS_ROW,TOURNAMENT_ROW,WEAR_ROW,ANALYSIS_ROW};
+  // (0.20.7), with Back last. A saved row wakes on the same thing in today's
+  // order; Battery, now the Device page, is under Settings.
+  const uint8_t was[]={HISTORY_ROW,NEW_SESSION_ROW,SETTINGS_ROW,SETTINGS_ROW,TOURNAMENT_ROW,WEAR_ROW,ANALYSIS_ROW};
   // 0.20.2 and earlier: six rows, Back at 5.
   for(uint32_t magic:{WAKE12_MAGIC,WAKE11_MAGIC,WAKE10_MAGIC,WAKE9_MAGIC,WAKE8_MAGIC,WAKE7_MAGIC,LEGACY_WAKE_MAGIC}) {
     for(unsigned row=0;row<5;++row)assert(decodeWake(magic|uint32_t(Page::Menu)|(row<<4),out,view) && out.page==Page::Menu && out.menu==was[row]);
@@ -145,10 +196,10 @@ int main() {
     assert(decodeWake(magic|uint32_t(Page::Menu)|(7u<<4),out,view) && out.menu==BACK_ROW);
   }
   // 0.20.9-0.20.11 (WAKE18) and the Min RPM builds (WAKE19): nine rows in the
-  // grouped order, without Battles. A saved row wakes on the same thing: rows
-  // from String wear check on are one further down.
+  // grouped order, without Battles. A saved row wakes on the same thing;
+  // Device and Bluetooth are under Settings since 1.0.0.
   {
-    const uint8_t nine[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,WEAR_ROW,ANALYSIS_ROW,BATTERY_ROW,BLUETOOTH_ROW,SETTINGS_ROW,BACK_ROW};
+    const uint8_t nine[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,WEAR_ROW,ANALYSIS_ROW,SETTINGS_ROW,SETTINGS_ROW,SETTINGS_ROW,BACK_ROW};
     for(uint32_t magic:{WAKE18_MAGIC,WAKE19_MAGIC}) {
       for(unsigned row=0;row<9;++row)
         assert(decodeWake(magic|uint32_t(Page::Menu)|((row&7)<<4)|((row>>3)<<14),out,view) && out.page==Page::Menu && out.menu==nine[row]);
@@ -160,13 +211,12 @@ int main() {
     assert(decodeWake(WAKE19_MAGIC|uint32_t(Page::Settings)|(15u<<9),out,view) && out.setting==unsigned(Setting::MinRpm));
     assert(decodeWake(WAKE19_MAGIC|uint32_t(Page::Settings)|0x8000u,out,view) && out.setting==SETTING_COUNT);
     assert(!decodeWake(WAKE19_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view));
-    static_assert(WAKE18_MAGIC==0x4e620000 && WAKE19_MAGIC==0x4e630000 && WAKE20_MAGIC==0x4e640000 && WAKE_MAGIC==0x4e650000);
+    static_assert(WAKE18_MAGIC==0x4e620000 && WAKE19_MAGIC==0x4e630000 && WAKE20_MAGIC==0x4e640000 && WAKE21_MAGIC==0x4e650000 && WAKE22_MAGIC==0x4e660000 && WAKE_MAGIC==0x4e670000);
   }
   // 0.21.0 (WAKE20): ten rows, with Battles and before Training. A saved row
-  // wakes on the same thing: rows from String wear check on are one further
-  // down. Its settings are today's.
+  // wakes on the same thing. Its settings are today's.
   {
-    const uint8_t ten[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,BATTLES_ROW,WEAR_ROW,ANALYSIS_ROW,BATTERY_ROW,BLUETOOTH_ROW,SETTINGS_ROW,BACK_ROW};
+    const uint8_t ten[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,BATTLES_ROW,WEAR_ROW,ANALYSIS_ROW,SETTINGS_ROW,SETTINGS_ROW,SETTINGS_ROW,BACK_ROW};
     for(unsigned row=0;row<10;++row)
       assert(decodeWake(WAKE20_MAGIC|uint32_t(Page::Menu)|((row&7)<<4)|((row>>3)<<14),out,view) && out.page==Page::Menu && out.menu==ten[row]);
     assert(!decodeWake(WAKE20_MAGIC|0x4000u|(2u<<4)|uint32_t(Page::Menu),out,view));  // its row 10 did not exist
@@ -174,6 +224,23 @@ int main() {
     assert(decodeWake(WAKE20_MAGIC|uint32_t(Page::Settings)|(15u<<9),out,view) && out.setting==unsigned(Setting::MinRpm));
     assert(decodeWake(WAKE20_MAGIC|uint32_t(Page::Settings)|0x8000u,out,view) && out.setting==SETTING_COUNT);
     assert(!decodeWake(WAKE20_MAGIC|uint32_t(Page::Bluetooth),out,view) && !decodeWake(WAKE20_MAGIC|uint32_t(Page::Wipe),out,view));
+  }
+  // 0.22.0-0.22.2 (WAKE21) and the Bey Compass builds (WAKE22): eleven rows,
+  // with Training. The numbers are the ones those releases wrote.
+  for(uint32_t magic:{WAKE21_MAGIC,WAKE22_MAGIC}) {
+    const uint8_t eleven[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMENT_ROW,BATTLES_ROW,TRAINING_ROW,WEAR_ROW,ANALYSIS_ROW,SETTINGS_ROW,SETTINGS_ROW,SETTINGS_ROW,BACK_ROW};
+    for(unsigned row=0;row<11;++row)
+      assert(decodeWake(magic|1u|((row&7)<<4)|((row>>3)<<14),out,view) && out.page==Page::Menu && out.menu==eleven[row]);
+    assert(!decodeWake(magic|0x4000u|(3u<<4)|1u,out,view));  // its row 11 did not exist
+    // The History list (page 2) opens the launches, whichever row it stood on:
+    // the row was only highlighted, not opened. New session (7) is its Menu row; Device (4) and an
+    // open history page (3) are themselves.
+    for(unsigned history=0;history<4;++history)
+      assert(decodeWake(magic|2u|(history<<7),out,view) && out.page==Page::History && out.history==0);
+    assert(decodeWake(magic|3u|(2u<<7),out,view) && out.page==Page::History && out.history==2);
+    assert(decodeWake(magic|7u|(1u<<4),out,view) && out.page==Page::Menu && out.menu==NEW_SESSION_ROW);
+    assert(decodeWake(magic|4u|(7u<<4),out,view) && out.page==Page::Battery);
+    assert(decodeWake(magic|8u|(1u<<13),out,view) && out.page==Page::Tournament && view==1);
   }
   // Today's own rows are saved as they are.
   for(unsigned row=0;row<8;++row)assert(decodeWake(WAKE_MAGIC|uint32_t(Page::Menu)|(row<<4),out,view) && out.menu==row);
@@ -186,79 +253,85 @@ int main() {
   assert(decodeWake(WAKE15_MAGIC|uint32_t(Page::Settings)|(14u<<9)|(1u<<13),out,view) && out.setting==SETTING_COUNT && view==1);
   assert(!decodeWake(WAKE15_MAGIC|uint32_t(Page::Settings)|(15u<<9),out,view));
   assert(!decodeWake(WAKE15_MAGIC|0x4000u|uint32_t(Page::Menu),out,view));
-  // 0.20.9 (WAKE18): the same Settings values, Back at 15; Bluetooth (14) has no row and opens Back.
+  // 0.20.9 (WAKE18): the same Settings values, Back at 15.
   assert(decodeWake(WAKE18_MAGIC|uint32_t(Page::Settings)|(12u<<9),out,view) && out.setting==unsigned(Setting::About));
   assert(decodeWake(WAKE18_MAGIC|uint32_t(Page::Settings)|(13u<<9),out,view) && out.setting==unsigned(Setting::BatteryIcon));
-  assert(decodeWake(WAKE18_MAGIC|uint32_t(Page::Settings)|(14u<<9),out,view) && out.setting==SETTING_COUNT);
+  assert(decodeWake(WAKE18_MAGIC|uint32_t(Page::Settings)|(14u<<9),out,view) && out.setting==unsigned(Setting::Bluetooth));
   assert(decodeWake(WAKE18_MAGIC|uint32_t(Page::Settings)|(15u<<9),out,view) && out.setting==SETTING_COUNT);
   assert(decodeWake(WAKE18_MAGIC|0x4000u|uint32_t(Page::Menu),out,view) && out.menu==BACK_ROW);
   assert(!decodeWake(WAKE18_MAGIC|0x8000u,out,view));  // its magic's own bit
-  // 0.21.0: Min RPM is 15 and Back 16, its fifth bit bit 15; 17 does not exist.
+  // The previous Back row (16) becomes Compass only in the new layout.
   {
     State row;row.page=Page::Settings;row.setting=unsigned(Setting::MinRpm);
     const uint32_t code=encodeWake(row,0);assert(!(code&0x8000u) && ((code>>9)&15)==15);
     assert(decodeWake(code,out,view) && out.setting==unsigned(Setting::MinRpm));
     row.setting=SETTING_COUNT;assert(encodeWake(row,0)&0x8000u);
     assert(decodeWake(encodeWake(row,0),out,view) && out.setting==SETTING_COUNT);
-    assert(!decodeWake(WAKE_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view));
+    assert(decodeWake(WAKE21_MAGIC|0x8000u|uint32_t(Page::Settings),out,view) && out.setting==SETTING_COUNT);
+    assert(!decodeWake(WAKE21_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view));
+    assert(decodeWake(WAKE_MAGIC|0x8000u|uint32_t(Page::Settings),out,view) && out.setting==unsigned(Setting::Compass));
+    assert(!decodeWake(WAKE_MAGIC|0x8000u|(2u<<9)|uint32_t(Page::Settings),out,view));
   }
-  // Ten menu rows: Settings and Back, rows 8 and 9, take bit 14.
+  // Nine menu rows: Back, row 8, takes bit 14.
   {
     State menu;menu.page=Page::Menu;uint8_t saved=0;
-    for(uint8_t row:{uint8_t(SETTINGS_ROW),uint8_t(BACK_ROW)}) {
-      menu.menu=row;const uint32_t code=encodeWake(menu,0);assert(code&0x4000u);
-      assert(decodeWake(code,out,saved) && out.page==Page::Menu && out.menu==row);
-    }
+    menu.menu=BACK_ROW;assert(encodeWake(menu,0)&0x4000u);
+    assert(decodeWake(encodeWake(menu,0),out,saved) && out.page==Page::Menu && out.menu==BACK_ROW);
     menu.menu=7;assert(!(encodeWake(menu,0)&0x4000u) && decodeWake(encodeWake(menu,0),out,saved) && out.menu==7);
-    assert(decodeWake(WAKE_MAGIC|0x4000u|(2u<<4),out,saved) && out.menu==BACK_ROW);
-    assert(!decodeWake(WAKE_MAGIC|0x4000u|(3u<<4),out,saved)); // Row 11 does not exist.
+    assert(!decodeWake(WAKE_MAGIC|0x4000u|(1u<<4),out,saved)); // Row 9 does not exist.
     assert(!decodeWake(WAKE18_MAGIC|0x8000u,out,saved));
     // The Bluetooth prototype's own layouts (0.20.5-sticks3-ble) are not read.
     assert(!decodeWake(0x4e600000u|uint32_t(Page::Menu),out,saved) && !decodeWake(0x4e610000u|uint32_t(Page::Menu),out,saved));
   }
-  // The Bluetooth page: from its menu row; B walks On/Off, Beyblade X, Forget phones, Back.
-  // Off, A on its row asks first: it is experimental, Cancel is chosen, and only
-  // Turn on with A turns it on. On, A turns it off at one press. Hold B returns;
-  // Forget takes a choice, and comes back here.
+  // The Bluetooth page: from its Settings row; B walks On/Off, Beyblade X, Forget phones, Back.
+  // Off, A on its row asks first (it is experimental): A turns it on, B or hold
+  // B goes back. On, A turns it off at one press. Hold B returns; Forget takes
+  // a choice, and comes back here.
   {
-    State p;p.page=Page::Menu;p.menu=BLUETOOTH_ROW;uint8_t saved=0;
+    State p;p.page=Page::Settings;p.setting=unsigned(Setting::Bluetooth);uint8_t saved=0;
+    auto wakes=[&]{return decodeWake(encodeWake(p,0),out,saved) && out.page==Page::Settings && out.setting==unsigned(Setting::Bluetooth);};
     assert(p.tapA()==Effect::None && p.page==Page::Bluetooth && p.bluetoothRow==0 && !p.autoRecap());
-    assert(p.tapA()==Effect::None && p.page==Page::EnableBluetooth && !p.enableChosen);
-    assert(decodeWake(encodeWake(p,0),out,saved) && out.page==Page::Menu && out.menu==BLUETOOTH_ROW);
-    assert(p.tapA()==Effect::None && p.page==Page::Bluetooth); // Cancel by default.
-    p.tapA();assert(p.tapB()==Effect::None && p.enableChosen);
+    assert(p.tapA()==Effect::None && p.page==Page::EnableBluetooth && !p.autoRecap());
+    assert(wakes());
+    assert(p.tapB()==Effect::None && p.page==Page::Bluetooth && p.bluetoothRow==0); // B goes back.
+    p.tapA();assert(p.holdA()==Effect::None && p.page==Page::EnableBluetooth); // A held is not an answer.
     assert(p.holdB()==Effect::None && p.page==Page::Bluetooth); // Hold B never turns it on.
-    p.tapA();assert(!p.enableChosen);p.tapB();p.tapB();assert(!p.enableChosen);p.tapB();
-    assert(p.tapA()==Effect::ToggleBluetooth && p.page==Page::Bluetooth);
+    // Beyblade X needs it, so its row asks as well.
+    p.tapB();assert(p.bluetoothRow==1 && p.tapA()==Effect::None && p.page==Page::EnableBluetooth);
+    assert(p.tapB()==Effect::None && p.page==Page::Bluetooth && p.bluetoothRow==1);p.bluetoothRow=0;
+    p.tapA();assert(p.tapA()==Effect::ToggleBluetooth && p.page==Page::Bluetooth);
+    // The restart that applies it comes back to this page; a sleep wakes on the Settings row.
+    assert(decodeWake(encodeWake(p,0),out,saved));afterRestart(out);
+    assert(out.page==Page::Bluetooth && out.bluetoothRow==0 && out.holdB()==Effect::None && out.page==Page::Settings && out.setting==unsigned(Setting::Bluetooth));
+    for(uint8_t row=0;row<MENU_COUNT;++row){State q;q.page=Page::Menu;q.menu=row;afterRestart(q);assert(q.page==Page::Menu && q.menu==row);}
+    for(unsigned row=0;row<=SETTING_COUNT;++row)if(row!=unsigned(Setting::Bluetooth)){State q;q.page=Page::Settings;q.setting=uint8_t(row);afterRestart(q);assert(q.page==Page::Settings && q.setting==row);}
+    {State q;afterRestart(q);assert(q.page==Page::Main);}
     p.bluetoothOn=true; // The sketch keeps it current.
     assert(p.tapA()==Effect::ToggleBluetooth && p.page==Page::Bluetooth); // Off needs no notice.
     // Already on (the phone cannot do this, but a stale page could): no second toggle.
-    p.page=Page::EnableBluetooth;p.enableChosen=true;assert(p.tapA()==Effect::None && p.page==Page::Bluetooth);
+    p.page=Page::EnableBluetooth;assert(p.tapA()==Effect::None && p.page==Page::Bluetooth);
     assert(!decodeWake(WAKE_MAGIC|uint32_t(Page::Bluetooth),out,saved) && !decodeWake(WAKE_MAGIC|uint32_t(Page::ForgetPhones),out,saved));
-    assert(decodeWake(encodeWake(p,0),out,saved) && out.page==Page::Menu && out.menu==BLUETOOTH_ROW);
+    assert(wakes());
     // Beyblade X: A is the pass's button there, so a tap changes nothing; B
-    // or hold B goes back to its row. It wakes on the Bluetooth menu row.
+    // or hold B goes back to its row. It wakes on the Bluetooth Settings row.
     assert(p.tapB()==Effect::None && p.bluetoothRow==1);
     assert(p.tapA()==Effect::None && p.page==Page::BeybladeX && !p.autoRecap());
     assert(p.tapA()==Effect::None && p.page==Page::BeybladeX && p.holdA()==Effect::None && p.page==Page::BeybladeX);
-    assert(decodeWake(encodeWake(p,0),out,saved) && out.page==Page::Menu && out.menu==BLUETOOTH_ROW);
+    assert(wakes());
     assert(p.tapB()==Effect::None && p.page==Page::Bluetooth && p.bluetoothRow==1);
     p.tapA();assert(p.holdB()==Effect::None && p.page==Page::Bluetooth && p.bluetoothRow==1);
     assert(p.tapB()==Effect::None && p.bluetoothRow==2);
     assert(p.tapA()==Effect::None && p.page==Page::ForgetPhones && !p.forgetChosen);
-    assert(decodeWake(encodeWake(p,0),out,saved) && out.page==Page::Menu && out.menu==BLUETOOTH_ROW);
+    assert(wakes());
     assert(p.tapA()==Effect::None && p.page==Page::Bluetooth); // Cancel by default.
     p.tapA();assert(p.tapB()==Effect::None && p.forgetChosen);
     assert(p.holdB()==Effect::None && p.page==Page::Bluetooth); // Hold B never forgets.
     p.tapA();assert(!p.forgetChosen);p.tapB();
     assert(p.tapA()==Effect::ForgetPhones && p.page==Page::Bluetooth);
     assert(p.tapB()==Effect::None && p.bluetoothRow==3);
-    assert(p.tapA()==Effect::None && p.page==Page::Menu);
-    p.tapA();assert(p.holdB()==Effect::None && p.page==Page::Menu);
-    // Not a Settings row; its value is the protocol's id and stays.
-    static_assert(position(unsigned(Setting::Bluetooth))==ROWS && unsigned(Setting::Bluetooth)==14);
-    // Every row is reached in ORDER, once.
-    unsigned row=0,seen=0;do{row=nextRow(row);++seen;}while(row!=0 && seen<40);assert(seen==ROWS+1);
+    assert(p.tapA()==Effect::None && p.page==Page::Settings && p.setting==unsigned(Setting::Bluetooth));
+    p.tapA();assert(p.holdB()==Effect::None && p.page==Page::Settings && p.setting==unsigned(Setting::Bluetooth));
+    static_assert(unsigned(Setting::Bluetooth)==14); // the protocol's id
   }
   // The Battles page: from its menu row; B walks Auto battles, the match
   // length, each rival and Back. A on the first row turns Auto battles on or
@@ -267,10 +340,12 @@ int main() {
   {
     State p;p.page=Page::Menu;p.menu=BATTLES_ROW;uint8_t saved=0;
     assert(p.tapA()==Effect::None && p.page==Page::Battles && p.battleRow==0 && !p.autoRecap() && p.battleRows()==3);
-    // No rival yet, Bluetooth off: the notice it shows before turning on, Cancel chosen.
-    assert(p.tapA()==Effect::None && p.page==Page::EnableBluetooth && !p.enableChosen);
-    assert(p.tapA()==Effect::None && p.page==Page::Bluetooth);
-    p.page=Page::Battles;p.bluetoothOn=true;
+    // No rival yet, Bluetooth off: the notice it shows before turning on. Both answers come back here.
+    assert(p.tapA()==Effect::None && p.page==Page::EnableBluetooth);
+    assert(p.tapB()==Effect::None && p.page==Page::Battles && p.battleRow==0);
+    p.tapA();assert(p.holdB()==Effect::None && p.page==Page::Battles);
+    p.tapA();assert(p.tapA()==Effect::ToggleBluetooth && p.page==Page::Battles);
+    p.bluetoothOn=true;
     assert(p.tapA()==Effect::ToggleBattles && p.page==Page::Battles);
     assert(decodeWake(encodeWake(p,0),out,saved) && out.page==Page::Menu && out.menu==BATTLES_ROW);
     // The match length, with Bluetooth on or off: a setting of its own.

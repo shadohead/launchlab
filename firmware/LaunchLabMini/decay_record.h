@@ -59,6 +59,7 @@ struct Record {
     f(r.tailRpm);
     f(r.tailSlope); // Previously reserved bytes are zero in older records.
     u(r.endpointEstimate); // Reserved word; older exports decode as false.
+    f(r.endRpm); // Reserved word; older exports decode as 0, a curve to a standstill.
     at = BYTES - 4;
     u(checksum(image.data(), BYTES - 4));
   }
@@ -163,6 +164,10 @@ struct Record {
     const auto estimate = u();
     if (estimate > 1) return false;
     r.endpointEstimate = estimate;
+    r.endRpm = f();
+    if (r.endRpm < 0 || r.endRpm > 65535 || (r.endRpm > 0 && (!r.fixedRiccati || !r.manualAnchor ||
+        !r.opticalAnchor || r.endRpm >= r.launcherRpm || (r.tailRpm > 0 && r.endRpm > r.tailRpm))))
+      return false;
     if (r.endpointEstimate && (!r.fixedRiccati || !r.opticalAnchor || !r.manualAnchor ||
         !r.actualStopValid || r.best != int(Model::Riccati) || r.sampleCount || r.tailRpm || r.tailSlope ||
         r.launcherRpm <= 0 || r.launcherRpm > 65535 || r.initialRpm != r.launcherRpm ||
@@ -182,7 +187,8 @@ struct Record {
       if (r.endpointEstimate && i == unsigned(Model::Riccati)) {
         const auto &p = m.params;
         const double q = std::sqrt(4. * p.a * p.c - double(p.b) * p.b);
-        const double duration = 2 * (std::atan((2. * p.c * rpm / 1000 + p.b) / q) - std::atan(p.b / q)) / q;
+        const double duration = 2 * (std::atan((2. * p.c * rpm / 1000 + p.b) / q) -
+                                    std::atan((2. * p.c * r.endRpm / 1000 + p.b) / q)) / q;
         endpointRiccati = m.valid && m.stopValid && !m.sampleCount && p.a > 0 && p.b >= 0 && p.c > 0 &&
                           p.k == 0 && p.n == 1 && m.stopSeconds == r.actualStop &&
                           std::fabs(duration - (r.actualStop - origin)) < .0001 * (r.actualStop - origin);

@@ -11,16 +11,15 @@
 #include "wipe_confirmation.h"
 
 namespace ControlsUI {
-static constexpr const char *MENU[]={"History","New session","Tournament","Battles","Training","String wear check","Analysis","Device","Bluetooth","Settings","Back"};
+static constexpr const char *MENU[]={"Training","History","New session","Settings","Battles","Tournament","Analysis","String wear check","Back"};
 static_assert(sizeof(MENU)/sizeof(MENU[0])==Controls::MENU_COUNT,"one label per menu row");
-static constexpr const char *HISTORY[]={"Launches","Pull trend","Session trend","Back"};
 // By Controls::Setting value; the list shows them in Controls::ORDER.
-static constexpr const char *SETTINGS[]={"Sleep after","RPM method","Brightness","Flip display","Sensor profile","Theme","Best effect","Celebrate","Sound","Mounting","Shake to wake","Wipe all","About","Battery icon","Bluetooth","Min RPM","Back"};
+static constexpr const char *SETTINGS[]={"Sleep after","RPM method","Brightness","Flip display","Sensor profile","Theme","Best effect","Celebrate","Sound","Mounting","Shake to wake","Wipe all","Device","Battery icon","Bluetooth","Min RPM","Bey Compass","Back"};
 static_assert(sizeof(SETTINGS)/sizeof(SETTINGS[0])==Controls::SETTING_COUNT+1,"one label per setting, then Back");
 // Set by the UI owner before rendering: the visible theme's colors, the
 // names the Theme row shows (custom themes; the built-in names otherwise),
 // the milestone table the Celebrate editor summarizes and the firmware's
-// runtime ("0.20.8-sticks3-songs-pm"), whose version the About row shows.
+// runtime ("0.20.8-sticks3-songs-pm"), whose version the Device row shows.
 static Palette::Colors colors=Themes::builtIn(Themes::FALLBACK);
 static const char *(*themeLabel)(Appearance::Theme)=nullptr;
 static const Milestones::Config *milestones=nullptr;
@@ -40,14 +39,12 @@ inline void heading(lgfx::LGFXBase &g,const char *label) {
 inline void list(lgfx::LGFXBase &g,const char *title,const char *const *labels,unsigned count,unsigned selected,unsigned groups=0) {
   heading(g,title);
   int space=0;
-  // Eight rows close up to clear the footer; nine, in groups, further, the
-  // ten of 0.21.0 (with Battles) to a row for each line of text, and the
-  // Menu's eleven (with Training) to the lines themselves, two pixels apart.
-  const bool ten=count>9,eleven=count>10;
+  // Eight rows close up to clear the footer; the Menu's nine, in groups, further.
+  const bool nine=count>8;
   for(unsigned i=0;i<count;++i) {
-    if((groups>>i)&1u)space+=eleven?2:ten?3:5;
-    const int pitch=eleven?18:ten?19:count>8?20:count>7?23:27,y=(eleven?26:ten?28:count>8?30:42)+int(i)*pitch+space;
-    if(i==selected)g.drawRoundRect(4,y-(eleven?1:count>8?2:4),g.width()-8,eleven?18:ten?19:count>8?20:25,4,colors.accent);
+    if((groups>>i)&1u)space+=5;
+    const int pitch=nine?20:count>7?23:27,y=(nine?30:42)+int(i)*pitch+space;
+    if(i==selected)g.drawRoundRect(4,y-(nine?2:4),g.width()-8,nine?20:25,4,colors.accent);
     g.setTextColor(i==selected?colors.accent:colors.text,colors.background);
     g.drawString(labels[i],g.width()/2,y,2);
   }
@@ -62,7 +59,7 @@ inline void value(char *out,unsigned length,unsigned setting,unsigned value) {
     case Controls::Setting::Sensor:snprintf(out,length,"%s",StickS3SensorProfile::label(StickS3SensorProfile::Mode(value)));break;
     case Controls::Setting::Theme:snprintf(out,length,"%s",themeLabel?themeLabel(Appearance::Theme(value)):Appearance::label(Appearance::Theme(value)));break;
     case Controls::Setting::BestEffect:snprintf(out,length,"%s",Appearance::label(Appearance::Effect(value)));break;
-    case Controls::Setting::Celebrate:snprintf(out,length,"%s",Milestones::label(Milestones::Mode(value)));break;
+    case Controls::Setting::Celebrate:snprintf(out,length,"%s",Milestones::Mode(value)==Milestones::Mode::Both?"Bests + milestones":Milestones::label(Milestones::Mode(value)));break;
     case Controls::Setting::Sound:snprintf(out,length,"%s",Appearance::label(Appearance::Sound(value)));break;
     case Controls::Setting::Mount:snprintf(out,length,"%s",MountOrientation::label(MountOrientation::Mode(value)));break;
     case Controls::Setting::ShakeWake:snprintf(out,length,"%s",value?"On":"Off");break;
@@ -70,92 +67,80 @@ inline void value(char *out,unsigned length,unsigned setting,unsigned value) {
     case Controls::Setting::WipeAll:snprintf(out,length,"Erase device data");break;
     case Controls::Setting::About:snprintf(out,length,"Firmware %.*s",versionLength(runtime),runtime);break;
     case Controls::Setting::BatteryIcon:snprintf(out,length,"%s",value?"On":"Off");break;
+    case Controls::Setting::Compass:snprintf(out,length,"%s",value==0?"Right spin":value==1?"Left spin":"Off");break;
     case Controls::Setting::MinRpm:MinRpm::label(out,length,uint8_t(value));break;
   }
 }
+// What holding a button does, on the line above the footer, where a tap has
+// taken both of its names.
+inline void holdHint(lgfx::LGFXBase &g,const char *label) {
+  g.setTextDatum(top_center);g.setTextColor(colors.muted,colors.background);
+  g.drawString(label,g.width()/2,219,1);
+}
 inline void settings(lgfx::LGFXBase &g,const Controls::State &state,const uint8_t *values) {
   heading(g,"Settings");char text[24];
-  // Pages of five rows (Controls::ORDER): general, appearance, then the
-  // unit's own six: Mounting, Flip display, Battery icon, Wipe all, About and
-  // Back, whose sixth row takes the space the "B Next" hint has on the others.
-  using Controls::PAGE_ROWS;using Controls::LAST_PAGE;
-  const unsigned at=Controls::position(state.setting),first=at<LAST_PAGE?at/PAGE_ROWS*PAGE_ROWS:LAST_PAGE,
-    last=first<LAST_PAGE?first+PAGE_ROWS-1:Controls::ROWS;
-  for(unsigned p=first;p<=last;++p) {
-    const unsigned i=Controls::rowAt(p);
-    const int y=33+int(p-first)*31;
+  const unsigned first=Controls::position(state.setting)/Controls::PAGE_ROWS*Controls::PAGE_ROWS;
+  for(unsigned p=0;p<Controls::PAGE_ROWS;++p) {
+    const unsigned i=Controls::rowAt(first+p);
+    const int y=33+int(p)*31;
     if(i==state.setting)g.drawRoundRect(4,y-3,g.width()-8,30,4,colors.accent);
     g.setTextColor(i==state.setting?colors.accent:colors.text,colors.background);
-    g.drawString(SETTINGS[i],g.width()/2,y,2);
-    if(i<Controls::SETTING_COUNT){value(text,sizeof(text),i,values[i]);g.drawString(text,g.width()/2,y+18,1);}
+    if(i==Controls::SETTING_COUNT){g.drawString(SETTINGS[i],g.width()/2,y+4,2);continue;}
+    g.drawString(SETTINGS[i],g.width()/2,y-2,2);
+    value(text,sizeof(text),i,values[i]);g.drawString(text,g.width()/2,y+15,1);
   }
-  if(first<LAST_PAGE){g.setTextColor(colors.muted,colors.background);g.drawString(first?"B Next: mounting":"B Next: appearance",g.width()/2,194,1);}
-  const bool opens=state.setting==unsigned(Controls::Setting::WipeAll) || state.setting==unsigned(Controls::Setting::About);
-  footer(g,opens?"A Open  B Next":state.setting<Controls::SETTING_COUNT?"A Edit  B Next":"A Back  B Next");
+  holdHint(g,"Hold A Next page");
+  footer(g,Controls::editable(state.setting) && state.setting!=unsigned(Controls::Setting::Bluetooth)?"A Edit  B Next":
+    state.setting<Controls::SETTING_COUNT?"A Open  B Next":"A Back  B Next");
 }
 inline void editor(lgfx::LGFXBase &g,const Controls::State &state,bool failed,bool changedMetric) {
   heading(g,SETTINGS[state.setting]);char text[24];value(text,sizeof(text),state.setting,state.draft);
-  g.setTextColor(colors.muted,colors.background);g.drawString("Hold B cancels",g.width()/2,35,1);
-  // Center the value at full width, with a quiet cycle hint below its card.
+  // The value centered at full width, in a card.
   g.drawRoundRect(4,68,g.width()-8,64,5,colors.muted);
-  const int valueWidth=g.width()-16,valueX=g.width()/2;
+  const int valueWidth=g.width()-16,cx=g.width()/2;
   // Theme names share one readable size while cycling; a custom name too
   // wide for it drops to the small font.
   const int valueFont=state.setting==unsigned(Controls::Setting::Theme)?(g.textWidth(text,&fonts::Font2)<=valueWidth?2:1):
     g.textWidth(text,&fonts::Font4)<=valueWidth?4:
     g.textWidth(text,&fonts::Font2)<=valueWidth?2:1;
   g.setTextColor(colors.accent,colors.background);
-  g.drawString(text,valueX,valueFont==4?86:valueFont==2?91:95,valueFont);
-  g.setTextColor(colors.faint,colors.background);g.drawString("B next option ->",g.width()/2,139,1);
-  if(changedMetric) {
-    g.setTextColor(colors.text,colors.background);
-    g.drawString("Next pull starts",g.width()/2,154,1);
-    g.drawString("a new session",g.width()/2,169,1);
-  }
-  if(state.setting==unsigned(Controls::Setting::Celebrate)) {
-    // What the choice celebrates; the milestone table is edited on the web.
-    const auto mode=Milestones::Mode(state.draft);char line[28];
-    g.setTextColor(colors.text,colors.background);
-    if(!Milestones::milestones(mode) || !milestones){g.drawString("Each new personal",g.width()/2,154,1);g.drawString("best celebrates",g.width()/2,169,1);}
-    else {
+  g.drawString(text,cx,valueFont==4?88:valueFont==2?92:96,valueFont);
+  // One short line under the card, only where the value does not say enough.
+  char note[28]="";
+  switch(Controls::Setting(state.setting)) {
+    case Controls::Setting::Celebrate: {
+      // The milestone table is edited on the web.
+      if(!Milestones::milestones(Milestones::Mode(state.draft)) || !milestones)break;
       const auto &m=*milestones;char low[12],high[12];
       Milestones::rpmText(low,sizeof(low),m.row(0).rpm);Milestones::rpmText(high,sizeof(high),m.row(m.count()-1).rpm);
-      if(m.count()==1)snprintf(line,sizeof(line),"1 milestone, %s",low);
-      else snprintf(line,sizeof(line),"%u steps %s-%s",m.count(),low,high);
-      g.drawString(line,g.width()/2,154,1);
-      g.drawString(mode==Milestones::Mode::Both?"and new bests":"Edit table online",g.width()/2,169,1);
+      if(m.count()==1)snprintf(note,sizeof(note),"1 milestone, %s",low);
+      else snprintf(note,sizeof(note),"%u from %s to %s",m.count(),low,high);
+      break;
     }
+    case Controls::Setting::Compass:snprintf(note,sizeof(note),"%s",state.draft==2?"Level only":"Your Bey's spin");break;
+    case Controls::Setting::MinRpm:snprintf(note,sizeof(note),"Slower is not saved");break;
+    default:if(changedMetric)snprintf(note,sizeof(note),"Starts a new session");break;
   }
-  if(state.setting==unsigned(Controls::Setting::MinRpm)) {
-    g.setTextColor(colors.text,colors.background);
-    g.drawString("Slower pulls and",g.width()/2,154,1);
-    g.drawString("rewinds not saved",g.width()/2,169,1);
-  }
+  g.setTextColor(colors.text,colors.background);
+  if(*note)g.drawString(note,cx,146,1);
   if(state.setting==unsigned(Controls::Setting::BestEffect)) {
     // 0.21.1: where more effects come from, below the previewed effect's card.
-    g.setTextColor(colors.text,colors.background);
-    g.drawString("More effects in",g.width()/2,154,1);
-    g.drawString("Customize at",g.width()/2,169,1);
+    g.drawString("More effects at",cx,146,1);
     g.setTextColor(colors.muted,colors.background);
-    g.drawString("launchlab.beywatch.gg",g.width()/2,184,1);
+    g.drawString("launchlab.beywatch.gg",cx,160,1);
   }
-  if(state.setting==unsigned(Controls::Setting::Mount)) {
-    g.setTextColor(colors.text,colors.background);
-    g.drawString("Align level + replay",g.width()/2,154,1);
-    g.drawString("to your mount",g.width()/2,169,1);
-  }
-  if(failed){g.setTextColor(colors.warning,colors.background);g.drawString("Could not apply",g.width()/2,196,1);}
-  footer(g,"A Apply  B Next");
+  if(failed){g.setTextColor(colors.warning,colors.background);g.drawString("Not saved. Try again",cx,190,1);}
+  holdHint(g,"Hold: A Prev  B Back");
+  footer(g,"A Save  B Next");
 }
-inline void session(lgfx::LGFXBase &g,bool start) {
-  heading(g,"New session");g.setTextColor(colors.text,colors.background);
-  g.drawString("Keep past launches",g.width()/2,42,1);
-  const char *labels[]={"Cancel","Start"};
-  for(unsigned i=0;i<2;++i) {
-    const int y=91+int(i)*42;
-    if(bool(i)==start)g.drawRoundRect(12,y-5,g.width()-24,32,4,colors.accent);
-    g.setTextColor(bool(i)==start?colors.accent:colors.text,colors.background);
-    g.drawString(labels[i],g.width()/2,y,2);
+// Two choices one above the other, the first one (which changes nothing)
+// chosen until B moves on.
+inline void choices(lgfx::LGFXBase &g,int top,const char *cancel,const char *act,bool acting) {
+  for(const bool second:{false,true}) {
+    const int y=top+(second?42:0);
+    if(second==acting)g.drawRoundRect(12,y,g.width()-24,32,4,colors.accent);
+    g.setTextColor(second==acting?colors.accent:colors.text,colors.background);
+    g.drawString(second?act:cancel,g.width()/2,y+8,2);
   }
   footer(g,"A Choose  B Next");
 }
@@ -166,23 +151,35 @@ inline void restarting(lgfx::LGFXBase &g) {
   g.setTextColor(colors.warning,colors.background);
   g.drawString("Saving, restarting",g.width()/2,103,1);
 }
+// The battery is empty: saving, then off by itself (low_battery.h). Below a
+// pairing number, which must stay readable while A can confirm it.
+inline void batteryEmpty(lgfx::LGFXBase &g,bool pairing=false) {
+  const int top=pairing?136:84;
+  g.fillRoundRect(6,top,g.width()-12,52,5,colors.background);
+  g.drawRoundRect(6,top,g.width()-12,52,5,colors.warning);
+  g.setTextDatum(top_center);g.setTextColor(colors.warning,colors.background);
+  g.drawString("Battery empty",g.width()/2,top+8,2);
+  g.setTextColor(colors.text,colors.background);
+  g.drawString("Saving, then off",g.width()/2,top+31,1);
+}
 // The Bluetooth page: On or Off (A changes it, which restarts the stick), the
 // name the stick appears under, which is the Battle Pass's so that its apps
 // find it (on two lines if longer than the screen is wide), and Forget phones.
-inline void bluetoothPage(lgfx::LGFXBase &g,unsigned row,bool on,bool connected,const char *name,int bonds) {
+inline void bluetoothPage(lgfx::LGFXBase &g,unsigned row,bool on,bool connected,const char *name,int bonds,bool failed=false) {
   heading(g,"Bluetooth");
   const int cx=g.width()/2;
   auto choice=[&](unsigned i,int y,int height,const char *label,const char *detail) {
     if(i==row)g.drawRoundRect(4,y-3,g.width()-8,height,4,colors.accent);
     g.setTextColor(i==row?colors.accent:colors.text,colors.background);
-    g.drawString(label,cx,y,2);
-    if(detail)g.drawString(detail,cx,y+18,1);
+    g.drawString(label,cx,detail?y-2:y,2);
+    if(detail)g.drawString(detail,cx,y+15,1);
   };
   choice(0,33,30,"Bluetooth",on?"On, experimental":"Off");
   g.setTextColor(colors.muted,colors.background);g.drawString("Appears as",cx,72,1);
   g.setTextColor(colors.text,colors.background);g.drawString(name,cx,83,1);
-  g.setTextColor(connected?colors.ready:colors.muted,colors.background);
-  g.drawString(!on?"Radio off":connected?"Phone connected":"No phone connected",cx,97,1);
+  failed=failed && on;
+  g.setTextColor(failed?colors.warning:connected?colors.ready:colors.muted,colors.background);
+  g.drawString(!on?"Radio off":failed?"Could not start":connected?"Phone connected":"No phone connected",cx,97,1);
   char line[24];snprintf(line,sizeof(line),"%d phone%s paired",bonds,bonds==1?"":"s");
   g.setTextColor(colors.muted,colors.background);g.drawString(line,cx,109,1);
   choice(1,128,24,"Beyblade X",nullptr);
@@ -197,6 +194,7 @@ struct PassView {
   bool phone=false;       // any phone on the link
   bool button=false;      // A held: the pass's button
   bool tournament=false;  // tournament mode hides RPM, so the pass tells nothing
+  bool tooSlow=false;     // the pull just made was under Min RPM and not counted
   unsigned waiting=0;     // launches an app has not yet confirmed (0x75)
   unsigned synced=0;      // launches the last sync confirmed, 0 for none yet
 };
@@ -206,8 +204,8 @@ struct PassView {
 inline void beybladeX(lgfx::LGFXBase &g,const PassView &v) {
   heading(g,"Beyblade X");
   const int cx=g.width()/2;
-  g.setTextColor(!v.on || v.tournament?colors.warning:v.app?colors.ready:colors.muted,colors.background);
-  g.drawString(!v.on?"Bluetooth is off":v.tournament?"Tournament: no RPM":v.app?"App connected":v.phone?"Phone connected":"Waiting for app",cx,34,1);
+  g.setTextColor(!v.on || v.tournament || v.tooSlow?colors.warning:v.app?colors.ready:colors.muted,colors.background);
+  g.drawString(!v.on?"Bluetooth is off":v.tournament?"Tournament: no RPM":v.tooSlow?"TOO SLOW":v.app?"App connected":v.phone?"Phone connected":"Waiting for app",cx,34,1);
   // The button: filled while held.
   const int by=96,radius=34;
   if(v.button)g.fillCircle(cx,by,radius,colors.accent);
@@ -228,37 +226,23 @@ inline void beybladeX(lgfx::LGFXBase &g,const PassView &v) {
   }
   footer(g,"Hold A Button  B Back");
 }
-// Forget phones: chosen like New session, since it needs the phone paired again.
+// Forget phones: Cancel is chosen first, since it needs the phone paired again.
 inline void forgetPhones(lgfx::LGFXBase &g,bool forget) {
   heading(g,"Forget phones");g.setTextColor(colors.text,colors.background);
   g.drawString("Pair again afterwards",g.width()/2,42,1);
-  const char *labels[]={"Cancel","Forget"};
-  for(unsigned i=0;i<2;++i) {
-    const int y=91+int(i)*42;
-    if(bool(i)==forget)g.drawRoundRect(12,y-5,g.width()-24,32,4,colors.accent);
-    g.setTextColor(bool(i)==forget?colors.accent:colors.text,colors.background);
-    g.drawString(labels[i],g.width()/2,y,2);
-  }
-  footer(g,"A Choose  B Next");
+  choices(g,86,"Cancel","Forget",forget);
 }
-// Before Bluetooth turns on (0.20.9): it is experimental, and says so. Chosen
-// like New session, Cancel first, so a stray A changes nothing.
-inline void enableBluetooth(lgfx::LGFXBase &g,bool enable) {
+// Before Bluetooth turns on: what it is and what it costs. The page is the
+// question, so A answers it and B goes back.
+inline void enableBluetooth(lgfx::LGFXBase &g) {
   heading(g,"Bluetooth");
   const int cx=g.width()/2;
-  g.setTextColor(colors.warning,colors.background);g.drawString("Experimental",cx,34,2);
-  g.setTextColor(colors.text,colors.background);
-  g.drawString("Still being tested.",cx,58,1);
-  g.drawString("Uses more battery",cx,71,1);
-  g.drawString("while it is on.",cx,82,1);
-  const char *labels[]={"Cancel","Turn on"};
-  for(unsigned i=0;i<2;++i) {
-    const int y=112+int(i)*42;
-    if(bool(i)==enable)g.drawRoundRect(12,y-5,g.width()-24,32,4,colors.accent);
-    g.setTextColor(bool(i)==enable?colors.accent:colors.text,colors.background);
-    g.drawString(labels[i],cx,y,2);
-  }
-  footer(g,"A Choose  B Next");
+  g.setTextColor(colors.text,colors.background);g.drawString("Turn on?",cx,78,2);
+  g.setTextColor(colors.warning,colors.background);g.drawString("Experimental",cx,102,2);
+  g.setTextColor(colors.muted,colors.background);
+  g.drawString("Uses more battery",cx,134,1);
+  g.drawString("Restarts the stick",cx,148,1);
+  footer(g,"A Turn on  B Back");
 }
 // A phone asks to pair: over whatever was on screen, until answered or timed out.
 // Automatic: the stick has no bond, so it accepts by itself shortly; B still rejects.
@@ -271,9 +255,14 @@ inline void comparison(lgfx::LGFXBase &g,uint32_t number,bool automatic) {
   g.setTextColor(colors.accent,colors.background);g.drawString(digits,cx,95,4);
   footer(g,automatic?"B reject":"A confirm, B reject");
 }
+// While a button is held: what it will do, over a bar that fills until it
+// does. The bar is below the label, clear of whatever a page draws above it
+// (it used to strike through Main's degrees).
 inline void hold(lgfx::LGFXBase &g,const char *label,unsigned elapsed,unsigned duration) {
-  footer(g,label);
-  g.fillRect(4,225,int((g.width()-8)*std::min(elapsed,duration)/duration),2,colors.accent);
+  if(elapsed<Controls::HOLD_SHOWS_MS)return;  // a tap keeps the page's footer
+  footer(g,"");
+  g.drawString(label,g.width()/2,230,1);
+  g.fillRect(4,238,int((g.width()-8)*std::min(elapsed,duration)/duration),2,colors.accent);
 }
 // The charge in the top right corner, as a phone shows it (Battery icon,
 // 0.20.8): an outline whose fill follows the charge, no percentage. The fill
@@ -323,46 +312,34 @@ struct FlashInfo {
   uint32_t total=0,app=0,slot=0;
   bool appKnown()const{return app>0 && slot>0 && app<=slot;}
 };
-inline void device(lgfx::LGFXBase &g,bool valid,int percent,unsigned millivolts,bool chargeKnown,bool charging,const FlashInfo &flash) {
+// The battery, then what the unit runs, for an owner and for support: the
+// firmware release, the launches its history holds, how full the app's part of
+// the flash is, the unit's ID (its MAC, also its USB serial number) and the build.
+inline void device(lgfx::LGFXBase &g,bool valid,int percent,unsigned millivolts,bool chargeKnown,bool charging,const FlashInfo &flash,
+  const char *deviceId,unsigned launches) {
   const int cx=g.width()/2;char line[32];heading(g,"Device");
-  g.setTextColor(colors.muted,colors.background);g.drawString("Battery",cx,32,1);
   if(valid)snprintf(line,sizeof(line),"%d%%",std::clamp(percent,0,100));else snprintf(line,sizeof(line),"--");
   const bool low=valid && percent<=20;
-  g.setTextColor(low?colors.warning:colors.accent,colors.background);g.drawString(line,cx,44,4);
-  g.drawRoundRect(29,77,74,17,3,colors.muted);g.fillRect(103,82,4,7,colors.muted);
-  if(valid)g.fillRect(33,81,66*std::clamp(percent,0,100)/100,9,low?colors.warning:colors.accent);
-  g.setTextColor(colors.text,colors.background);
-  if(valid)snprintf(line,sizeof(line),"%.2f V",millivolts/1000.0);else snprintf(line,sizeof(line),"Reading unavailable");
-  g.drawString(line,cx,101,valid?2:1);
-  g.drawString(!chargeKnown?"Charge status unknown":charging?"Charging":"Not charging",cx,124,1);
-  g.setTextColor(colors.text,colors.background);g.drawString("Flash",cx,147,2);
+  g.setTextColor(low?colors.warning:colors.accent,colors.background);g.drawString(line,cx,34,4);
+  g.drawRoundRect(29,64,74,17,3,colors.muted);g.fillRect(103,69,4,7,colors.muted);
+  if(valid)g.fillRect(33,68,66*std::clamp(percent,0,100)/100,9,low?colors.warning:colors.accent);
+  const char *state=!chargeKnown?"Charge unknown":charging?"Charging":"Not charging";
+  if(valid)snprintf(line,sizeof(line),"%s  %.2f V",state,millivolts/1000.0);else snprintf(line,sizeof(line),"No battery reading");
+  g.setTextColor(colors.text,colors.background);g.drawString(line,cx,88,1);
+  auto row=[&](int y,const char *label,const char *text) {
+    g.setTextDatum(top_left);g.setTextColor(colors.muted,colors.background);g.drawString(label,8,y,1);
+    g.setTextDatum(top_right);g.setTextColor(colors.text,colors.background);g.drawString(text,g.width()-8,y,1);
+  };
+  const int length=versionLength(runtime);
+  snprintf(line,sizeof(line),"%.*s",length,runtime);row(114,"Firmware",line);
+  snprintf(line,sizeof(line),"%u",launches);row(132,"Launches",line);
   constexpr float MIB=1048576.f;
-  if(flash.total)snprintf(line,sizeof(line),"Total %.2f MiB",flash.total/MIB);else snprintf(line,sizeof(line),"Total unavailable");
-  g.drawString(line,cx,171,1);
-  if(flash.appKnown())snprintf(line,sizeof(line),"App %.2f/%.2f MiB",flash.app/MIB,flash.slot/MIB);else snprintf(line,sizeof(line),"App unavailable");
-  g.drawString(line,cx,187,1);
-  if(flash.appKnown())snprintf(line,sizeof(line),"App free %.2f MiB",(flash.slot-flash.app)/MIB);else snprintf(line,sizeof(line),"App free unavailable");
-  g.drawString(line,cx,203,1);
-  g.setTextColor(colors.muted,colors.background);g.drawString("App = firmware slot",cx,218,1);
-  footer(g,"A Done");
-}
-// What the unit runs, for an owner and for support: the firmware release and
-// its build, the unit's ID (its MAC, also its USB serial number) and how many
-// pulls its history holds.
-inline void about(lgfx::LGFXBase &g,const char *deviceId,unsigned pulls) {
-  const int cx=g.width()/2;
-  heading(g,"About");
-  const int length=versionLength(runtime);char line[32];
-  g.setTextColor(colors.muted,colors.background);g.drawString("Firmware",cx,38,1);
-  snprintf(line,sizeof(line),"%.*s",length,runtime);
-  g.setTextColor(colors.accent,colors.background);g.drawString(line,cx,52,4);
-  g.setTextColor(colors.faint,colors.background);g.drawString(runtime[length]?runtime+length+1:"",cx,82,1);
-  g.setTextColor(colors.muted,colors.background);g.drawString("Device ID",cx,108,1);
-  g.setTextColor(colors.text,colors.background);g.drawString(deviceId,cx,122,1);
-  g.setTextColor(colors.muted,colors.background);g.drawString("Pulls saved",cx,148,1);
-  snprintf(line,sizeof(line),"%u",pulls);
-  g.setTextColor(colors.text,colors.background);g.drawString(line,cx,162,2);
-  g.setTextColor(colors.muted,colors.background);g.drawString("launchlab.beywatch.gg",cx,200,1);
+  if(flash.appKnown())snprintf(line,sizeof(line),"%.2f/%.2f MB",flash.app/MIB,flash.slot/MIB);else snprintf(line,sizeof(line),"--");
+  row(150,"App",line);
+  row(168,"ID",deviceId);
+  g.setTextDatum(top_center);
+  g.setTextColor(colors.muted,colors.background);g.drawString("launchlab.beywatch.gg",cx,194,1);
+  g.setTextColor(colors.faint,colors.background);g.drawString(runtime[length]?runtime+length+1:"",cx,208,1);
   footer(g,"A Back");
 }
 inline void wipe(lgfx::LGFXBase &g,const WipeConfirmation &flow,uint32_t now,bool failed,bool blocked,bool complete) {
@@ -418,20 +395,17 @@ inline void wearCheck(lgfx::LGFXBase &g,const WearCheck::Session &wear,const Wea
     heading(g,"String wear check");
     g.drawRoundRect(8,31,g.width()-16,58,5,colors.accent);
     char line[28];
-    if(WearCheck::FRESH_BASELINE_RPM>0.0f) {
-      snprintf(line,sizeof(line),"AVG RETRACT %u%%",unsigned(std::lround(WearCheck::healthPercent(wear.overallMean()))));
-    } else {
-      snprintf(line,sizeof(line),"AVG RETRACTION");
-    }
+    if(WearCheck::FRESH_BASELINE_RPM>0.0f)
+      snprintf(line,sizeof(line),"%u%% of new",unsigned(std::lround(WearCheck::healthPercent(wear.overallMean()))));
+    else snprintf(line,sizeof(line),"Average");
     g.setTextColor(colors.muted,colors.background);
     g.drawString(line,cx,35,1);
     snprintf(line,sizeof(line),"%ld",std::lround(wear.overallMean()));
     g.setTextColor(colors.number,colors.background);
     g.drawString(line,cx,46,4);
-    snprintf(line,sizeof(line),"RPM  (med %ld)",std::lround(wear.overallMedianMean()));
     g.setTextColor(colors.muted,colors.background);
-    g.drawString(line,cx,76,1);
-    // By the direction each stage asked for (2/3 Pull Down, 3/3 Pull Up).
+    g.drawString("RPM",cx,76,1);
+    // By where the string pointed (2/3 String down, 3/3 String up).
     const char *stageNames[WearCheck::STAGES]={"Level","Down","Up"};
     for(unsigned s=0;s<WearCheck::STAGES;++s) {
       const int y=93+int(s)*40;
@@ -457,16 +431,16 @@ inline void wearCheck(lgfx::LGFXBase &g,const WearCheck::Session &wear,const Wea
   const auto outcome=wear.lastOutcome();
   if(outcome==WearCheck::Outcome::RejectedLevel) {
     g.setTextColor(colors.warning,colors.background);
-    g.drawString("Retry: hold 0-12 deg",cx,50,1);
+    g.drawString("Retry: hold level",cx,50,1);
   } else if(outcome==WearCheck::Outcome::RejectedVert) {
     g.setTextColor(colors.warning,colors.background);
-    g.drawString("Retry: hold 90 deg",cx,50,1);
+    g.drawString("Retry: tilt to 90",cx,50,1);
   } else if(outcome==WearCheck::Outcome::RejectedFlip) {
     g.setTextColor(colors.warning,colors.background);
-    g.drawString("Retry: flip 180 deg",cx,50,1);
+    g.drawString("Retry: turn it over",cx,50,1);
   } else if(outcome==WearCheck::Outcome::RejectedNoImu) {
     g.setTextColor(colors.warning,colors.background);
-    g.drawString("Retry: wait for IMU",cx,50,1);
+    g.drawString("Retry: wait a moment",cx,50,1);
   } else if(outcome==WearCheck::Outcome::EarlyRelease) {
     g.setTextColor(colors.warning,colors.background);
     g.drawString("Retry: hold longer",cx,50,1);
@@ -529,6 +503,6 @@ inline void wearCheck(lgfx::LGFXBase &g,const WearCheck::Session &wear,const Wea
     g.setTextColor(colors.muted,colors.background);
     g.drawString(mount,cx,210,1);
   }
-  footer(g,"A Reset  Hold B Back");
+  footer(g,wear.totalAccepted()?"A Undo  Hold B Back":"Hold B Back");
 }
 }

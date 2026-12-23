@@ -38,6 +38,16 @@ public:
     lastLaunchMs_=now;++generation_;return true;
   }
   void newSession(){forceSession_=true;}
+  // The newest `count` pulls of `later` after this history's own, in sessions
+  // of their own: this one loaded only after they were taken.
+  void join(const PracticeHistory &later,uint32_t count,const PracticeHistory * =nullptr) {
+    for(unsigned i=std::min(count,uint32_t(later.launchCount_));i--;) {
+      const auto &r=*later.recent(i);const auto *before=later.recent(i+1);
+      if(!before || before->session!=r.session)forceSession_=true;
+      accept(seenDeviceCount_+1,true,r.rpm,later.lastLaunchMs_-(later.recent()->seconds-r.seconds)*1000);
+    }
+    seenDeviceCount_=later.seenDeviceCount_;forceSession_=later.forceSession_;
+  }
   bool sessionPending()const{return forceSession_;}
   unsigned size()const{return launchCount_;}
   unsigned sessions()const{return sessionCount_;}
@@ -73,32 +83,37 @@ public:
     put32(checksum(out.data(),IMAGE_BYTES-4));
   }
   bool decode(const uint8_t *data,unsigned length) {
+    auto candidate=std::unique_ptr<PracticeHistory>(new(std::nothrow) PracticeHistory);
+    if(!candidate || !candidate->decodeFresh(data,length))return false;
+    // Uptime cannot span a power cycle: next accepted pull begins a new session.
+    *this=*candidate;return true;
+  }
+  // decode() without a second history in memory: for a new object, which a
+  // refused record leaves half filled.
+  bool decodeFresh(const uint8_t *data,unsigned length) {
     if(length!=IMAGE_BYTES)return false;
     unsigned p=0;
     auto get32=[&](){uint32_t v=0;for(unsigned b=0;b<4;++b)v|=uint32_t(data[p++])<<(8*b);return v;};
     auto real=[&](){uint32_t v=get32();float f;std::memcpy(&f,&v,4);return f;};
     if(get32()!=0x4c505231u || get32()!=1 || get32()!=IMAGE_BYTES)return false;
-    auto candidate=std::unique_ptr<PracticeHistory>(new(std::nothrow) PracticeHistory);
-    if(!candidate)return false;
-    candidate->generation_=get32();candidate->lastLaunch_=get32();candidate->lastSession_=get32();
-    candidate->launchCount_=get32();candidate->launchNext_=get32();candidate->sessionCount_=get32();candidate->sessionNext_=get32();
-    if(candidate->launchCount_>LAUNCH_CAPACITY || candidate->launchNext_>=LAUNCH_CAPACITY ||
-       candidate->sessionCount_>SESSION_CAPACITY || candidate->sessionNext_>=SESSION_CAPACITY)return false;
-    for(auto &r:candidate->launches_){r.number=get32();r.session=get32();r.rpm=real();r.seconds=get32();}
-    for(auto &s:candidate->sessions_){s.number=get32();s.count=get32();s.milliSum=get32();s.milliSum|=uint64_t(get32())<<32;s.best=real();s.seconds=get32();}
+    generation_=get32();lastLaunch_=get32();lastSession_=get32();
+    launchCount_=get32();launchNext_=get32();sessionCount_=get32();sessionNext_=get32();
+    if(launchCount_>LAUNCH_CAPACITY || launchNext_>=LAUNCH_CAPACITY ||
+       sessionCount_>SESSION_CAPACITY || sessionNext_>=SESSION_CAPACITY)return false;
+    for(auto &r:launches_){r.number=get32();r.session=get32();r.rpm=real();r.seconds=get32();}
+    for(auto &s:sessions_){s.number=get32();s.count=get32();s.milliSum=get32();s.milliSum|=uint64_t(get32())<<32;s.best=real();s.seconds=get32();}
     if(get32()!=checksum(data,IMAGE_BYTES-4))return false;
-    if((candidate->launchCount_==0)!=(candidate->sessionCount_==0))return false;
-    for(unsigned i=0;i<candidate->launchCount_;++i) {
-      const auto &r=*candidate->recent(i);
-      if(!validRpm(r.rpm) || r.number!=candidate->lastLaunch_-i || !r.session || r.session>candidate->lastSession_)return false;
+    if((launchCount_==0)!=(sessionCount_==0))return false;
+    for(unsigned i=0;i<launchCount_;++i) {
+      const auto &r=*recent(i);
+      if(!validRpm(r.rpm) || r.number!=lastLaunch_-i || !r.session || r.session>lastSession_)return false;
     }
-    for(unsigned i=0;i<candidate->sessionCount_;++i) {
-      const auto &s=*candidate->session(i);
-      if(s.number!=candidate->lastSession_-i || !s.count || !validRpm(s.best) ||
+    for(unsigned i=0;i<sessionCount_;++i) {
+      const auto &s=*session(i);
+      if(s.number!=lastSession_-i || !s.count || !validRpm(s.best) ||
          !validRpm(s.mean()) || s.mean()>s.best+0.01f)return false;
     }
-    // Uptime cannot span a power cycle: next accepted pull begins a new session.
-    *this=*candidate;return true;
+    return true;
   }
   static uint32_t checksum(const uint8_t *data,unsigned n) {
     uint32_t value=2166136261u;for(unsigned i=0;i<n;++i)value=(value^data[i])*16777619u;return value;

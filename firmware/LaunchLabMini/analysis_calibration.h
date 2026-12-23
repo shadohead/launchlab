@@ -5,7 +5,8 @@
 // Little-endian calibration archives. Raw observations consume sample storage;
 // their time deltas preserve quiet intervals without padding. LLC9 preserves
 // LLC8 pitch provenance and distinguishes interrupted runs from timeouts.
-// LLCA stores the active stamina forecast in compact checkpoint slots.
+// LLCA stores the active forecast in compact checkpoint slots; the source id
+// says which one it was (early_spin.h).
 namespace Calibration {
 constexpr size_t HEADER = 96 + Decay::Record::BYTES, MAX_BYTES = HEADER + 5 * Decay::MAX_SAMPLES + 4;
 struct Preview {

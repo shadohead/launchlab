@@ -38,7 +38,9 @@ struct Knobs {
   uint8_t dimLevel=0;   // l: 0 shipped (10%, raw 26); 1-26 raw backlight value while dimmed
   uint8_t restS=0;      // r: 0 shipped (30 s); else seconds still before the optical ADC rests
   uint8_t push=0;       // p: 0 shipped (changed rows only), 1 every frame whole (before 0.20.6)
-  uint8_t spare[7]={};
+  uint8_t pages=0;      // s: 0 shipped (the ADC rests on the lists too), 1 on Main alone (before 1.0.0)
+  uint8_t advert=0;     // v: 0 shipped (Bluetooth advertises slowly while unused), 1 always fast (before 1.0.0)
+  uint8_t spare[5]={};
   bool operator==(const Knobs &o)const{return !std::memcmp(this,&o,sizeof(*this));}
 };
 static_assert(sizeof(Knobs)==16,"knobs are stored as 16 bytes");
@@ -64,6 +66,8 @@ inline bool parse(const char *text,Knobs &out) {
       case 'l':if(v<0 || v>26)return false;k.dimLevel=uint8_t(v);break;
       case 'r':if(v<0 || v>255)return false;k.restS=uint8_t(v);break;
       case 'p':if(v<0 || v>1)return false;k.push=uint8_t(v);break;
+      case 's':if(v<0 || v>1)return false;k.pages=uint8_t(v);break;
+      case 'v':if(v<0 || v>1)return false;k.advert=uint8_t(v);break;
       default:return false;
     }
   }
@@ -71,7 +75,7 @@ inline bool parse(const char *text,Knobs &out) {
 }
 inline int format(const Knobs &k,char *out,size_t n) {
   char b[8];if(k.backlight<0)std::snprintf(b,sizeof(b),"b-");else std::snprintf(b,sizeof(b),"b%d",k.backlight);
-  return std::snprintf(out,n,"%s a%u c%u f%u i%u d%u l%u r%u p%u",b,k.adc,k.cpu,k.frameMs,k.imuMs,k.dimS,k.dimLevel,k.restS,k.push);
+  return std::snprintf(out,n,"%s a%u c%u f%u i%u d%u l%u r%u p%u s%u v%u",b,k.adc,k.cpu,k.frameMs,k.imuMs,k.dimS,k.dimLevel,k.restS,k.push,k.pages,k.advert);
 }
 
 inline uint32_t crc32(const uint8_t *p,size_t n,uint32_t crc=0) {

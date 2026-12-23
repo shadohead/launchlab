@@ -65,8 +65,11 @@ HISTORY_STATUS = format_of(SKETCH, 'HISTORY_STATUS')
 class Unit:
     """NVS, the history log and RAM for history, bests and the power log."""
 
-    def __init__(self, fixed, virgin_check=True):
+    def __init__(self, fixed, virgin_check=True, retry_loads=True, own_sequence=True):
         self.fixed, self.virgin_check = fixed, virgin_check
+        # Without its own sequence, the sector opened after a refused write and a restart ties with the refused one: a boot reads the older.
+        self.own_sequence, self.refused, self.tied = own_sequence, False, False
+        self.retry_loads, self.fail_write = retry_loads, 0  # `!logfail`; the retry's record behind a gap a boot cannot cross
         self.spaces = True  # NVS has namespaces (an old Wipe all keeps them; the core's erase does not)
         # NVS: (value boot compares, content) or None. The log: type -> (mirrored, content).
         self.nvs = {'history': (5, (6000,) * 5), 'bests': (2, 9000.0), 'power': (1007, 7)}
@@ -85,6 +88,7 @@ class Unit:
 
     def boot(self):
         self.boot_id += 1
+        self.tied, self.refused = self.refused and not self.own_sequence, False
         self.lost = not self.spaces
         if self.fixed and self.virgin_check and self.lost:  # disown(): lost, not wiped
             self.log = {k: (0, v[1]) for k, v in self.log.items()}
@@ -112,8 +116,15 @@ class Unit:
         if rpm > self.best:
             self.best, self.revision = rpm, self.revision + 1
         # The coalesced save: to the log, mirrored to what NVS holds.
+        failed, self.fail_write = self.fail_write, 0
+        self.refused = self.refused or bool(failed)
+        if self.tied:
+            return failed
+        if failed and not self.retry_loads:
+            return failed
         self.log['history'] = (self.saved_generation, tuple(self.history))
         self.log['bests'] = (self.saved_revision, self.best)
+        return failed
 
     def mirror(self, refused):
         history = self.generation == self.saved_generation or not refused
@@ -188,6 +199,10 @@ class Dev:
             if arg == 'clear':
                 u.best, u.revision = 0.0, u.revision + 1
             return self.emit(render(BESTS, {'standard_three': u.best, 'revision': u.revision}))
+        if cmd == 'logfail':
+            assert format_of(HIL, 'HIL_OK logfail') == 'HIL_OK logfail %u'
+            u.fail_write = int(arg)
+            return self.emit(f'HIL_OK logfail {arg}')
         if cmd == 'nvs':
             return self.emit('HIL_OK nvs clear')
         raise AssertionError(f'unexpected !{line}')
@@ -214,8 +229,8 @@ class Pull:
 
 
 class Rig:
-    def __init__(self, fixed, virgin_check=True):
-        self.unit = Unit(fixed, virgin_check)
+    def __init__(self, fixed, virgin_check=True, retry_loads=True, own_sequence=True):
+        self.unit = Unit(fixed, virgin_check, retry_loads, own_sequence)
         self.dev = Dev(self.unit)
         self.boot_id, self.scenario, self.checks = None, {}, []
 
@@ -235,15 +250,16 @@ class Rig:
         return {'boot_id': f'{self.unit.boot_id:08x}'}
 
     def pull(self, optical, motion=None):
-        self.unit.pull(float(optical.expected_rpm))
+        if self.unit.pull(float(optical.expected_rpm)):
+            self.dev.emit('HISTORY_SAVE ok=0 generation=0 duration_us=1 store=log')
         return Pull()
 
     def check_pull(self, r, tolerance=0.03):
         pass
 
 
-def run(fixed, virgin_check=True):
-    rig = Rig(fixed, virgin_check)
+def run(fixed, virgin_check=True, retry_loads=True, own_sequence=True):
+    rig = Rig(fixed, virgin_check, retry_loads, own_sequence)
     with mock.patch.object(scenarios.time, 'sleep', lambda s: None):
         scenarios.nvs_erased(rig)
     return rig
@@ -273,6 +289,16 @@ class NvsErased(unittest.TestCase):
         rig = run(fixed=True, virgin_check=False)
         failed = {c[0] for c in rig.checks if not c[1]}
         self.assertTrue(LOST <= failed and not WIPED & failed, failed)
+
+    def test_fails_where_a_save_after_a_refused_write_is_not_loaded(self):
+        rig = run(fixed=True, retry_loads=False)
+        failed = {c[0] for c in rig.checks if not c[1]}
+        self.assertTrue({'refused sector sequence: the next boot has the pull', 'refused record header: the next boot has the pull'} <= failed, failed)
+
+    def test_fails_where_a_save_after_that_restart_is_not_loaded(self):
+        rig = run(fixed=True, own_sequence=False)
+        failed = {c[0] for c in rig.checks if not c[1]}
+        self.assertEqual(failed, {'refused sector sequence: the boot after that has the next pull too', 'refused record header: the boot after that has the next pull too'})
 
     def test_it_runs_in_hil_all(self):
         run_hil = (TOOLS / 'run_hil.py').read_text()

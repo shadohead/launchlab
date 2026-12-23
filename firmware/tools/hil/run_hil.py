@@ -28,7 +28,7 @@ import scenarios  # noqa: E402
 REPO = Path(__file__).resolve().parents[3]
 DEFAULT = ['normal', 'hard', 'weak', 'back_to_back', 'rearm', 'history_save_pull', 'long_save_pull', 'adc_stall', 'frame_rows', 'power_log_pull', 'standby', 'sleep_blockers', 'imu_timeline',
            'imu_faults', 'imu_faults_pull', 'imu_backlog', 'settings', 'about_page', 'battery_icon', 'min_rpm', 'bluetooth_off', 'ble_tap', 'battle', 'battle_air', 'bluetooth_storage', 'themes', 'milestones', 'request_burst', 'effect_set', 'nvs_tight', 'restore_partial', 'nvs_erased',
-           'effect_times', 'effect_bench_fixed', 'loaded_store', 'songs', 'wear_check', 'training', 'mic_page', 'stray_bytes']
+           'effect_times', 'effect_bench_fixed', 'loaded_store', 'songs', 'wear_check', 'training', 'mic_page', 'spins', 'stray_bytes']
 # effect_stages needs a BEST_EFFECT_PROFILE build (!effectstages); run it by name on one.
 
 

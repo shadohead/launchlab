@@ -31,13 +31,13 @@ firmware/SYNC.json marks that copy: there the PRIVATE_ONLY suites are not
 run, and their files must not be present.
 """
 import argparse
-import concurrent.futures
 import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import queue
 import shlex
 import shutil
 import signal
@@ -73,23 +73,39 @@ VQF_SUITES = '''
 decay_models decay_record stopped_estimate analysis_rpm_filter analysis_mode analysis_ui
 relative_pitch audio_metadata audio_metadata_store settings_save
 accel_range bmi270_fifo i2c_bus_recovery appearance nvs_budget best_effect_sound
-device_backup device_restore device_wipe wipe_confirmation sticks3 sticks3_level sticks3_power
-motion_activity sensor_idle launch_feedback launch_motion motion_replay
+device_backup device_restore device_wipe wipe_confirmation sticks3 sticks3_level bey_compass sticks3_power
+motion_activity low_battery sensor_idle launch_feedback launch_motion motion_replay
 motion_store practice_history practice_store orientation_estimator
 mount_orientation mount_orientation_setting analog_tachometer swing_reset
-edge_start edge_interpolation sound_interference start_mark_reference startup_single_peak paired_rpm_estimators rpm_hardening
+edge_start edge_interpolation sound_interference start_mark_reference mark_light startup_single_peak paired_rpm_estimators rpm_hardening
 rpm_estimator_setting sensor_profile_setting display_flip wake_ui_state controls
 controls_ui power_diagnostics weak_slowdown power_signal_recovery store_presence
 practice_views history_idle_checkpoint usb_awake usb_tx hil_resync
 usb_command_guard pm1_idle power_key palette milestones physical_effects classic_effects
-elemental_effects effect_set effect_set_compat milestone_rollback flash_log history_log_compat
+elemental_effects effect_set effect_set_compat milestone_rollback flash_log storage_faults history_log_compat
 eva_effects slayer_effects ninja_effects nier_effects sorcery_effects
 aura_effects alchemy_effects phantom_effects armory_effects grimoire_effects ripsaw_effects corsair_effects reaper_effects
-fx_effects fx_sound fx_music music_stream fx_fuzz fx_share effect_store loaded_compat loaded_effects fx_transfer
+fx_effects fx_sound fx_music music_stream fx_fuzz fx_share effect_store effect_store_compat loaded_compat loaded_effects fx_transfer
 shake_wake wear_check rpm_curve power_lab frame_rows celebration_pacing adc_clock mic_rpm mic_view mic_session
-dark_display ble_security ble_battle_pass ble_motion bluetooth_setting radio_calibration
-battle_beacon rival_book battle_session battle_ui training training_ui
+dark_display ble_advertising ble_security ble_battle_pass ble_motion bluetooth_setting radio_calibration
+battle_beacon rival_book battle_session battle_table battle_ui training training_ui
+spin_forecast previous_forecast spin_history spin_history_curves
 '''.split()
+
+# CPU seconds of the suites that take longest, compiled from scratch (Apple M2 Max, 2026-12-22). They only set the
+# order: the longest start first, so that none of them is left running alone at the end.
+SUITE_SECONDS = {
+    'test_appearance': 40, 'check_ui_render': 36, 'test_fx_effects': 34, 'test_fx_fuzz': 27, 'check_best_sound_pipeline': 20,
+    'test_fx_share': 18, 'test_fx_sound': 17, 'test_loaded_effects': 11, 'test_firmware_proof': 11, 'check_restore_pipeline': 11,
+    'test_fx_music': 11, 'check_pm1_idle': 11, 'test_best_effect_sound': 10, 'test_device_backup': 10, 'test_release_gate': 10,
+    'test_sound_interference': 10, 'check_backup_export': 9, 'test_music_stream': 9, 'test_effect_store': 9,
+    'check_start_floor_replays': 9, 'test_sync_public_firmware': 8, 'check_save_paths': 7, 'test_firmware_channels': 6,
+    'check_paired_rpm_replays': 6, 'test_captured_replay_runner': 5, 'test_device_restore': 5, 'test_gate_evidence': 5,
+}
+
+# Of those, the ones that draw with BestEffectUI::Renderer. Compiling its draw() takes half a minute, so they link
+# one compiled copy (firmware/tests/effect_renderer.cpp).
+RENDERER_SUITES = [name for name in VQF_SUITES if name.endswith('_effects') and name != 'loaded_effects'] + ['appearance']
 
 # Libraries a VQF suite links besides the filter: share codes are zlib streams; appearance draws its themes on threads.
 SUITE_LIBS = {'fx_share': ['-lz'], 'appearance': ['-pthread']}
@@ -105,18 +121,18 @@ pm1_idle power_key_pipeline idle_power_pipeline sensor_idle_pipeline save_paths
 cpu_power_pipeline hil_isolation mic_isolation usb_flush hil_rig_upload usb_command_pipeline
 ui_render hil_themes hil_milestones hil_commands usb_config wear_pipeline usb_standby_pipeline keep_awake status_feeds
 codec_handover sleep_scale hil_since_boot main_layout listing_pipeline restore_pipeline backup_export hil_power_bounds hil_stalled_transfers
-analysis_pipeline analysis_lifecycle analysis_worker analysis_result_persistence calibration_export analysis_release training_pipeline
+analysis_pipeline analysis_lifecycle spin_history_pipeline analysis_worker analysis_result_persistence calibration_export analysis_release forecast_score training_pipeline ble_link page_overlays press_aim
 '''.split()
 
 # Python unit tests: the private-corpus runner's synthetic contracts (no
 # private data), the mic capture tool, the release gate, its orchestration plan and its evidence keys, the since-boot check, the host suite's
 # compile cache, the build gate, the build's static RAM check and its wrapped-function check, the HIL settings walk, the public
 # repo's include layout, the CI checkout's frozen releases, the rig's status read, the HIL preflight, the mic stop wait,
-# the mic page's IMU gaps, nvs_tight's history fill, restore_partial's checks, nvs_erased against a firmware model, boot notices after a restart that lost its USB output, min_rpm's snapshot order, milestone rows naming added effects, Training's held pull, the host's USB wedge recovery, the unit flashing tool and its ledger, the contributor proof and the public sync.
+# the mic page's IMU gaps, nvs_tight's history fill, restore_partial's checks, nvs_erased against a firmware model, boot notices after a restart that lost its USB output, min_rpm's snapshot order, milestone rows naming added effects, Training's held pull, the host's USB wedge recovery, the unit flashing tool and its ledger, the contributor proof, the public sync, and this runner's inputs and order.
 PYTHON_TESTS = ('captured_replay_runner mic_capture release_gate release_gate_plan gate_evidence hil_since_boot firmware_channels host_cc_cache build_gate '
                 'static_ram link_wraps hil_overhead hil_settings_walk public_layout ci_checkout hil_status_read hil_preflight hil_mic_stop_wait hil_mic_gaps hil_history_fill hil_restore_partial hil_nvs_erased '
                 'hil_boot_notice hil_snapshot_order hil_milestone_list hil_held_pull hil_usb_recovery flash_unit '
-                'firmware_proof sync_public_firmware host_suite_inputs toolchain').split()
+                'firmware_proof sync_public_firmware host_suite_inputs host_suite_runner toolchain').split()
 
 # Replay checks on firmware/evidence: (check script, replay source or None).
 REPLAY_CHECKS = [
@@ -125,6 +141,7 @@ REPLAY_CHECKS = [
     ('check_tcrt_sensitivity', 'replay_sticks3.cpp'),
     ('check_paired_rpm_replays', None),
     ('check_start_floor_replays', 'replay_sticks3.cpp'),
+    ('check_clipped_replays', 'replay_sticks3.cpp'),
 ]
 
 NOT_IN_HOST_SUITE = {
@@ -138,6 +155,8 @@ RECORDINGS = 'replays the pull recordings in firmware/evidence, which stay priva
 PRIVATE_ONLY = {
     **{check: RECORDINGS for check, _ in REPLAY_CHECKS},
     'check_wear_pipeline': RECORDINGS,
+    'check_forecast_score': 'scores against launches measured in the owner\'s videos, which stay private',
+    'test_spin_history_curves': "replays the owner's filmed launches, which stay private",
     'test_sound_interference': 'replays the song-coupling captures in firmware/evidence, which stay private',
     **{f'test_{name}': 'the original RPM board firmware (firmware/LaunchLabRpm) is not published'
        for name in RPM_BOARD_SUITES},
@@ -154,6 +173,8 @@ PRIVATE_ONLY = {
 }
 # Files in firmware/tests that stay private without a suite of their own.
 PRIVATE_FILES = {
+    'fixtures/spin_forecast/launches.json': "launches measured in the owner's videos",
+    'fixtures/spin_history_heard.txt': "the owner's filmed launches",
     'check_captured_replays.py': 'private recordings',
     'replay_captured_detector.cpp': 'replays private recordings',
     'replay_launch.cpp': 'replays recordings with the original RPM board detector',
@@ -173,24 +194,64 @@ class Suite:
 
 
 class SharedStep:
-    """A command several suites need, run once by the first suite that reaches it."""
+    """A command several suites need. It runs once, as work of its own (Runner.run_all)."""
     def __init__(self, name, command):
         self.name, self.command = name, command
-        self.lock = threading.Lock()
-        self.result = None
+        self.result = None  # (exit status, output) once it ran
 
-    def run(self, execute):
-        with self.lock:
-            if self.result is None:
-                returncode, output = execute(self.command)
-                self.result = returncode, output
-                return returncode, output
-        returncode, _ = self.result
-        return returncode, '' if returncode == 0 else f'shared step {self.name} failed; its output is above\n'
+    def ready(self):
+        return True
+
+    def go_on(self, runner):
+        try:
+            self.result = runner.execute(self.command, runner.suite_env(self.name))
+        except Exception as error:
+            self.result = 1, f'{type(error).__name__}: {error}\n'
+
+    def take(self):
+        """The result for one suite. A failure is explained by the first that asks: 130 suites link the filter."""
+        result = self.result
+        if result[0] != 0:
+            self.result = result[0], f'{self.name} failed; another suite above or below has its output\n'
+        return result
+
+
+class Progress:
+    """One suite on its way through its steps."""
+    def __init__(self, suite):
+        self.suite, self.next, self.seconds, self.output = suite, 0, 0.0, []
+
+    def ready(self):
+        step = self.suite.steps[self.next]
+        return not isinstance(step, SharedStep) or step.result is not None
+
+    def go_on(self, runner):
+        """Run the steps left; the suite's result, or None when it has to wait for a shared step."""
+        start = time.monotonic()
+        try:
+            env = runner.suite_env(self.suite.name)
+            while self.next < len(self.suite.steps):
+                if not self.ready():
+                    self.seconds += time.monotonic() - start
+                    return None
+                step = self.suite.steps[self.next]
+                self.next += 1
+                shared = isinstance(step, SharedStep)
+                returncode, output = step.take() if shared else runner.execute(step, env)
+                self.output.append(output)
+                if returncode != 0:
+                    self.output.append(f'FAILED (exit {returncode}): {" ".join(step.command if shared else step)}\n')
+                    break
+            else:
+                returncode = 0
+        except Exception as error:  # a broken step is a failed suite, not a crashed run
+            returncode = 1
+            self.output.append(f'{type(error).__name__}: {error}\n')
+        return self.suite, returncode == 0, self.seconds + time.monotonic() - start, ''.join(self.output)
 
 
 def suites(build, cxx):
-    """Every suite, longest first so the slow ones do not finish last."""
+    """Every suite. Runner.run_all starts the longest first (SUITE_SECONDS), whatever their order here."""
     result = []
     for check, replay in REPLAY_CHECKS:
         if replay is None:
@@ -219,12 +280,18 @@ def suites(build, cxx):
     vqf_flags = [*SANITIZE, '-DVQF_SINGLE_PRECISION', *INCLUDES]
     vqf = SharedStep('vqf.o', [*cxx, *vqf_flags, '-c', 'firmware/LaunchLabMini/src/vqf/vqf.cpp',
                                '-o', str(build / 'vqf.o')])
+    # The Best celebrations' renderer, once for the suites that draw with it, without fused
+    # multiply-adds like the device's build of it (best_effect_ui.h).
+    renderer = SharedStep('effect_renderer.o', [*cxx, *vqf_flags, '-ffp-contract=off', '-c', f'{TESTS}/effect_renderer.cpp',
+                                                '-o', str(build / 'effect_renderer.o')])
     for name in VQF_SUITES:
-        exe = str(build / name)
+        exe, draws = str(build / name), name in RENDERER_SUITES
         result.append(Suite(f'test_{name}', [
-            [*cxx, *vqf_flags, '-c', f'{TESTS}/test_{name}.cpp', '-o', f'{exe}.o'],
-            vqf,
-            [*cxx, *SANITIZE, f'{exe}.o', str(build / 'vqf.o'), *SUITE_LIBS.get(name, []), '-o', exe],
+            [*cxx, *vqf_flags, *(['-DBEST_EFFECT_DRAW_LINKED'] if draws else []),
+             '-c', f'{TESTS}/test_{name}.cpp', '-o', f'{exe}.o'],
+            vqf, *([renderer] if draws else []),
+            [*cxx, *SANITIZE, f'{exe}.o', *([str(build / 'effect_renderer.o')] if draws else []), str(build / 'vqf.o'),
+             *SUITE_LIBS.get(name, []), '-o', exe],
             [exe]], [f'test_{name}.cpp']))
     # The production optical owner on the synchronous ESP-IDF stand-ins.
     exe = str(build / 'acquisition_owner')
@@ -297,30 +364,54 @@ class Runner:
         self.processes = set()
         self.stopping = False
 
-    def run(self, suite):
-        start = time.monotonic()
-        try:
-            return self.run_steps(suite, start)
-        except Exception as error:  # a broken step is a failed suite, not a crashed run
-            return suite, False, time.monotonic() - start, f'{type(error).__name__}: {error}\n'
+    def run_all(self, selected, jobs):
+        """Run the suites, and the shared steps they need, on `jobs` threads; yield each suite's
+        (suite, passed, seconds, output) as it ends.
 
-    def run_steps(self, suite, start):
-        output = []
-        # Each suite's temporary files stay in its own directory, removed with the run.
-        env = dict(self.env, TMPDIR=str(self.build / 'tmp' / suite.name))
+        Shared steps start first, then the suites, longest first (SUITE_SECONDS). A suite that comes
+        to a shared step still to finish goes back to its place in line, so no thread stands still for it.
+        """
+        shared = dict.fromkeys(step for suite in selected for step in suite.steps if isinstance(step, SharedStep))
+        order = [*shared, *(Progress(suite) for suite in
+                            sorted(selected, key=lambda suite: -SUITE_SECONDS.get(suite.name, 0)))]
+        line, place = list(order), {work: i for i, work in enumerate(order)}
+        changed, results = threading.Condition(self.lock), queue.SimpleQueue()
+
+        def worker():
+            while True:
+                with changed:
+                    while (work := next((w for w in line if w.ready()), None)) is None:
+                        if not line:
+                            return
+                        changed.wait()
+                    line.remove(work)
+                result = work.go_on(self)
+                with changed:
+                    if result is None and isinstance(work, Progress):
+                        line.append(work)
+                        line.sort(key=place.get)
+                    changed.notify_all()
+                if result is not None:
+                    results.put(result)
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(order)))]
+        for thread in threads:
+            thread.start()
+        try:
+            for _ in selected:
+                yield results.get()
+        except BaseException:
+            self.stop()  # what is left ends at once: execute() starts nothing more
+            raise
+        finally:
+            for thread in threads:
+                thread.join()
+
+    def suite_env(self, name):
+        """Each suite's temporary files stay in its own directory, removed with the run."""
+        env = dict(self.env, TMPDIR=str(self.build / 'tmp' / name))
         os.makedirs(env['TMPDIR'], exist_ok=True)
-        for step in suite.steps:
-            if isinstance(step, SharedStep):
-                returncode, out = step.run(lambda command: self.execute(command, env))
-                command = step.command
-            else:
-                returncode, out = self.execute(step, env)
-                command = step
-            output.append(out)
-            if returncode != 0:
-                output.append(f'FAILED (exit {returncode}): {" ".join(command)}\n')
-                return suite, False, time.monotonic() - start, ''.join(output)
-        return suite, True, time.monotonic() - start, ''.join(output)
+        return env
 
     def execute(self, command, env):
         with self.lock:
@@ -501,12 +592,10 @@ def run_suite(args, build):
           f'{f" ({len(not_run)} private-only suites are not in this public copy)" if not_run else ""}', flush=True)
     failed = []
     try:
-        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-            for future in concurrent.futures.as_completed([pool.submit(runner.run, s) for s in selected]):
-                suite, ok, seconds, output = future.result()
-                runner.report(suite, ok, seconds, output)
-                if not ok:
-                    failed.append(suite.name)
+        for suite, ok, seconds, output in runner.run_all(selected, jobs):
+            runner.report(suite, ok, seconds, output)
+            if not ok:
+                failed.append(suite.name)
     except KeyboardInterrupt:
         runner.stop()
         raise

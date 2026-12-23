@@ -309,7 +309,7 @@ LOOP_HELPER static void hilCommand(char *line) {
   if(!strcmp(cmd,"sync")){Hil::reply("HIL_SYNC reason=idle discarded=0\n");return;}
   if(!strcmp(cmd,"reset")) {
     Hil::adcBacklogAt=0;Hil::pullStartUs=0;optical().setMode(Hil::Optical::Mode::Pass);imu().setMode(Hil::Imu::Mode::Pass);
-    imu().faults.clear();Hil::nvs.fail=Hil::nvs.slow=Hil::nvs.unread=0;Hil::nvs.blind=false;Hil::nvs.armed=false;Hil::usbIdle=false;Hil::allowSleep=false;Hil::sleepDry=false;Hil::micStall=false;
+    imu().faults.clear();Hil::nvs.fail=Hil::nvs.slow=Hil::nvs.unread=0;Hil::nvs.blind=false;Hil::nvs.armed=false;Hil::usbIdle=false;Hil::hostGone=false;Hil::batteryMv=0;Hil::allowSleep=false;Hil::sleepDry=false;Hil::micStall=false;
     Hil::sleepScale=1;hilFlushPull={};Hil::refuseCapture=Hil::refuseVinUnmask=false;Hil::refuseOff=0;Hil::skipOwner=0;
     Hil::replyLine("HIL_OK reset");return;
   }
@@ -605,6 +605,13 @@ LOOP_HELPER static void hilCommand(char *line) {
     return;
   }
   if(!strcmp(cmd,"usbidle")){Hil::usbIdle=num(1)!=0;Hil::reply("HIL_OK usbidle %d\n",Hil::usbIdle);return;}
+  if(!strcmp(cmd,"hostgone")){Hil::hostGone=num(1)!=0;Hil::reply("HIL_OK hostgone %d\n",Hil::hostGone.load());return;}
+  if(!strcmp(cmd,"batt")) {
+    // A battery on its way to empty: the rig's own is on the charger.
+    const long mv=long(num(0));
+    if(mv && (mv<2500 || mv>4350)){Hil::replyLine("HIL_ERR batt 0 or 2500-4350");return;}
+    Hil::batteryMv=uint16_t(mv);Hil::reply("HIL_OK batt %ld\n",mv);return;
+  }
   if(!strcmp(cmd,"sleepok")){Hil::allowSleep=num(1)!=0;Hil::reply("HIL_OK sleepok %d\n",Hil::allowSleep.load());return;}
   if(!strcmp(cmd,"sleepdry")){Hil::sleepDry=num(1)!=0;Hil::reply("HIL_OK sleepdry %d\n",Hil::sleepDry.load());return;}
   if(!strcmp(cmd,"sleepfault")) {
@@ -763,6 +770,12 @@ LOOP_HELPER static void hilCommand(char *line) {
     // a flash failure: NVS is then the only store (sleep_blockers case 6).
     historyLog.close();Hil::reply("HIL_OK logclose open=%d\n",historyLog.isOpen());return;
   }
+  if(!strcmp(cmd,"logfail")) {
+    // !logfail <n>: the nth write from now to the spiffs partition is refused,
+    // power staying on, as a flash fault does. A history save writes its
+    // sector's sequence, the record's header, its payload and its commit mark.
+    spiffsFlash.failWriteIn=unsigned(num(0));Hil::reply("HIL_OK logfail %u\n",spiffsFlash.failWriteIn);return;
+  }
   if(!strcmp(cmd,"logstatus")) {
     // The history log: open, sectors ready, erase counts, newest records.
     uint32_t low=0,high=0;
@@ -770,7 +783,7 @@ LOOP_HELPER static void hilCommand(char *line) {
     const auto h=historyLog.log().newest(HistoryLog::History),b=historyLog.log().newest(HistoryLog::Bests),pw=historyLog.log().newest(HistoryLog::Power);
     Hil::reply("HIL_OK logstatus open=%d ready=%u erases_min=%u erases_max=%u history=%d bests=%d power=%d logged=%lu generation=%lu nvs_lost=%d from=%s,%s,%s\n",historyLog.isOpen(),
       historyLog.isOpen()?historyLog.log().readyCount():0u,unsigned(low),unsigned(high),h.found,b.found,pw.found,(unsigned long)loggedHistory,(unsigned long)practice.generation(),bootFrom.nvsLost,
-      HistoryLog::name(bootFrom.history),HistoryLog::name(bootFrom.bests),HistoryLog::name(bootFrom.power));
+      HistoryLog::name(bootFrom.history.from),HistoryLog::name(bootFrom.bests.from),HistoryLog::name(bootFrom.power));
     return;
   }
   if(!strcmp(cmd,"mirror")) {
@@ -858,20 +871,37 @@ LOOP_HELPER static void hilCommand(char *line) {
     Hil::reply("HIL_OK bests standard_three=%.1f standard_single=%.1f tcrt_three=%.1f tcrt_single=%.1f revision=%lu\n",
       personalBests.rpm[0],personalBests.rpm[1],personalBests.rpm[2],personalBests.rpm[3],(unsigned long)personalBests.revision);return;
   }
+  if(!strcmp(cmd,"spins")) {
+    // !spins: Analysis's past spins (tickSpinHistory): the open page (0 none, 1 list, 2 Compare),
+    // the list, its newest spin, Compare's verdict (SpinHistory::Verdict::Kind), the memory held,
+    // and the longest pass since the last !spins.
+    unsigned waiting=0,unreadable=0;const unsigned count=spinHistory?spinHistory->count():0;
+    for(unsigned i=0;i<count;++i){waiting+=spinHistory->waiting(i);unreadable+=spinHistory->spin(i).state==SpinHistory::State::Unreadable;}
+    const SpinHistory::Spin none,&newest=count?spinHistory->spin(0):none;SpinHistory::Verdict v;
+    if(count && spinBrowser.view()==SpinHistory::Browser::View::Compare)v=SpinHistory::judge(*spinHistory,spinBrowser.sides(*spinHistory));
+    Hil::reply("HIL_OK spins view=%u count=%u waiting=%u unreadable=%u row=%u each=%u newest=%lu end=%u seconds=%.1f launch=%.0f after_5k=%.1f verdict=%u percent=%.1f held=%u tick_max_us=%lu\n",
+      unsigned(spinBrowser.view()),count,waiting,unreadable,spinBrowser.row(),spinBrowser.each(),(unsigned long)newest.sequence,unsigned(newest.end),
+      newest.seconds(),newest.launchRpm,newest.hold(),unsigned(v.kind),v.percent,unsigned(spinHistory?sizeof(*spinHistory):0),(unsigned long)hilSpinTickUs);
+    hilSpinTickUs=0;return;
+  }
   if(!strcmp(cmd,"training")) {
     // !training: Training's record (each played drill's best stars and sets,
-    // the power base) and the open set, if any; !training clear forgets the
-    // record as a new unit has it (saved with the settings), so a scenario's
-    // stars and base do not depend on what earlier runs left.
+    // the power base), the drill and targets it is set up with (saved: as NVS
+    // has them) and the open set, if any; !training clear forgets both
+    // records as a new unit has them (saved with the settings), so a
+    // scenario's stars and base do not depend on what earlier runs left.
     const char *what=arg();
-    if(what && !strcmp(what,"clear")){trainingProgress=Training::Progress{};settingsSave.mark(SettingsSave::Training);}
+    if(what && !strcmp(what,"clear")){trainingProgress=Training::Progress{};controls.training=Training::Setup{};settingsSave.mark(SettingsSave::Training|SettingsSave::TrainingSetup);}
     char best[10*Training::Progress::SLOTS+1]="";size_t at=0;
     for(unsigned i=0;i<Training::Progress::SLOTS;++i)if(trainingProgress.sets[i])
       at+=snprintf(best+at,sizeof(best)-at,"%s%u:%u/%u",at?",":"",i,trainingProgress.best[i],trainingProgress.sets[i]);
-    const auto &run=controls.run;const bool opened=run.reps()>0;  // reps() is 0 until a drill was opened
-    Hil::reply("HIL_OK training base=%u played=%s open=%d drill=%u phase=%u count=%u reps=%u hits=%u notice=%u run_base=%.0f floor=%.0f\n",
-      unsigned(trainingProgress.base),at?best:"none",controls.page==Controls::Page::Drill,opened?unsigned(run.drill().id):255u,unsigned(run.phase()),
-      run.count(),run.reps(),run.hits(),unsigned(run.notice()),run.base(),run.floor());return;
+    const auto &run=controls.run;const bool opened=run.active();
+    const auto &setup=controls.training;const auto target=setup.target(Training::drill(controls.drillAt()));
+    Hil::reply("HIL_OK training base=%u played=%s last=%u launches=%u tilt=%u-%u power=%u-%u match=%u saved=%d open=%d drill=%u phase=%u count=%u reps=%u hits=%u notice=%u ranked=%d run_base=%.0f floor=%.0f\n",
+      unsigned(trainingProgress.base),at?best:"none",unsigned(setup.last),unsigned(setup.launches),unsigned(target.tilt.min),unsigned(target.tilt.max),
+      unsigned(target.power.min),unsigned(target.power.max),unsigned(target.match),!trainingSetupChanged(),
+      controls.page==Controls::Page::Training,opened?unsigned(run.drill().id):255u,unsigned(run.phase()),
+      run.count(),run.reps(),run.hits(),unsigned(run.notice()),run.ranked(),run.base(),run.floor());return;
   }
   if(!strcmp(cmd,"legacytable")) {
     // !legacytable write: 0.15's table record in both of its slots (mile0,

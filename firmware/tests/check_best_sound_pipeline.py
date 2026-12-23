@@ -8,6 +8,8 @@ import re
 import subprocess
 import tempfile
 
+from history_log_glue import boot_from, result_page
+
 
 def function(source, name):
     match = re.search(r"(?:LOOP_HELPER )?static [^\n{;]+\b" + name + r"\([^;]*?\)\s*\{", source)
@@ -56,6 +58,7 @@ prefix = r'''
 #include "analog_tachometer.h"
 #include "best_effect_sound.h"
 #include "sound_sync.h"
+#include "training_cue.h"
 #include "controls.h"
 #include "accel_range.h"
 #include "launch_feedback.h"
@@ -83,6 +86,7 @@ static void heap_caps_free(void *p){for(auto &a:allocations)if(a==p)a=nullptr;st
 static unsigned liveAllocations(){unsigned n=0;for(auto *a:allocations)n+=a!=nullptr;return n;}
 struct StickS3MotionAcquisition {
   bool lock(){return true;}void unlock(){}
+  template<class Trace> bool capture(uint64_t,uint64_t,float,uint32_t,Trace &){return false;}
 };
 // The speaker's timing: starting the codec takes beginUs of the loop; a clip
 // is heard from startedUs plus the output latency its DMA ring imposes.
@@ -95,14 +99,18 @@ struct SpeakerPeripheral {
   Config config(){return settings;}void config(Config c){settings=c;}
   bool isEnabled(){return true;}
   bool begin(){hostUs+=beginUs;powered=true;return true;}
-  void end(){powered=false;}
+  // M5 reports a sound over once its last samples are mixed; they are heard
+  // up to a whole DMA ring later. end() silences the amplifier at once.
+  uint64_t heardUntil=0;double lostMs=0;
+  void end(){powered=false;lostMs=heardUntil>hostUs?(heardUntil-hostUs)/1000.0:0;heardUntil=0;}
+  void finish(){playing=false;heardUntil=hostUs+SoundSync::outputUs(true)+SoundSync::outputUs(false);}
   void setVolume(unsigned){}
   bool playRaw(const int16_t *data,size_t count,unsigned,bool,unsigned,unsigned,bool){
     latencyUs=SoundSync::outputUs(playing);startedUs=hostUs;remaining=count;
     clip.assign(data,data+count);playing=true;++plays;return true;}
   bool isPlaying(){return playing;}
   bool isPlaying(uint8_t){return playing;}
-  void stop(){playing=false;++stops;}
+  void stop(){playing=false;heardUntil=0;++stops;}
   void stop(uint8_t){stop();}
   void setChannelVolume(uint8_t,uint8_t){}
   // The music channel's releases are not modelled here (test_music_stream does).
@@ -173,11 +181,13 @@ static LaunchMotion::Trace latestMotion;
 static LaunchFeedback launchFeedback;
 namespace MotionReplay {template<typename T>static uint32_t playbackDurationMs(const T &){return 0;}}
 static struct {bool prepare(unsigned){return true;}} *loadedEffects=nullptr;static bool screenReady=true;
-static bool dirty=false,motionPending=false,celebrationSound=false,soundPreview=false;
+static bool dirty=false,motionPending=false,celebrationSound=false,soundPreview=false,matchSound=false;
 static constexpr uint64_t MOTION_CAPTURE_RETRY_US=3000000;static uint32_t motionCaptureRetries=0;
 static bool tournamentMode=false,historyPage=false,diagnostics=false,motionDemo=false,demo=false;
 static uint32_t lastAcceptedAt=0,historyPendingSince=0,motionDrops=0,maxEffectUs=0,maxDrawUs=0;
 static uint64_t motionStart=0,motionEnd=0;
+// Training's marking has its own check (check_training_pipeline.py).
+static void trainingLaunch(){}static struct {void pull(uint64_t){}} trainingWindow;
 static struct {bool active=false,celebration=false;Appearance::Effect effect=Appearance::Effect::Off;Appearance::Sound level=Appearance::Sound::Off;} soundRequest;
 static int64_t effectReadUs=0;static uint32_t presentLagUs=15000;
 static int32_t soundShiftMs=0;static uint32_t soundSkipped=0;
@@ -201,7 +211,7 @@ static void reset(Appearance::Effect effect=Appearance::Effect::Random) {
   appearance={};appearance.effect=effect;appearance.sound=Appearance::Sound::Low;
   personalBests={};bestStore={};bestEffect={};editorEffect={};upcomingEffect=Appearance::Effect::Off;milestones={};effectSet={};
   practice={};latestMotion={};launchFeedback={};controls={};soundRequest={};
-  dirty=motionPending=celebrationSound=soundPreview=tournamentMode=historyPage=diagnostics=motionDemo=demo=false;
+  dirty=motionPending=celebrationSound=soundPreview=matchSound=tournamentMode=historyPage=diagnostics=motionDemo=demo=false;
   hostUs=5000000;randomCalls=0;lastAcceptedAt=historyPendingSince=motionDrops=0;
   Preferences::data.clear();Preferences::zeroLengthKeys.clear();
   assert(bestStore.begin(personalBests,"sound-test","best0","best1"));
@@ -213,6 +223,8 @@ static void accepted(float rpm) {
   prepareMotion(event);
 }
 static void captured(){motionPending=false;bestEffect.captured(latestMotion.number);}
+// One pass of loop() for the sound: tickSound, then the frame if one is due.
+static void loopPass(){hostUs+=6000;tickSound(Snapshot{});if(dirty){presentFrame();dirty=false;}}
 static void prepared(){M5.Speaker.playing=false;tickSound(Snapshot{});assert(soundPlayer.prepare(soundTarget()));}
 // The owner, 2026-10-22: "the sound seems to play a little late". The sound's
 // sample heard as each frame of the effect reaches the glass, against that
@@ -292,8 +304,7 @@ int main() {
     reset(Appearance::Effect::Orbit);controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::BestEffect);controls.draft=unsigned(Appearance::drawnEffect(e));
     previewEffect();assert(editorEffect.badge() && editorEffect.effect()==Appearance::drawnEffect(e));
     // The preview holds its first frame until its sound is rendered, then both start.
-    tickSound(Snapshot{});presentFrame();
-    for(unsigned i=0;!editorEffect.started() && i<200;++i){hostUs+=10000;tickSound(Snapshot{});presentFrame();}
+    for(unsigned i=0;!editorEffect.started() && i<200;++i)loopPass();
     assert(M5.Speaker.plays==1 && !soundRequest.active);checkClip(Appearance::drawnEffect(e));
     controls.page=Controls::Page::Settings;tickSound(Snapshot{});
     assert(!editorEffect.badge() && !soundPlayer.playing() && !soundPlayer.powered());
@@ -310,6 +321,13 @@ int main() {
     controls.draft=unsigned(e);previewEffect();tickSound(Snapshot{});presentFrame();tickSound(Snapshot{});
     assert(editorEffect.started() && !soundPlayer.prepared(e) && M5.Speaker.plays==0 && liveAllocations()==beforeSilent);
   }
+  // B again while a preview's sound renders: the next one takes over at once.
+  reset(Appearance::Effect::Orbit);controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::BestEffect);
+  controls.draft=unsigned(Appearance::Effect::Flames);previewEffect();for(unsigned i=0;i<3;++i)loopPass();
+  assert(!editorEffect.started() && soundPlayer.rendering()>0);
+  controls.draft=unsigned(Appearance::Effect::Sparkles);previewEffect();
+  for(unsigned i=0;!editorEffect.started() && i<200;++i)loopPass();
+  assert(editorEffect.effect()==Appearance::Effect::Sparkles && M5.Speaker.plays==1);checkClip(Appearance::Effect::Sparkles);
   // Deferred editor requests render in idle slices, survive the celebration
   // deadline, and stop when the editor closes.
   reset(Appearance::Effect::Orbit);controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::Sound);
@@ -321,6 +339,55 @@ int main() {
   assert(M5.Speaker.plays==1 && !soundRequest.active);checkClip(Appearance::Effect::Sparkles);
   controls.page=Controls::Page::Settings;tickSound(Snapshot{});
   assert(!soundPlayer.playing() && !soundPlayer.powered());
+  // A sound that ends by itself is heard to its last sample: the codec stays
+  // on until the DMA ring has played out (33 of the 81 built-in sounds still
+  // sound in their last 93 ms), then powers down. The optical guard holds
+  // that long too. Stopping a sound, or a new one, does not wait.
+  for(const bool restart:{false,true}) {
+    reset(Appearance::Effect::Orbit);prepared();accepted(6100);captured();tickSound(Snapshot{});presentFrame();
+    assert(M5.Speaker.playing);hostUs+=1200000;tickSound(Snapshot{});M5.Speaker.finish();
+    tickSound(Snapshot{});assert(soundPlayer.powered() && soundPlayer.playing());
+    if(restart) {
+      hostUs+=40000;tickSound(Snapshot{});assert(soundPlayer.powered());
+      // What is left of the ring is ahead of a new sound.
+      assert(soundPlayer.nextOutputUs()>SoundSync::outputUs(false) && soundPlayer.nextOutputUs()<SoundSync::outputUs(true));
+      soundPlayer.stop();tickSound(Snapshot{});assert(!soundPlayer.powered() && !soundPlayer.playing() && codecDown());
+      continue;
+    }
+    unsigned ms=0;for(;soundPlayer.powered() && ms<1000;ms+=5){hostUs+=5000;tickSound(Snapshot{});}
+    assert(!soundPlayer.powered() && !soundPlayer.playing() && codecDown() && M5.Speaker.lostMs==0 && ms<=130);
+  }
+  // A pull in that time leaves the codec alone until it has been measured.
+  reset(Appearance::Effect::Orbit);prepared();accepted(6100);captured();tickSound(Snapshot{});presentFrame();
+  tickSound(Snapshot{});M5.Speaker.finish();tickSound(Snapshot{});
+  for(unsigned i=0;i<60;++i){hostUs+=5000;tickSound(Snapshot{AnalogTachometer::Phase::Launch});assert(soundPlayer.powered());}
+  tickSound(Snapshot{});assert(!soundPlayer.powered());
+  // A match won (Battles) plays the celebration's sound on the main screen,
+  // where no editor and no celebration is open, once and to its end.
+  for(const bool ready:{true,false}) {
+    reset(Appearance::Effect::Orbit);if(ready)prepared();
+    matchWonSound();
+    for(unsigned i=0;!M5.Speaker.plays && i<200;++i){tickSound(Snapshot{});hostUs+=10000;}
+    assert(M5.Speaker.plays==1);checkClip(Appearance::Effect::Orbit);
+    for(unsigned i=0;i<50;++i){hostUs+=10000;tickSound(Snapshot{});assert(soundPlayer.playing());}
+    M5.Speaker.finish();for(unsigned i=0;i<40;++i){hostUs+=5000;tickSound(Snapshot{});}
+    assert(!soundPlayer.powered() && M5.Speaker.plays==1 && M5.Speaker.lostMs==0);
+  }
+  // The next pull silences it, and an editor preview replaces it and ends with its page.
+  reset(Appearance::Effect::Orbit);prepared();matchWonSound();tickSound(Snapshot{});assert(soundPlayer.playing());
+  tickSound(Snapshot{AnalogTachometer::Phase::Launch});assert(!soundPlayer.playing());
+  tickSound(Snapshot{});assert(!soundPlayer.powered());
+  reset(Appearance::Effect::Orbit);prepared();matchWonSound();tickSound(Snapshot{});
+  controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::Sound);controls.draft=unsigned(Appearance::Sound::High);
+  previewSound();tickSound(Snapshot{});assert(M5.Speaker.plays==2 && soundPlayer.playing());
+  controls.page=Controls::Page::Settings;tickSound(Snapshot{});assert(!soundPlayer.playing());
+  // Won on the launch that is also a new best: its celebration goes on, in step with its frames.
+  reset(Appearance::Effect::Orbit);prepared();accepted(6100);captured();tickSound(Snapshot{});presentFrame();
+  matchWonSound();tickSound(Snapshot{});assert(M5.Speaker.plays==1 && soundPlayer.playing());checkSync(bestEffect,Appearance::Effect::Orbit);
+  // Sound off: nothing.
+  reset(Appearance::Effect::Orbit);appearance.sound=Appearance::Sound::Off;matchWonSound();
+  for(unsigned i=0;i<200;++i){hostUs+=10000;tickSound(Snapshot{});}
+  assert(M5.Speaker.plays==0 && !soundPlayer.powered());
   // The actual Sound editor helper uses the draft level and saved effect.
   reset(Appearance::Effect::Lightning);controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::Sound);
   appearance.sound=Appearance::Sound::Off;controls.draft=unsigned(Appearance::Sound::High);previewSound();
@@ -441,6 +508,40 @@ int main() {
       previous=next;
     }
   }
+  // Training's hit and miss sounds: rendered once and kept, at the Sound
+  // setting's volume, never over a sound that is playing, silent with Sound
+  // off or the speaker taken, and stopped by a pull like any other.
+  {
+    reset(Appearance::Effect::Orbit);const unsigned before=liveAllocations();
+    assert(!soundPlayer.cue(true,Appearance::Sound::Off) && !M5.Speaker.powered && liveAllocations()==before);
+    for(unsigned pass=0;pass<3;++pass)for(bool hit:{true,false}) {
+      std::vector<int16_t> want(TrainingCue::samples(hit));TrainingCue::render(hit,want.data());
+      const unsigned plays=M5.Speaker.plays;
+      assert(soundPlayer.cue(hit,pass?Appearance::Sound::High:Appearance::Sound::Low) && M5.Speaker.plays==plays+1 && M5.Speaker.clip==want);
+      assert(!soundPlayer.cue(!hit,Appearance::Sound::Low) && M5.Speaker.plays==plays+1);
+      // Idle passes leave it to finish; a pull cuts it off at once.
+      tickSound(Snapshot{});assert(soundPlayer.playing());
+      const unsigned stops=M5.Speaker.stops;
+      if(pass==2){tickSound(Snapshot{AnalogTachometer::Phase::Launch});assert(!M5.Speaker.playing && M5.Speaker.stops==stops+1);}
+      M5.Speaker.finish();hostUs+=1000000;tickSound(Snapshot{});  // the next launch's is a second later
+    }
+    assert(liveAllocations()<=before+2+1);  // the two, and the effect idle passes warm
+    soundPlayer.muted=true;soundPlayer.shutdown();assert(!soundPlayer.cue(true,Appearance::Sound::Low));soundPlayer.muted=false;
+    // Heard to its last sample, as an effect's sound is: the codec stays on
+    // until the DMA ring has played out, then powers down.
+    for(bool hit:{true,false}) {
+      reset(Appearance::Effect::Orbit);assert(soundPlayer.cue(hit,Appearance::Sound::Low));
+      hostUs+=200000;tickSound(Snapshot{});M5.Speaker.finish();tickSound(Snapshot{});assert(soundPlayer.powered() && soundPlayer.playing());
+      unsigned ms=0;for(;soundPlayer.powered() && ms<1000;ms+=5){hostUs+=5000;tickSound(Snapshot{});}
+      assert(!soundPlayer.powered() && !soundPlayer.playing() && codecDown() && M5.Speaker.lostMs==0 && ms<=130);
+    }
+    // No memory: silent, and tried again next time.
+    reset(Appearance::Effect::Orbit);failAllocation=1;
+    assert(!soundPlayer.cue(true,Appearance::Sound::Low) && soundPlayer.cue(true,Appearance::Sound::Low));M5.Speaker.playing=false;
+    // An effect's sound plays as before after one.
+    reset(Appearance::Effect::Orbit);assert(soundPlayer.cue(true,Appearance::Sound::Low));M5.Speaker.playing=false;
+    prepared();accepted(6100);captured();tickSound(Snapshot{});presentFrame();checkClip(Appearance::Effect::Orbit);
+  }
   // Sync: every effect's sound meets its frames, for a celebration (the codec
   // off, so it starts first), a USB preview, the Best effect editor's
   // preview after another, a celebration cutting into a playing sound (the
@@ -456,15 +557,24 @@ int main() {
     assert(bestEffect.startedAt()>=millis()-5 && millis()-bestEffect.startedAt()<=5);
     reset(Appearance::Effect::Orbit);latestMotion.number=1;previewBestEffect(effect);presentFrame();checkSync(bestEffect,effect);
     // The Best effect editor: a new preview silences the one still playing at
-    // once, holds its first frame without sound while its own renders (in one
-    // pass), then starts with it from a fresh codec.
+    // once, shows its name before any of its sound renders, holds its first
+    // frame while the sound renders a bounded slice per pass (a press is
+    // answered meanwhile), then starts with it from a fresh codec.
     reset(Appearance::Effect::Orbit);controls.page=Controls::Page::Edit;controls.setting=unsigned(Controls::Setting::BestEffect);
     controls.draft=unsigned(drawnEffect((e+1)%Appearance::DRAWN));previewEffect();
-    for(unsigned i=0;i<4 && !editorEffect.started();++i){tickSound(Snapshot{});presentFrame();}
+    for(unsigned i=0;i<200 && !editorEffect.started();++i)loopPass();
     assert(editorEffect.started() && M5.Speaker.playing);hostUs+=400000;
-    controls.draft=unsigned(effect);previewEffect();assert(!M5.Speaker.playing);
-    presentFrame();assert(!editorEffect.started() && M5.Speaker.plays==1);
-    tickSound(Snapshot{});assert(soundPlayer.prepared(effect));presentFrame();
+    controls.draft=unsigned(effect);previewEffect();assert(!M5.Speaker.playing && dirty);
+    tickSound(Snapshot{});assert(!soundPlayer.prepared(effect) && soundPlayer.rendering()==0);
+    presentFrame();dirty=false;assert(!editorEffect.started() && M5.Speaker.plays==1);
+    {
+      // 11 us a sample on the device: some 22 ms a pass.
+      const size_t whole=BestEffectSound::samples(effect);unsigned passes=0;size_t last=0;
+      for(;!editorEffect.started() && passes<200;++passes){
+        loopPass();const size_t now=soundPlayer.prepared(effect)?whole:soundPlayer.rendering();
+        assert(now>last && now-last<=2000);last=now;}
+      assert(passes<=whole/2000+1);
+    }
     assert(editorEffect.started() && M5.Speaker.plays==2 && soundPlayer.outputUs()==SoundSync::outputUs(false));
     checkSync(editorEffect,effect);
     // A cue cutting into a sound still playing (a pull or a new preview
@@ -586,8 +696,8 @@ int main() {
   std::cout<<"PASS: every effect's sound within "<<int(std::ceil(worstOffsetMs))<<" ms of its frames (celebration, USB preview, editor preview after another, celebration into a playing sound, late start); production Random/PB/hidden/cancel selection, first-frame cues, six USB preview sounds, milestone sounds rendered ahead, a bounded least-recently-used sound cache, actual Best effect/Sound editor helpers, real sliced synth/speaker buffer, pull/close cancellation, late deadline and timer wrap, a streamed song outliving its frames and fading on a pull, a song's effect held until its first block and lined up there\n";
 }
 '''
-names = ["startMusic", "milestonePicks", "nextMilestonePick", "upcoming", "celebrationEffect", "soundTarget", "requestSound", "startSound", "tickSound", "prepareMotion", "previewBestEffect", "previewEffect", "previewSound"]
-code = prefix + speaker + state + deadline + "\n" + song_cue + "\n" + "\n".join(function(source, name) for name in names)
+names = ["startMusic", "milestonePicks", "nextMilestonePick", "upcoming", "celebrationEffect", "soundTarget", "requestSound", "startSound", "tickSound", "prepareMotion", "previewBestEffect", "previewEffect", "previewSound", "matchWonSound"]
+code = prefix + speaker + state + deadline + "\n" + song_cue + "\n#include \"history_log.h\"\n" + boot_from(source) + result_page(source) + "\n".join(function(source, name) for name in names)
 code += "\nstatic void presentFrame(){\n" + cue + "}\n" + tests
 with tempfile.TemporaryDirectory(prefix="launchlab-best-sound-") as temporary:
     build = Path(temporary)

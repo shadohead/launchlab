@@ -29,6 +29,7 @@ class PullResult:
     expected_rpm: float
     launch: dict = None      # LAUNCH_RESULT fields
     metrics: dict = None     # LAUNCH_METRICS
+    curve: dict = None       # RPM_CURVE
     added: dict = None       # HISTORY_ADDED
     motion: dict = None      # MOTION_RESULT
     issue: dict = None       # MOTION_ISSUE
@@ -224,8 +225,10 @@ class Rig:
             return result
         result.launch = launch.f
         metrics = d.wait('LAUNCH_METRICS', 1.0, since=launch.index)
+        curve = d.wait('RPM_CURVE', 1.0, since=launch.index)
         added = d.wait('HISTORY_ADDED', 1.0, since=launch.index)
         result.metrics = metrics.f if metrics else None
+        result.curve = curve.f if curve else None
         result.added = added.f if added else None
         if wait_motion and added:
             motion_line = d.wait('MOTION_RESULT', 3.0, since=launch.index)
@@ -252,6 +255,10 @@ class Rig:
             self.check(f'{label}: rpm within {tolerance:.0%}', err <= tolerance,
                        f'{r.rpm:.0f} vs {r.expected_rpm:.0f} ({err:+.1%})')
         self.check(f'{label}: added to history', r.added is not None)
+        if r.valid and (r.metrics or {}).get('selected_estimator') == 'single_turn_peak':
+            # The recap's graph may not show a peak the result does not report.
+            peak = number((r.curve or {}).get('peak_rpm'), 0)
+            self.check(f'{label}: graph peak is the result', abs(peak - r.rpm) <= 1, f'{peak:.0f} vs {r.rpm:.1f}')
         if motion:
             q = (r.motion or {}).get('quality')
             self.check(f'{label}: motion result', r.motion is not None)

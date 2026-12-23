@@ -26,7 +26,9 @@ struct SpiffsFlash {
   // HIL only (`!fxcut`): bytes left to program before a simulated power cut,
   // which writes what fits and restarts at once; -1 never.
   long cutAfter=-1;
+  unsigned failWriteIn=0;  // HIL only (`!logfail`): the nth write from now is refused, once, with nothing programmed
   bool write(uint32_t at,const void *data,size_t n){
+    if(failWriteIn && !--failWriteIn)return false;
     if(cutAfter>=0) {
       if(long(n)>cutAfter){if(cutAfter)program(at,data,size_t(cutAfter));esp_restart();}
       cutAfter-=long(n);

@@ -50,6 +50,8 @@ struct Nvs {
   }
   static void seed(bool withMarker=false) {
     data.clear();for(const auto &name:appNames())data[name]={{"old0",{{1,2,3},true}},{"old1",{{4,5},false}}};
+    // Training's two records (0.22's progress, 1.0's setup) are the main settings namespace's.
+    for(const char *key:{"training","training_set"})data["launchlab-mini"][key]={{1,0,5},true};
     for(const char *name:{"M5Unified","phy","nvs.net80211","other-app","ll-moti-qa"})data[name]={{"keep",{{8,9,10},true}}};
     if(withMarker)data["ll-reset"]["pending"]=marker();original=data;reboot();
   }

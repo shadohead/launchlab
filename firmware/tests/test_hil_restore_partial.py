@@ -36,14 +36,17 @@ class Unit:
     verifies: a history write that lands without reading back is written
     over with the unit's own. Otherwise the backup's history stays in NVS
     above the unit's, which has nothing pending and so never saves over it.
+    tries_again: the start marks NVS refuses at a power-off are written again.
 
     As on a device, a restart and closing the history log each leave a save of
     the unit's own history pending. It runs within seconds: at the next status,
     or while a backup uploads, where it takes an armed history fault before
     the restore writes anything."""
 
-    def __init__(self, fixed=True, full_restores=True, verifies=True):
-        self.fixed, self.full_restores, self.verifies = fixed, full_restores, verifies
+    def __init__(self, fixed=True, full_restores=True, verifies=True, saves_first=True, tries_again=True):
+        # saves_first: what no backup carries (the compass, the start marks) is saved before the restore, or refuses it.
+        self.saves_first, self.compass, self.marks = saves_first, False, [0, 0]  # a choice waiting; start marks in RAM and saved
+        self.fixed, self.full_restores, self.verifies, self.tries_again = fixed, full_restores, verifies, tries_again
         self.pending = False
         self.unread, self.log_open, self.unseen = None, True, False
         self.stored = {'newest': (40, 9000), 'records': 40, 'bests': (9000.0, 9100.0, 0.0, 0.0)}
@@ -94,13 +97,14 @@ class Unit:
         self.own_save()
         self.save()
         return {'HISTORY_STATUS': {'records': str(self.ram['records']), 'pending': '0'}, 'MOTION_STATUS': {'pending': '0'},
-                'NVS_STATUS': {'available_entries': str(140 - self.fill)}}
+                'NVS_STATUS': {'available_entries': str(140 - self.fill)}, 'RPM_STATUS': {'ref_pulls': str(self.marks[0]), 'ref_median': '900'}}
 
     def newest_launch(self):
         return self.ram['newest']
 
     def restart(self):
         self.boot += 1
+        self.marks[0] = self.marks[1]
         self.ram, self.log_open, self.unseen, self.pending = dict(self.stored), True, False, True
         self.emit('HISTORY_LOG_LOAD from=log')
         self.emit(f'HIL_BOOT boot_id={self.boot}')
@@ -131,6 +135,12 @@ class Unit:
         if words[0] == 'nvsfill':
             self.fill = int(words[1])
             return self.emit(f'HIL_OK nvsfill ok=1 entries={self.fill} keys=1')
+        if words[0] == 'set':
+            assert words[1] == '16', command
+            self.compass = True
+            return self.emit(f'HIL_SET row=16 value={words[2]} error=1 page=0 ms=9')
+        if command == 'home':
+            return None
         if words[0] in ('sleepdry', 'sleepok'):
             return self.emit(f'HIL_OK {words[0]} {words[1]}')
         raise AssertionError(command)
@@ -138,6 +148,12 @@ class Unit:
     def write(self, data):
         assert data == 'S\n', data
         self.save()
+        refused = self.fault == 'start_marks'
+        if refused:
+            self.fault = None
+            self.emit('HIL_FAULT nvs_fail key=start_marks bytes=18')
+        if not refused or self.tries_again:
+            self.marks[1] = self.marks[0]
         self.emit('POWER_OFF reason=inactivity records=1 saved=1')
         self.emit('POWER_OFF_DEFERRED reason=sleep_dry_run restored=1 retry_s=60')
 
@@ -150,6 +166,13 @@ class Unit:
         backup = self.backups[text]
         self.own_save()  # while the backup uploads
         self.emit('RESTORE_VALID records=1')
+        if self.saves_first:
+            self.marks[1] = self.marks[0]
+            if self.compass and self.fault == 'bey_compass':
+                return self.emit('RESTORE_ERROR reason=choice_unsaved written=0')
+            if self.compass:
+                self.emit('HIL_NVS key=bey_compass bytes=1')
+        self.compass = False
         fault, self.fault = self.fault, None
         unread, self.unread = self.unread, None
         if unread == 'history' and not self.log_open:
@@ -210,6 +233,7 @@ class Rig:
         number, _ = u.ram['newest']
         b = list(u.ram['bests'])
         b[0] = max(b[0], float(optical.rpm))
+        u.marks[0] = min(5, u.marks[0] + 1)
         u.ram = {'newest': (number + 1, optical.rpm), 'records': u.ram['records'] + 1, 'bests': tuple(b)}
         self.rearming = u.mark()
         return optical
@@ -247,8 +271,8 @@ class RestorePartial(unittest.TestCase):
         self.assertIn("history mirror refused: the restore's own NVS history write was refused", names)
         lines = rig.dev.lines
         faults = [l.index for l in lines if l.text.startswith('HIL_FAULT ')]
-        self.assertEqual(len(faults), 2)
-        self.assertTrue(all(lines[f - 1].text.startswith('RESTORE_VALID') for f in faults))
+        self.assertEqual([lines[f].text.split()[2] for f in faults], ['key=history1', 'key=start_marks', 'key=history1'])
+        self.assertTrue(all(lines[f - 1].text.startswith('RESTORE_VALID') for f in (faults[0], faults[2])))
 
     def test_a_full_nvs_refused_whole_passes_too(self):
         rig = self.run_on(Unit(full_restores=False))
@@ -264,6 +288,15 @@ class RestorePartial(unittest.TestCase):
     def test_a_rollback_it_could_not_read_back_fails(self):
         failed = [name for name, _, _ in self.run_on(Unit(verifies=False)).failed()]
         self.assertEqual(failed, ['history unread: after a restart it loads B'])
+
+    def test_a_restore_that_drops_what_no_backup_carries_fails(self):
+        failed = [name for name, _, _ in self.run_on(Unit(saves_first=False)).failed()]
+        self.assertEqual(failed, ['look refused: the start marks were saved before it', 'choice refused: the restore too, nothing written',
+                                  'choice taken: written before the restart'])
+
+    def test_start_marks_refused_once_and_dropped_fails(self):
+        failed = [name for name, _, _ in self.run_on(Unit(tries_again=False)).failed()]
+        self.assertEqual(failed, ['one pull after: the start marks were written at the second try'])
 
     def test_it_leaves_no_fault_filler_or_dry_run(self):
         unit = Unit()

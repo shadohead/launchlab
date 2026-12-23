@@ -32,4 +32,6 @@ constexpr unsigned RESERVE_ENTRIES=10;
 constexpr unsigned optionalNeeded(unsigned own,unsigned grows,unsigned history) {
   return grows?grows+history+RESERVE_ENTRIES:own+history;
 }
+// NVS's answer for one optional save. `known` is false when it gave none.
+struct Room {bool known=false;unsigned available=0,needed=0;bool fits()const{return known && available>=needed;}};
 }

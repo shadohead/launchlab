@@ -99,6 +99,10 @@ def normal_pulls(rig, rpms=(3000, 4500, 6000, 7500, 9000, 10500, 12000)):
         if i == 2:
             rig.screenshot('normal_recap')
         time.sleep(1.5)
+    r = rig.pull(signals.lead_turn_pull(1600, 2733), signals.launch_motion(seed=19))
+    rig.check_pull(r, tolerance=0.03, saturated=False)
+    rig.screenshot('lead_turn_recap')
+    time.sleep(1.5)
     drain_history(rig)
 
 
@@ -128,7 +132,7 @@ def hard_pulls(rig):
 
 # --------------------------------------------------------------------------- 3
 def weak_noisy_optical(rig):
-    """Weak, noisy and interrupted marks: RPM whenever the floor allows, no false pulls."""
+    """Weak, noisy, clipped and interrupted marks: RPM whenever the floor allows, no false pulls."""
     settle(rig)
     d = rig.dev
     before = rig.counters()
@@ -156,6 +160,34 @@ def weak_noisy_optical(rig):
         rig.check(f'{r.label}: rpm reported', r.valid, f"rpm={r.rpm:.0f} end={(r.launch or {}).get('end')}")
         if r.valid:
             rig.check(f'{r.label}: rpm plausible', abs(r.rpm - 8000) / 8000 < 0.05, f'{r.rpm:.0f}', severity='warn')
+        time.sleep(1.5)
+    # The dark part of each turn clipped at the ADC's top, as on a shaft that
+    # returns little light: before 1.0.0 the noise on the marks was then read
+    # as marks of its own (+3.8% here, and pulls lost on uneven ones).
+    d.hil('idle 4215 3')
+    time.sleep(1.5)
+    for rpm, noise in ((4000, 8), (6000, 12)):
+        r = rig.pull(signals.standard_pull(rpm, depth=700, noise=noise, baseline=4215, label=f'{rpm} rpm, dark part clipped'))
+        rig.check_pull(r, tolerance=0.01, motion=False)
+        time.sleep(1.5)
+    # The light level moving as a mark arrives: one late edge must not set the
+    # peak (7,300 to 7,400 before 1.0.0). The same clip in the host's replay
+    # reads 5,565. A hard pull has its peak in the turns that start the
+    # launch: 6,709 before the fix round of 1.0.0, 5,588 on the host now.
+    for clip, label in ((signals.light_shift_clip(), 'light level moves mid-pull'),
+                        (signals.light_shift_clip(at_ms=42, hard=True), 'light level moves as the pull starts')):
+        d.hil('idle 650 5')
+        d.upload_optical(clip)
+        d.hil('opt buf')
+        d.hil('imu const')
+        time.sleep(1.5)
+        shifted = signals.OpticalPull([(0, 0, 0, 0), (len(clip) * 1000 / signals.SAMPLE_HZ, 0, 0, 0)], expected_rpm=5580, label=label)
+        r = rig.pull(shifted, program=False)
+        rig.check_pull(r, tolerance=0.02, motion=False)
+        # Whichever method the unit is set to: the 3-turn average read 6,021 and
+        # 5,887 on the first rig run, which no host test had asked for.
+        both = {k: float((r.metrics or {}).get(k, 0)) for k in ('three_turn_peak_rpm', 'single_turn_peak_rpm')}
+        rig.check(f'{label}: both RPM methods within 2%', all(abs(v - 5580) <= 0.02 * 5580 for v in both.values()), str(both))
         time.sleep(1.5)
     # Low rail for >1 s: CHECK SENSOR, then recovery and a good pull.
     start = d.mark()
@@ -498,10 +530,13 @@ FORCE_AFTER = 2       # OpticalSleepGuard::FORCE_AFTER
 MIC_STOP_LIMIT_S = 30  # MicSession::STOP_LIMIT_MS (0.20.7)
 SLEEP_RETRY_S = 60    # autoPowerOff's retry after a deferred sleep
 SAVE_REFUSALS = 3     # ShutdownSaveGuard::LIMIT (after 0.20.10)
+HOST_RETAIN_S = 10    # UsbHostAwake::HOST_RETAIN_MS (0.22.2)
 # sleep_blockers waits for each sleep with every sleep limit divided by this
 # (!sleepscale, power_status.h sleepLimit()): seconds, not the real minutes.
 # standby keeps the real limits, so one sleep in every gate runs at them.
 SLEEP_SCALE = 10
+HOST_RECHECK_US = str(4 * 3600 * 1000000)  # StickS3ShakeWake::HOST_RECHECK_US
+EMPTY_MV = 3200  # EmptyBattery::OFF_MV (low_battery.h)
 
 
 class sleep_scale:
@@ -561,6 +596,19 @@ def sleep_blockers(rig):
        it keeps moving (30 s and 2 minutes through 0.20.9). Each is counted;
        the third in a row sleeps for the side key alone (no IMU wake armed),
        and a sleep after use arms the shake wake again and clears the count.
+    7. A computer gone while PM1 still reads 5VIN (0.22.2). Unplugged from a
+       computer, a production 0.22.1 unit read PM1 5VIN present for all 92 s
+       it ran on battery, and the remembered host held its sleep off until the
+       cable came back. `!hostgone 1` makes the USB policy see the rig's SOF
+       stop while PM1 reads the rig's real 5VIN: the host is released
+       HOST_RETAIN_S after its last SOF (reason host_retain_expired), the
+       sleep runs a full Sleep after later and its standby still takes the
+       computer's slow re-check (4 hours, 1.0.0); `!hostgone 0` brings the host back.
+       Runs between cases 5 and 6, with the dry run judging the USB host.
+    8. An empty battery (1.0.0). `!batt` puts a voltage in place of PM1's: at
+       EMPTY_MV or less for three readings the notice shows, and one reading
+       later the unit switches itself off (a dry run here, always). Through
+       0.22.2 it ran on until the rail gave way. Runs after case 7.
     6. A save no store takes. With the history log closed (`!logclose`, as
        after a newer layout or a flash failure) NVS is the only store; with it
        refusing the pull (!nvs fail) every sleep deferred, every minute, until
@@ -738,7 +786,7 @@ def sleep_blockers(rig):
                   slept is not None and slept.f.get('wake') == 'imu_motion' and dry is not None and dry.f.get('imu_wake_armed') == '1',
                   ' / '.join(l.text for l in (count, slept, dry) if l) or 'no sleep')
         healthy = next((l for l in lines if l.text.startswith('SLEEP_DRY_VIN ')), None)
-        rig.check('verified host unplug IRQ keeps standby timerless', healthy and healthy.f.get('recheck_us') == '0')
+        rig.check('verified host unplug IRQ: the standby re-checks every 4 hours', healthy and healthy.f.get('recheck_us') == HOST_RECHECK_US)
         d.hil('nvs fail 100 idle_wakes', expect='HIL_OK nvs')
         d.hil('sleepfault vin 1', expect='HIL_OK sleepfault')
         for _ in range(2):
@@ -752,6 +800,60 @@ def sleep_blockers(rig):
         d.hil('sleepfault vin 0', expect='HIL_OK sleepfault')
         d.hil('nvs clear', expect='HIL_OK nvs')
         rig.check('READY again after the unused wakes', rig.wait_ready(25) is not None)
+        # 7. The computer's SOF stops while PM1 still reads 5VIN. A pull first:
+        # use, not a leftover unused shake wake, sets the timer.
+        r = rig.pull(signals.standard_pull(8500), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=88))
+        rig.check_pull(r, tolerance=0.03)
+        usb = d.status().get('USB_POWER', {})
+        rig.check('the rig is a remembered host with PM1 reading 5VIN', usb.get('host_sof') == '1' and usb.get('host_seen') == '1' and
+                  int(usb.get('source', '0x00'), 16) & 0x01, str(usb))
+        start = d.mark()
+        d.hil('hostgone 1', expect='HIL_OK hostgone')
+        gone = time.monotonic()
+        edge = d.wait(lambda l: l.text.startswith('USB_AUTO_OFF inhibited=0'), HOST_RETAIN_S + 5, since=start)
+        held = (edge.t if edge else time.monotonic()) - gone
+        rig.check(f'host gone, PM1 reading 5VIN: released {HOST_RETAIN_S} s after the last SOF, not held by 5VIN',
+                  edge is not None and edge.f.get('reason') == 'host_retain_expired' and edge.f.get('sof') == '0' and
+                  HOST_RETAIN_S - 1 <= held <= HOST_RETAIN_S + 2, f"{edge.text if edge else 'still inhibited'} after {held:.1f} s")
+        lines, end = standby_dry_run(rig, 60, timeout=20)
+        off = next((l for l in lines if l.text.startswith('POWER_OFF reason=inactivity')), None)
+        after = (off.t if off else time.monotonic()) - (edge.t if edge else gone)
+        rig.note(f'host gone: released after {held:.1f} s, sleep {after:.0f} s after the release')
+        rig.check('host gone: the sleep runs a full Sleep after (60 s) from the release',
+                  off is not None and end is not None and 55 <= after <= 70, f"{after:.1f} s, {end.text if end else 'no sleep'}")
+        vin = next((l for l in lines if l.text.startswith('SLEEP_DRY_VIN ')), None)
+        rig.check('host gone: the standby still treats it as a computer (unplug IRQ, a re-check every 4 hours)',
+                  vin is not None and vin.f.get('recheck_us') == HOST_RECHECK_US, vin.text if vin else 'none')
+        start = d.mark()
+        d.hil('hostgone 0', expect='HIL_OK hostgone')
+        back = d.wait(lambda l: l.text.startswith('USB_AUTO_OFF inhibited=1'), 5, since=start)
+        rig.check('the host is back at its first SOF', back is not None and back.f.get('reason') == 'usb_host', back.text if back else 'none')
+        # The dry run's restore resets the fusion: case 6's pull 50 ms later read
+        # "Motion warming up" (0.22.2's first gate).
+        rig.check('READY again after the host-gone sleep', rig.wait_ready(25) is not None)
+        # 8. An empty battery: three polls 5 s apart, the notice, off at the next.
+        # No sleep in between: the case is longer than the time left on the timer.
+        d.hil('sleepok 0', expect='HIL_OK sleepok')
+        use = int(d.status().get('POWER_STATUS', {}).get('idle_s', 0))
+        start = d.mark()
+        d.hil(f'batt {EMPTY_MV + 10}', expect='HIL_OK batt')
+        time.sleep(22)
+        rig.check(f'{EMPTY_MV + 10} mV is not empty', not any(l.text.startswith('BATTERY_EMPTY') for l in d.since(start, '')))
+        start = d.mark()
+        asked = time.monotonic()
+        d.hil(f'batt {EMPTY_MV - 10}', expect='HIL_OK batt')
+        notice = d.wait(lambda l: l.text.startswith('BATTERY_EMPTY shown=1'), 25, since=start)
+        off = d.wait(lambda l: l.text.startswith('POWER_OFF_DEFERRED reason=sleep_dry_run battery_empty=1'), 10, since=start)
+        rig.check('empty: the notice after three readings (10-16 s), the power-off one reading later (5 s)',
+                  notice is not None and off is not None and 9 <= notice.t - asked <= 17 and 4 <= off.t - notice.t <= 7,
+                  f"{notice.text if notice else 'no notice'} at {(notice.t if notice else 0) - asked:.1f} s, {off.text if off else 'no power-off'}")
+        start = d.mark()
+        d.hil('batt 0', expect='HIL_OK batt')
+        cleared = d.wait(lambda l: l.text.startswith('BATTERY_EMPTY shown=0'), 10, since=start)
+        rig.check('the charger takes the notice away', cleared is not None, cleared.text if cleared else 'none')
+        idle = int(d.status().get('POWER_STATUS', {}).get('idle_s', 0))
+        rig.check('an empty battery is not use: the sleep timer ran on', idle >= use + 30, f'{use} to {idle} s')
+        d.hil('sleepok 1', expect='HIL_OK sleepok')
         # 6. The history log closed and NVS refusing the pull.
         line = d.hil('logclose', expect='HIL_OK logclose')
         rig.check('the history log is closed', line is not None and line.f.get('open') == '0', line.text if line else 'none')
@@ -784,6 +886,8 @@ def sleep_blockers(rig):
         for fault in ('capture', 'vin', 'off', 'owner'):
             d.hil(f'sleepfault {fault} 0')
         d.hil('bletap 0')
+        d.hil('hostgone 0')
+        d.hil('batt 0')
         d.hil('sleepscale 1', expect='HIL_OK sleepscale')
         d.hil('unusedwakes 0')
         d.hil('micstall 0')
@@ -1243,10 +1347,101 @@ def collect(rig, optical, start, motion=None):
 
 
 # --------------------------------------------------------------------------- 6
+def check_tournament_logo(rig):
+    """Use the site's framing on the real USB receiver. Leave no test logo."""
+    d = rig.dev
+    for op in ('upload', 'bad checksum', 'remove'):
+        data = bytearray(300)
+        data[:4] = b'LLI1'
+        if op != 'remove':
+            data[4] = 1
+            data[8:14] = b'\xff' * 6
+        checksum = 2166136261
+        for value in data[:-4]:
+            checksum = ((checksum ^ value) * 16777619) & 0xffffffff
+        data[-4:] = checksum.to_bytes(4, 'little')
+        if op == 'bad checksum':
+            data[-1] ^= 1
+        text = base64.b64encode(data).decode()
+        time.sleep(0.1)
+        mark = d.mark()
+        d.write('I\n')
+        if not d.wait('LOGO_READY v=1 chars=400', 5, since=mark):
+            raise DeviceError('no logo handshake')
+        for start in range(0, len(text), 96):
+            mark = d.mark()
+            d.write(text[start:start+96] + '\n')
+            if not d.wait(f'LOGO_CHUNK chars={min(start+96, len(text))}', 5, since=mark):
+                raise DeviceError('missing logo chunk acknowledgement')
+        mark = d.mark()
+        d.write('.\n')
+        reply = d.wait(lambda line: line.text.startswith(('LOGO_OK', 'LOGO_ERROR')), 8, since=mark)
+        expected = 'LOGO_ERROR reason=invalid' if op == 'bad checksum' else f'LOGO_OK present={data[4]}'
+        rig.check(f'Tournament logo {op}', reply is not None and reply.text == expected, reply.text if reply else 'no reply')
+
+
+def rest_pulls(rig):
+    """Pulls that end a rest by themselves (1.0.0): on Main and on the Menu the
+    optical ADC stops 30 s after the unit was last moved, and the motion that
+    comes with the pull has to start it again in time. The pull is booked past
+    the rest, since every serial command ends one. Auto battles says to
+    launch, so it never rests. Needs `!usbidle 1`."""
+    d = rig.dev
+    for page, name in ((MAIN_PAGE, 'Main'), (MENU_PAGE, 'the Menu')):
+        d.hil('home')
+        if page == MENU_PAGE:
+            key(rig, 'h')
+        rig.check(f'{name} is open', ui_state(rig).get('page') == page)
+        for rpm, lead_ms in ((8000, 0), (6500, 100)):
+            optical = signals.standard_pull(rpm, label=f'pull from rest on {name}')
+            motion = signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=91)
+            signals.program_optical(d, optical)
+            signals.program_imu(d, motion, -lead_ms)
+            start = d.mark()
+            d.hil('pull 38000', expect='HIL_PULL')
+            paused = d.wait(lambda l: l.text.startswith('SENSOR_IDLE_CHANGE pause=1 ok=1'), 37, since=start)
+            # The rest starts about 30 s in and the pull comes 38 s in: up to 9 s later.
+            resumed = d.wait(lambda l: l.text.startswith('SENSOR_IDLE_CHANGE pause=0 ok=1'), 14, since=paused.index) if paused else None
+            result = d.wait('LAUNCH_RESULT', 8, since=start)
+            rig.check(f'{name}: the ADC rests 30 s after use and the pull ends the rest', paused is not None and resumed is not None,
+                      f"{paused.text if paused else 'never rested'} / {resumed.text if resumed else 'no resume'}")
+            read = number(result.f.get('peak_rpm'), 0) if result else 0
+            rig.check(f'{name}: {rpm} rpm from rest, motion {lead_ms} ms before the string, is measured within 3%',
+                      result is not None and result.f.get('valid') == '1' and abs(read - optical.expected_rpm) <= optical.expected_rpm * 0.03,
+                      result.text if result else 'no LAUNCH_RESULT')
+            d.hil('imu const')
+    d.hil('home')
+    for _ in range(MENU_ROWS.index('Battles') + 1):
+        key(rig, 'h', 0.3)
+    key(rig, 'a')
+    rig.check('Auto battles is open', ui_state(rig).get('page') == BATTLES_PAGE)
+    optical = signals.standard_pull(8000, label='pull from a still Auto battles page')
+    signals.program_optical(d, optical)
+    signals.program_imu(d, signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=91), 0)
+    start = d.mark()
+    d.hil('pull 38000', expect='HIL_PULL')
+    result = d.wait('LAUNCH_RESULT', 45, since=start)
+    rested = [l.text for l in d.since(start, 'SENSOR_IDLE_CHANGE pause=1')]
+    rig.check('Auto battles: the ADC never rests while it waits for a launch', not rested, str(rested))
+    read = number(result.f.get('peak_rpm'), 0) if result else 0
+    rig.check('Auto battles: a pull after 38 s still is measured within 3%',
+              result is not None and result.f.get('valid') == '1' and abs(read - optical.expected_rpm) <= optical.expected_rpm * 0.03,
+              result.text if result else 'no LAUNCH_RESULT')
+    d.hil('imu const')
+    d.hil('home')
+
+
 def settings_saves(rig):
     """Settings Apply while idle, resting, during/just after a pull, with vetoes and NVS faults."""
     settle(rig)
     d = rig.dev
+    for value, label in enumerate(('Right spin', 'Left spin', 'Off', 'Right spin')):
+        cmd = d.hil(f'set 16 {value % 3}', expect='HIL_SET', timeout=6)
+        rig.check(f'Bey Compass applies {label}', cmd.f.get('error') == '0', cmd.text)
+        d.hil('home')
+    settle(rig)
+    check_tournament_logo(rig)
+    settle(rig)
     brightness = [50, 40]
     def apply(label, value=None, severity='fail', expect_saved=True):
         v = value if value is not None else brightness[len(rig.scenario['checks']) % 2]
@@ -1314,6 +1509,26 @@ def settings_saves(rig):
               and number(after.get('saves'), 0) > number(before.get('saves'), 0),
               f"pending={after.get('pending')} failed={after.get('failed')} saves {before.get('saves')} -> {after.get('saves')}")
     apply('Apply after NVS failure')
+    # A setting NVS keeps refusing: each try stops the ADC, so after three they
+    # come 10, 20, ... s apart (settings_save.h). A new choice brings the usual
+    # pace back, and both are saved once NVS takes them.
+    before = d.status().get('SETTINGS_SAVE_STATUS', {})
+    d.hil('nvs fail 999 bright_pct')
+    apply('Apply while NVS keeps refusing', value=60, expect_saved=False)
+    time.sleep(45)
+    after = d.status().get('SETTINGS_SAVE_STATUS', {})
+    tries = number(after.get('errors'), 0) - number(before.get('errors'), 0)
+    rig.check('a save that keeps failing backs off', 3 <= tries <= 7 and after.get('pending') != '0x000', f'{tries:.0f} tries in 45 s, {after}')
+    d.hil('nvs clear')
+    d.hil('set 16 1', expect='HIL_SET', timeout=6)
+    d.hil('home')
+    deadline = time.time() + 15
+    while time.time() < deadline and after.get('pending') != '0x000':
+        time.sleep(1)
+        after = d.status().get('SETTINGS_SAVE_STATUS', {})
+    rig.check('the refused setting is saved with the next one', after.get('pending') == '0x000' and after.get('failed') == '0', str(after))
+    d.hil('set 16 0', expect='HIL_SET', timeout=6)
+    d.hil('home')
     # Slow flash write (600 ms): completes, IMU quiet window covers it.
     d.hil('nvs slow 600 1 bright_pct')
     apply('Apply with 600 ms flash write')
@@ -1335,6 +1550,7 @@ def settings_saves(rig):
         apply('Apply while resting')
         r = rig.pull(signals.standard_pull(6500, label='pull after resting Apply'))
         rig.check('pull after resting Apply: rpm reported', r.valid)
+        rest_pulls(rig)
     d.hil('usbidle 0')
     apply('restore brightness 40', value=40)
     drain_history(rig)
@@ -2675,7 +2891,10 @@ def nvs_erased(rig):
     held them (history_log.h). The log must still load when NVS refused the
     copies (full), whether NVS held none of them or an older one, and when the
     Arduino core erased NVS whole at boot (NO_FREE_PAGES or NEW_VERSION_FOUND):
-    lost, not wiped, told apart by NVS having no namespace at all.
+    lost, not wiped, told apart by NVS having no namespace at all. Last, a
+    flash write refused inside a history save (`!logfail`): the retry's record
+    must be the one the next boot loads, and a pull saved after that restart
+    the one the boot after loads.
 
     `!oldwipe` clears the namespaces those firmwares' Wipe all clears, behind
     the firmware's back, leaving the namespaces and the log; `!nvslost` erases
@@ -2786,6 +3005,25 @@ def nvs_erased(rig):
     status, n, b = logstatus(), records(), bests()
     rig.check('and the boot after that', status.get('nvs_lost') == '0' and status.get('from') == 'log,log,log' and n == before and b == held,
               f'{status} records={n} bests={b}')
+
+    # A write refused inside the history save (the new sector's sequence, then a record's header):
+    # the save is retried, and `!reboot`, which saves nothing, loads the retry's record.
+    for nth, part in ((1, 'sector sequence'), (2, 'record header')):
+        d.hil(f'logfail {nth}', expect='HIL_OK logfail')
+        start = d.mark()
+        pull(8200 + 100 * nth, f'pull whose save meets a refused {part}', 403 + nth)
+        rig.check(f'refused {part}: the save failed once', any('ok=0' in l.text for l in d.since(start, 'HISTORY_SAVE')), severity='warn')
+        d.hil('logfail 0', expect='HIL_OK logfail')
+        n = records()
+        reboot(rig)
+        after = records()
+        rig.check(f'refused {part}: the next boot has the pull', picks()[:1] == ('log',) and after == n, f'{picks()} records={after}/{n}')
+        # The sector the refused write opened and the retry's: a save after the restart goes past both.
+        pull(8250 + 100 * nth, f'pull after the restart that followed a refused {part}', 406 + nth)
+        n = records()
+        reboot(rig)
+        after = records()
+        rig.check(f'refused {part}: the boot after that has the next pull too', picks()[:1] == ('log',) and after == n, f'{picks()} records={after}/{n}')
 
     d.hil('nvs clear')
     start, before_id = d.mark(), rig.boot_id
@@ -3213,11 +3451,35 @@ def loaded_store(rig):
     first = fx_client.compile_text(fx_client.effect_source(0xBAC0, 'Kept one', fallback='Sparkles'))
     second = fx_client.compile_text(fx_client.effect_source(0xBAC1, 'Kept two', fallback='Slash'))
     # The table still names slot 0's tombstone, so these go to other slots.
-    kept = [int(fx_client.put(d, first, b'first source').f.get('slot', -1)), int(fx_client.put(d, second).f.get('slot', -1))]
+    # A 6 KB source, so a cut 5.8 KB into a restore's flash writes (after its
+    # 2.8 KB of history and bests) falls inside this effect's.
+    kept = [int(fx_client.put(d, first, b'first source' * 500).f.get('slot', -1)), int(fx_client.put(d, second).f.get('slot', -1))]
     milestone_request(rig, milestones.request_line('set', 'milestones', [(9000, 96 + kept[1])]))
     text = d.backup()
     begin = next((l for l in text.splitlines() if l.startswith('BACKUP_BEGIN')), '')
     rig.check('backup: format 7 with two effects', 'format=7' in begin and 'effects=2' in begin, begin)
+    # Power lost inside a restore's effects: every effect the unit had is still
+    # there (each is replaced only once its new copy is whole, and the ones the
+    # backup lacks go last), and the same restore then finishes.
+    fx_client.put(d, fx_client.compile_text(fx_client.effect_source(0xBAC0, 'Kept one', fallback='Sparkles', revision=2)))
+    own = int(fx_client.put(d, fx_client.compile_text(fx_client.effect_source(0xBAC2, 'Own one'))).f.get('slot', -1))
+    d.hil('fxcut 5800', expect='HIL_OK fxcut')
+    start = d.mark()
+    try:
+        d.restore(text, timeout=15)
+    except Exception:
+        pass  # the unit restarts mid-restore
+    cut_boot(rig, start)
+    store, slots = fx_client.listing(d)
+    state = {k: (slots.get(k, {}).get('state'), slots.get(k, {}).get('name')) for k in (*kept, own)}
+    rig.check('power cut inside a restore: all three effects still there', store.get('installed') == '3' and
+              all(s == 'ok' for s, _ in state.values()), f'{store} {state}')
+    start = d.mark()
+    d.restore(text)
+    cut_boot(rig, start)
+    store, slots = fx_client.listing(d)
+    rig.check('the restore again: only the two from the backup', store.get('installed') == '2' and slots.get(kept[0], {}).get('revision') == '1' and
+              slots.get(own, {}).get('state') != 'ok', f'{store} {slots.get(own)}')
     fx_client.clear(d)
     milestone_request(rig, milestones.request_line('reset'))
     start = d.mark()
@@ -3257,7 +3519,8 @@ def restore_partial(rig):
     it differ (B). Then A is restored:
     1. the look record refused (`!nvs fail 1 cfg`): RESTORE_ERROR record=look
        written=0 with no restart; the unit shows B, and after a restart
-       without a save (`!reboot`) it loads B;
+       without a save (`!reboot`) it loads B, with the start marks its pulls
+       left (saved before the restore, not in a backup);
     2. the history record written without reading back, the history log
        closed (`!logclose`, `!nvs unread 1 history`: NVS holds A's history
        above the unit's own, the store still names the unit's): RESTORE_ERROR
@@ -3265,8 +3528,9 @@ def restore_partial(rig):
        history went back over it; the unit shows B and loads B after
        `!reboot`, which opens the log again;
     3. the look refused again, then one pull and the sleep path's save (`S`,
-       dry run, which saves as the side key's power-off does), then `!reboot`:
-       the pull is kept;
+       dry run, which saves as the side key's power-off does), NVS refusing
+       its start marks once (`!nvs fail 1 start_marks`), then `!reboot`: the
+       pull is kept, and so are the start marks;
     4. the history NVS mirror refused (`!nvs fail 1 history`, a full NVS for
        its 87-entry rewrite): with the history log open the restore succeeds
        (RESTORE_NOTICE nvs_copy_failed history=1, RESTORE_OK) and the unit
@@ -3274,7 +3538,10 @@ def restore_partial(rig):
     5. two pulls (B again), then NVS filled (`!nvsfill`) to 60 free entries,
        below the history rewrite: whatever the outcome, never a mix: restored
        (A after the restart) or refused whole (B shown and loaded);
-    6. a plain restore of A puts the unit back as it was.
+    6. a Bey Compass choice NVS refuses (`!nvs fail 99 bey_compass`; no backup
+       carries it): the restore is refused too, reason=choice_unsaved
+       written=0; asked for again once NVS takes it, the choice is written
+       first and A puts the unit back as it was.
     Ends with no filler, no NVS faults and no dry run, the history log open
     and the unit's own data restored from A.
     """
@@ -3304,7 +3571,12 @@ def restore_partial(rig):
         def same_boot():
             return rig.hil_boot().get('boot_id') == rig.boot_id
 
+        def marks():
+            rpm = d.status().get('RPM_STATUS', {})
+            return rpm.get('ref_pulls'), rpm.get('ref_median')
+
         # 1. A refused record: nothing restored, before and after a restart.
+        learned = marks()
         d.hil('nvs fail 1 cfg', expect='HIL_OK nvs')
         reply = d.restore(own, refused_ok=True)
         d.hil('nvs clear')
@@ -3314,6 +3586,7 @@ def restore_partial(rig):
         rig.check('look refused: the unit shows B', user_state(rig) == b, str(user_state(rig)))
         reboot(rig)
         rig.check('look refused: after a restart it loads B', user_state(rig) == b, str(user_state(rig)))
+        rig.check('look refused: the start marks were saved before it', marks() == learned and learned[0] not in (None, '0'), f'{marks()} were {learned}')
 
         # 2. A history write that lands without reading back, the log closed:
         # rolled back only by writing the unit's own history over it.
@@ -3341,10 +3614,15 @@ def restore_partial(rig):
         rig.check('one pull after: the restore refused, written=0', reply.text.startswith('RESTORE_ERROR') and reply.f.get('written') == '0', reply.text)
         r = rig.pull(signals.standard_pull(14700, label='pull after the failed restore'), signals.launch_motion(seed=95))
         rig.check_pull(r, tolerance=0.03)
-        shown = user_state(rig)
+        shown, learned = user_state(rig), marks()
         d.hil('sleepdry 1', expect='HIL_OK sleepdry')
         d.hil('sleepok 1', expect='HIL_OK sleepok')
+        d.hil('nvs fail 1 start_marks', expect='HIL_OK nvs')
+        start = d.mark()
         lines, end = standby_dry_run(rig, 0, request=True)
+        refused = any(l.text.startswith('HIL_FAULT nvs_fail key=start_marks') for l in d.since(start))
+        d.hil('nvs clear')
+        rig.check('one pull after: the start marks\' first write was refused', refused)
         d.hil('sleepdry 0', expect='HIL_OK sleepdry')
         d.hil('sleepok 0', expect='HIL_OK sleepok')
         off = next((l for l in lines if l.text.startswith('POWER_OFF ')), None)
@@ -3354,6 +3632,7 @@ def restore_partial(rig):
         b = user_state(rig)
         rig.check('one pull after: the next boot keeps the pull and B', b == shown and b['newest'] is not None and
                   abs(b['newest'][1] - 14700) <= 14700 * 0.03, f'shown {shown} loaded {b}')
+        rig.check('one pull after: the start marks were written at the second try', marks() == learned, f'{marks()} were {learned}')
 
         # 4. The history mirror refused, the log open: restored through the log.
         rig.check('history mirror refused: no save of the unit\'s own is pending when the fault is armed', drain_history(rig, 40))
@@ -3412,9 +3691,20 @@ def restore_partial(rig):
         d.hil('nvsfill 0', expect='HIL_OK nvsfill')
         d.hil('sleepdry 0', expect='HIL_OK sleepdry')
         d.hil('sleepok 0', expect='HIL_OK sleepok')
-        # 6. The unit's own data back.
-        start = d.mark()
+        # 6. A choice no backup carries, its save refused: the restore waits for it.
+        same = rig.hil_boot().get('boot_id')
+        d.hil('nvs fail 99 bey_compass', expect='HIL_OK nvs')
+        for value in (1, 0):  # one of them is a change; ends on Right spin, the default
+            d.hil(f'set 16 {value}', expect='HIL_SET', timeout=8)
+        d.hil('home')
         reply = d.restore(own, refused_ok=True)
+        rig.check('choice refused: the restore too, nothing written', reply.f.get('reason') == 'choice_unsaved' and reply.f.get('written') == '0' and
+                  rig.hil_boot().get('boot_id') == same, reply.text)
+        # The unit's own data back.
+        start = d.mark()
+        d.hil('nvs clear')
+        reply = d.restore(own, refused_ok=True)
+        rig.check('choice taken: written before the restart', any(l.text.startswith('HIL_NVS key=bey_compass') for l in d.since(start)))
         rig.check('A restored: RESTORE_OK', reply.text.startswith('RESTORE_OK'), reply.text)
         if reply.text.startswith('RESTORE_OK'):
             cut_boot(rig, start)
@@ -3588,6 +3878,21 @@ def songs(rig):
     r = rig.pull(signals.standard_pull(9000), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=71))
     rig.check_pull(r, tolerance=0.03)
     time.sleep(2.5)
+    # A built-in sound ends by itself: the codec stays on until its last samples are out (1.0.0), then goes off.
+    d.write('E0\n')
+    d.wait('EFFECT_PREVIEW', 8)
+    heard, sound, deadline = False, {}, time.monotonic() + 10
+    while time.monotonic() < deadline:
+        sound = d.status().get('SOUND_STATUS', {})
+        if sound.get('playing') == '1':
+            heard = heard or sound.get('powered') == '1'
+        elif heard:
+            break
+        time.sleep(0.1)
+    time.sleep(0.5)
+    ended = d.status().get('SOUND_STATUS', {})
+    rig.check('a built-in sound plays with the codec on, which is off within half a second of its end',
+              heard and ended.get('playing') == '0' and ended.get('powered') == '0' and ended.get('codec_failures') == '0', f'{sound} -> {ended}')
     music = fx_client.ROOT / 'tools/fx/effects/music'
     ids, results = {}, []
     for key, name, _ in SONGS:
@@ -3838,14 +4143,15 @@ def effect_bench(rig, fixed=False):
 
 # ---------------------------------------------------------------- wear check
 WEAR_PAGE, MENU_PAGE, MAIN_PAGE = '10', '1', '0'  # Controls::Page::WearCheck, Menu, Main
+BATTLES_PAGE = '17'  # Controls::Page::Battles
 # Accelerometer at rest (board axes, Top frame): level; ripcord (+Y) toward the
-# floor (2/3 Pull Down); ripcord toward the ceiling (3/3 Pull Up); 30 degrees off level.
+# floor (2/3 String down); ripcord toward the ceiling (3/3 String up); 30 degrees off level.
 WEAR_LEVEL, WEAR_DOWN, WEAR_UP, WEAR_OFF = (0.0, 0.0, 1.0), (0.0, -1.0, 0.0), (0.0, 1.0, 0.0), (0.5, 0.0, 0.866)
 # A Sidecar unit sits on its side: board +X up with the launcher level (its
 # screen faces up only with the launcher on end). The ripcord poses are as Top.
 WEAR_SIDECAR_LEVEL = (1.0, 0.0, 0.0)
 MOUNT_ROW = 9  # Controls::Setting::Mount
-BLUETOOTH_ROW = 14  # Controls::Setting::Bluetooth: no Settings row, changed on the Bluetooth page
+BLUETOOTH_ROW = 14  # Controls::Setting::Bluetooth: its Settings row opens the Bluetooth page, where it is changed
 
 
 def ui_state(rig):
@@ -3853,21 +4159,22 @@ def ui_state(rig):
 
 
 def key(rig, letter, wait=0.4):
-    """One USB button letter on its own line: a=A, h=B, b=hold B."""
+    """One USB button letter on its own line: a=A, h=B, o=hold A, b=hold B."""
     rig.dev.write(letter + '\n')
     time.sleep(wait)
 
 
-# The Menu top to bottom (Controls::MenuRow, 0.20.9's order, Training from 0.22.0): B from Main opens it on
+# The Menu top to bottom (Controls::MenuRow, 1.0.0's order): B from Main opens it on
 # row 0, and each B after that goes one row down.
-MENU_ROWS = ['History', 'New session', 'Tournament', 'Battles', 'Training', 'String wear check', 'Analysis', 'Device', 'Bluetooth', 'Settings', 'Back']
-SETTINGS_MENU_ROW, BATTERY_MENU_ROW, WEAR_MENU_ROW = MENU_ROWS.index('Settings'), MENU_ROWS.index('Device'), MENU_ROWS.index('String wear check')
+MENU_ROWS = ['Training', 'History', 'New session', 'Settings', 'Battles', 'Tournament', 'Analysis', 'String wear check', 'Back']
+SETTINGS_MENU_ROW, WEAR_MENU_ROW = MENU_ROWS.index('Settings'), MENU_ROWS.index('String wear check')
+HISTORY_MENU_ROW, SESSION_MENU_ROW = MENU_ROWS.index('History'), MENU_ROWS.index('New session')
 
-ABOUT_PAGE, SETTINGS_PAGE, ABOUT_ROW = '12', '5', '12'  # Controls::Page::About, Page::Settings, Setting::About
-# The Settings rows top to bottom (Controls::ORDER, then Back as SETTING_COUNT):
-# Min RPM (15, 0.21.0) after RPM method; Brightness opens the appearance page;
-# Mounting, Flip display, Battery icon, Wipe all and About on the last.
-SETTINGS_ORDER = ['0', '10', '1', '15', '4', '2', '5', '6', '7', '8', '9', '3', '13', '11', '12', '16']
+# Controls::Page::Settings, Edit, Battery (the Device page) and History; Setting::About, the row that opens Device.
+SETTINGS_PAGE, EDIT_PAGE, BATTERY_PAGE, HISTORY_PAGE, ABOUT_ROW = '5', '6', '4', '3', '12'
+# The Settings rows top to bottom (Controls::ORDER, then Back as SETTING_COUNT), six to a page.
+SETTINGS_ORDER = ['2', '8', '5', '7', '6', '3', '0', '10', '16', '9', '15', '1', '4', '13', '14', '12', '11', '17']
+SETTINGS_PAGE_ROWS = 6
 
 
 def settings_walk(rig, target):
@@ -3888,7 +4195,7 @@ def settings_walk(rig, target):
 
 def bluetooth_off(rig):
     """Bluetooth (0.20.9, experimental) is Off unless the owner turns it on
-    under Menu, Bluetooth. Off, nothing of it runs: the stack was never started
+    under Settings, Bluetooth. Off, nothing of it runs: the stack was never started
     (no init task, no reply buffer, no controller, so no radio and no
     advertising), from boot. The rig's unit never has it on: a unit that does
     fails here; run_hil's preflight turns it off, with a restart, before the
@@ -3902,10 +4209,12 @@ def bluetooth_off(rig):
 
 
 def about_page(rig):
-    """Settings, About (0.20.8), by the buttons as an owner reaches it: the row
-    after Wipe all opens a page of the firmware, the unit's ID and its saved
-    pulls. B does nothing there, A and hold B return to its row, and nothing
-    is applied or saved."""
+    """Settings by the buttons as an owner uses them (1.0.0): B goes down every
+    row, hold A turns the page, and the Device row opens a page of the battery,
+    the firmware, the unit's ID and its saved launches. B does nothing there, A
+    and hold B return to its row. In an editor hold A steps back where B stepped
+    on, and hold B drops the change. Then the Menu's History opens the
+    launches, whose views A steps through. Nothing is applied or saved."""
     settle(rig)
     d = rig.dev
     d.hil('home')
@@ -3917,30 +4226,62 @@ def about_page(rig):
     rig.check('the Menu opens Settings', u.get('page') == SETTINGS_PAGE, str(u))
     ordered, rows = settings_walk(rig, ABOUT_ROW)
     u = ui_state(rig)
-    rig.check('B goes through the rows in order, About after Battery icon and Wipe all, and stops on About',
+    rig.check('B goes through the rows in order and stops on Device',
               ordered and u.get('page') == SETTINGS_PAGE and u.get('setting') == ABOUT_ROW, f'rows={rows} {u}')
-    rig.screenshot('settings_about_row')
+    rig.screenshot('settings_device_row')
     before = d.status().get('SETTINGS_SAVE_STATUS', {})
     key(rig, 'a')
     u = ui_state(rig)
-    rig.check('A opens About', u.get('page') == ABOUT_PAGE, str(u))
-    rig.screenshot('about')
+    rig.check('A opens the Device page', u.get('page') == BATTERY_PAGE, str(u))
+    rig.screenshot('device')
     key(rig, 'h')
-    rig.check('B does nothing on About', ui_state(rig).get('page') == ABOUT_PAGE)
+    rig.check('B does nothing on Device', ui_state(rig).get('page') == BATTERY_PAGE)
     key(rig, 'a')
     u = ui_state(rig)
-    rig.check('A returns to the About row', u.get('page') == SETTINGS_PAGE and u.get('setting') == ABOUT_ROW, str(u))
+    rig.check('A returns to the Device row', u.get('page') == SETTINGS_PAGE and u.get('setting') == ABOUT_ROW, str(u))
     key(rig, 'a')
     key(rig, 'b', 1.0)
     u = ui_state(rig)
-    rig.check('hold B returns to the About row too', u.get('page') == SETTINGS_PAGE and u.get('setting') == ABOUT_ROW, str(u))
+    rig.check('hold B returns to the Device row too', u.get('page') == SETTINGS_PAGE and u.get('setting') == ABOUT_ROW, str(u))
+    pages = [SETTINGS_ORDER[i] for i in range(0, len(SETTINGS_ORDER), SETTINGS_PAGE_ROWS)]
+    turned = []
+    for _ in pages:
+        key(rig, 'o', 0.3)
+        turned.append(ui_state(rig).get('setting'))
+    rig.check('hold A turns the page: from the last to the first row of each', turned == pages, f'{turned} expected {pages}')
+    key(rig, 'o', 0.3)  # to the first page: Brightness
+    key(rig, 'a')
+    u = ui_state(rig)
+    draft = u.get('draft')
+    key(rig, 'h')
+    stepped = ui_state(rig).get('draft')
+    key(rig, 'o')
+    back = ui_state(rig)
+    rig.check('Brightness: B steps on, hold A steps back', u.get('page') == EDIT_PAGE and stepped != draft and back.get('draft') == draft
+              and back.get('page') == EDIT_PAGE, f'{u} stepped={stepped} {back}')
+    key(rig, 'b', 1.0)
     after = d.status().get('SETTINGS_SAVE_STATUS', {})
     rig.check('nothing was applied or saved', after.get('saves') == before.get('saves') and after.get('pending') == before.get('pending'),
               f'{before} -> {after}')
     d.hil('home')
+    key(rig, 'h')
+    for _ in range(HISTORY_MENU_ROW):
+        key(rig, 'h', 0.2)
+    key(rig, 'a')
+    views = []
+    for name in ('launches', 'launch_trend', 'session_trend', None):
+        u = ui_state(rig)
+        views.append((u.get('page'), u.get('history')))
+        if name:
+            rig.screenshot(f'history_{name}')
+            key(rig, 'a')
+    rig.check('History opens the launches, and A steps through its views', views == [(HISTORY_PAGE, v) for v in '0120'], str(views))
+    key(rig, 'b', 1.0)
+    rig.check('hold B leaves History for the Menu', ui_state(rig).get('page') == MENU_PAGE)
+    d.hil('home')
 
 
-BATTERY_ICON_ROW, EDIT_PAGE, BATTERY_PAGE = '13', '6', '4'  # Setting::BatteryIcon, Page::Edit, Page::Battery
+BATTERY_ICON_ROW = '13'  # Setting::BatteryIcon
 CORNER_FILL = 14  # ControlsUI::CornerBattery::FILL
 
 
@@ -3993,7 +4334,7 @@ def battery_icon(rig):
     """Battery icon (0.20.8): the charge in the top right corner of the Menu
     and Settings pages, on by default. The Menu's corner holds the outline and
     a fill as wide as the unit's reading (and since 0.21.0 the percentage left of it), with a bolt through it while the unit
-    charges; Main has it only while charging, and the Battery page never. Settings by the buttons: the row after Mounting
+    charges; Main has it only while charging, and the Device page never. Settings by the buttons: its row
     edits it, B previews Off in the corner, hold B cancels, A applies and
     saves; Off survives a reboot, and On brings it back."""
     settle(rig)
@@ -4011,6 +4352,8 @@ def battery_icon(rig):
             rig.check('Main, charging: the corner battery with its bolt',
                       c['outline'] and c['bolt'] and not c['beside'] and u.get('corner_bolt') == '1' and u.get('corner_fill') == str(expected_fill(status)),
                       f"{c} {u} {status.get('POWER_STATUS')}")
+        elif int(status.get('POWER_STATUS', {}).get('battery_pct', -1)) in range(0, 11):  # nearly empty shows too (1.0.0)
+            rig.check('Main, nearly empty: the corner battery without a bolt', c['outline'] and not c['bolt'] and u.get('corner_fill') != '0', f'{c} {u}')
         else:
             rig.check('Main, not charging: no corner battery', c['blank'] and u.get('corner_fill') == '0' and u.get('corner_bolt') == '0',
                       f"{c} {u} {status.get('POWER_STATUS')}")
@@ -4025,21 +4368,19 @@ def battery_icon(rig):
                   f"{c} corner_fill={u.get('corner_fill')} want={want} {status.get('POWER_STATUS', {}).get('battery_pct')}%")
         rig.check('the bolt shows exactly while the unit charges', c['bolt'] == charging(status) and u.get('corner_bolt') == ('1' if charging(status) else '0'),
                   f"{c} {u} {status.get('POWER_STATUS')}")
-        # The Battery page shows its own battery, not the corner one.
-        for _ in range(BATTERY_MENU_ROW):  # down to Battery
-            key(rig, 'h', 0.2)
-        key(rig, 'a')
-        u = ui_state(rig)
-        rig.check('the Battery page has no corner battery', u.get('page') == BATTERY_PAGE and u.get('corner_fill') == '0', str(u))
-        d.hil('home')
-        key(rig, 'h')
         for _ in range(SETTINGS_MENU_ROW):  # down to Settings
             key(rig, 'h', 0.2)
+        key(rig, 'a')
+        # The Device page shows its own battery, not the corner one.
+        settings_walk(rig, ABOUT_ROW)
+        key(rig, 'a')
+        u = ui_state(rig)
+        rig.check('the Device page has no corner battery', u.get('page') == BATTERY_PAGE and u.get('corner_fill') == '0', str(u))
         key(rig, 'a')
         ordered, rows = settings_walk(rig, BATTERY_ICON_ROW)
         u = ui_state(rig)
         c = corner(rig, 'settings_battery_icon_row')
-        rig.check('B goes through the rows in order and stops on Battery icon, after Mounting',
+        rig.check('B goes through the rows in order and stops on Battery icon',
                   ordered and u.get('page') == SETTINGS_PAGE and u.get('setting') == BATTERY_ICON_ROW, f'rows={rows} {u}')
         rig.check('Settings draws the corner battery', c['outline'] and c['fill'] > 0 and not c['beside'], str(c))
         key(rig, 'a')
@@ -4256,7 +4597,7 @@ def wear_check(rig):
     rig.check('B goes down the Menu to String wear check', u.get('page') == MENU_PAGE and u.get('menu') == str(WEAR_MENU_ROW), str(u))
     key(rig, 'a')
     u = ui_state(rig)
-    rig.check('A on row 5 opens Wear check', u.get('page') == WEAR_PAGE, str(u))
+    rig.check('A on its row opens Wear check', u.get('page') == WEAR_PAGE, str(u))
     rig.screenshot('wear_check_level')
 
     # 1/3 Level, with a pull 30 degrees off level rejected and retried.
@@ -4325,14 +4666,43 @@ def wear_check(rig):
     # retraction is measured although its pull out was not.
     wear_pull(rig, signals.wear_pull(3100, out_rpm=600), ('accepted',), 'level', 3, out_rpm=600)
 
-    # Leaving mid-check: hold B to the Menu (row 5), hold B to Main; pulls go to history again.
+    # A takes back the last pull, and only that one (1.0.0): 3 of 3 level is 2 of 3 again.
+    undone = d.mark()
+    key(rig, 'a')
+    undo = d.wait('WEAR_CHECK_UNDO', 3, since=undone)
+    rig.check('A undoes the last pull', undo is not None and undo.f.get('pulls') == '3' and undo.f.get('source') == 'usb_a', undo.text if undo else 'no WEAR_CHECK_UNDO')
+    wear_pull(rig, signals.wear_pull(3120), ok, 'level', 3)
+
+    # Leaving mid-check: hold B to the Menu (its row), hold B to Main; pulls go to history again.
     hold_still(rig, WEAR_DOWN, 90)
     wear_pull(rig, signals.wear_pull(2050), ok, 'pull_down', 1)
-    key(rig, 'b', 0.6)
+    # The page closes while the string goes back (1.0.0): the retraction is
+    # still the string's, not a launch of the Menu's.
+    optical = signals.wear_pull(2300, ramp_ms=700, hold_ms=900)
+    rig.wait_ready(15, fusion=False)
+    signals.program_optical(d, optical)
+    d.hil('imu const')
+    shown = d.status().get('RPM_STATUS', {})
+    start = d.mark()
+    d.hil('pull 60', expect='HIL_PULL')
+    let_go = d.wait(lambda l: l.text.startswith('WEAR_CHECK_STEP') and l.f.get('step') == 'let_go', optical.duration_ms / 1000 + 2, since=start)
+    measuring = d.wait(lambda l: l.text.startswith('RPM_STATE state=MEASURING'), 4, since=let_go.index) if let_go else None
+    key(rig, 'b', 0.2)
+    u = ui_state(rig)
+    launch = d.wait('LAUNCH_RESULT', 6, since=measuring.index) if measuring else None
+    asked = next(iter(d.since(start, 'UI_STATUS')), None)
+    rig.check('hold B closed Wear check while the retraction was being measured', u.get('page') == MENU_PAGE and launch is not None and
+              asked is not None and asked.index < launch.index and launch.f.get('valid') == '1', f"page={u.get('page')} {launch.text if launch else 'no LAUNCH_RESULT'}")
+    time.sleep(1.5)
+    rig.check('the retraction it closed on is no launch', not any(d.since(start, t) for t in ('HISTORY_ADDED', 'MOTION_RESULT', 'CELEBRATION', 'LAUNCH_METRICS')),
+              ' | '.join(l.text for l in d.since(start, 'HISTORY_ADDED')))
     u = ui_state(rig)
     rig.check('hold B leaves Wear check for its Menu row', u.get('page') == MENU_PAGE and u.get('menu') == str(WEAR_MENU_ROW), str(u))
     key(rig, 'b', 0.6)
     rig.check('hold B again returns to Main', ui_state(rig).get('page') == '0')
+    status = d.status().get('RPM_STATUS', {})
+    rig.check('Main still shows the last launch, not the string', status.get('peak_rpm') is not None and
+              all(status.get(k) == shown.get(k) for k in ('valid', 'peak_rpm')) and abs(number(status.get('peak_rpm'), 0) - 2300) > 100, str(status))
     hold_still(rig, WEAR_LEVEL, 0)
     rig.wait_ready(15)
     start = d.mark()
@@ -4350,23 +4720,23 @@ def wear_check(rig):
     rig.check('no physical button edge on the rig', not buttons, ' | '.join(l.text for l in buttons[:3]))
 
 
-TRAINING_PAGE, DRILLS_PAGE, DRILL_PAGE = '19', '20', '21'  # Controls::Page::Training, Drills, Drill
+TRAINING_PAGE, DRILLS_PAGE, TARGETS_PAGE = '19', '20', '21'  # Controls::Page::Training, Drills, Targets
 TRAINING_MENU_ROW = MENU_ROWS.index('Training')
-BRIEF, READY, RESULT, SUMMARY = '0', '1', '2', '3'  # Training::Run::Phase
+READY, RESULT, SUMMARY = '0', '1', '2'  # Training::Run::Phase
 UNDER_MIN = '2'  # Training::Run::Notice::UnderMin
 # The launcher 15 degrees off level at release (Top frame): outside Flat launch's
-# "under 8", inside Tilt launch's 6 to 18.
+# "under 8" and a player's "under 10", inside Tilt launch's 6 to 18.
 TRAINING_TILT = (0.2588, 0.0, 0.9659)
 
 
 def training_state(rig):
-    """`!training`: the record (base, played drills as id:best/sets) and the open set."""
+    """`!training`: the record (base, played drills as id:best/sets), the setup (last drill, launches a set, the drill's targets, saved) and the open set."""
     line = rig.dev.hil('training', expect='HIL_OK training')
     return line.f if line else {}
 
 
 def training_launch(rig, rpm, gravity, seed, label, shot=None):
-    """One launch while a set is open, the launcher still at `gravity` through
+    """One launch with Training's page up, the launcher still at `gravity` through
     the pull: recorded like any other launch, then marked once its motion is
     in. Returns its TRAINING_LAUNCH fields.
 
@@ -4396,16 +4766,23 @@ def training_launch(rig, rpm, gravity, seed, label, shot=None):
 
 
 def training(rig):
-    """Training (0.22) through the real buttons. Menu, Training, Basics, Full
-    power: its three explanation pages, then five level launches. With the
-    record and the bests cleared there is no power base yet, so only the tilt
-    is marked: five hits, three stars, and the set's fastest launch becomes the
-    base. Summary A goes on to Flat launch, marked against that base: a level
-    hit, a 15-degree launch missed on its tilt, a 60% launch missed on its
-    power, a pull under Min RPM that the drill never sees and says so, two more
-    hits; one star. The launches are in history. The record survives a reboot
-    and travels in the backup (format 8): cleared, then restored from it.
-    Leaves the record cleared, so later backups stay the format they were."""
+    """Training (1.0.0's flow) through the real buttons. The Menu's Training row
+    lands on an armed page: Full power on a cleared unit, with no further
+    press. Five level launches; with the record and the bests cleared there is
+    no power base yet, so only the tilt is marked: five hits, three stars, and
+    the set's fastest launch becomes the base. A on the summary goes on to
+    Flat launch, armed and marked against that base: a level hit, a 15-degree
+    launch missed on its tilt, a 60% launch missed on its power, a pull under
+    Min RPM that the drill never sees and says so, two more hits; one star.
+    Launching again on the summary starts the next set by itself, also after a
+    new session, which leaves the drill on the screen; a launch followed at once
+    by B and A counts too. Then the
+    player's own targets: two presses move the tilt limit and hold B is back
+    on the armed page, in a set of three whose hits leave the drill's stars as
+    they were. The launches are in history. The record and the setup survive a
+    reboot (Training opens on the same drill and targets); the record travels
+    in the backup (format 8) and is restored from it, the setup stays the
+    device's. Leaves both cleared, so later backups stay the format they were."""
     d = rig.dev
     settle(rig)
     began = d.mark()
@@ -4420,32 +4797,21 @@ def training(rig):
         mark = d.mark()
         d.wait('HISTORY_SAVE', 20, since=mark)
         st = training_state(rig)
-        rig.check('cleared: no power base, no drill played', st.get('base') == '0' and st.get('played') == 'none', str(st))
+        rig.check('cleared: no power base, no drill played, the drills as they come', st.get('base') == '0' and st.get('played') == 'none' and
+                  st.get('last') == '0' and st.get('launches') == '5', str(st))
         hold_still(rig, WEAR_LEVEL, 0)
 
+        # Main to an armed page: B to the Menu, B down to the row, A.
         key(rig, 'h')
         for _ in range(TRAINING_MENU_ROW):
             key(rig, 'h', 0.3)
         u = ui_state(rig)
         rig.check('B goes down the Menu to Training', u.get('page') == MENU_PAGE and u.get('menu') == str(TRAINING_MENU_ROW), str(u))
         key(rig, 'a')
-        rig.check('A opens Training on its playlists', ui_state(rig).get('page') == TRAINING_PAGE)
-        rig.screenshot('training_playlists')
-        key(rig, 'a')
-        rig.check('A opens Basics', ui_state(rig).get('page') == DRILLS_PAGE)
-        rig.screenshot('training_basics')
-        key(rig, 'a')
         st = training_state(rig)
-        rig.check('A opens Full power on its explanation, with no power base', ui_state(rig).get('page') == DRILL_PAGE and
-                  st.get('drill') == '0' and st.get('phase') == BRIEF and st.get('run_base') == '0', str(st))
-        rig.screenshot('training_what')
-        key(rig, 'h')
-        rig.screenshot('training_how')
-        key(rig, 'h')
-        rig.screenshot('training_goal')
-        key(rig, 'a')
-        st = training_state(rig)
-        rig.check('A starts the set: ready for launch 1 of 5', st.get('phase') == READY and st.get('count') == '0' and st.get('reps') == '5', str(st))
+        rig.check('A opens Training armed: Full power, ready for launch 1 of 5, no power base', ui_state(rig).get('page') == TRAINING_PAGE and
+                  st.get('open') == '1' and st.get('drill') == '0' and st.get('phase') == READY and st.get('count') == '0' and st.get('reps') == '5' and
+                  st.get('ranked') == '1' and st.get('run_base') == '0', str(st))
         rig.screenshot('training_launch')
 
         # Full power: five level launches; the fastest becomes the power base.
@@ -4458,20 +4824,18 @@ def training(rig):
         rig.check('Full power: five hits, three stars, the fastest launch is the base',
                   done is not None and done.f.get('drill') == '0' and done.f.get('hits') == '5/5' and done.f.get('stars') == '3' and
                   abs(number(done.f.get('base_rpm'), 0) - 10000) <= 300, done.text if done else 'no TRAINING_SET')
+        # The last result gives way to the summary by itself (Run::RESULT_MS), and takes A once it has settled.
+        time.sleep(5.0)
         st = training_state(rig)
-        rig.check('the last result waits for A', st.get('phase') == RESULT, str(st))
-        key(rig, 'a')
-        st = training_state(rig)
-        rig.check('A on the last result shows the summary', st.get('phase') == SUMMARY, str(st))
+        rig.check('the last result gives way to the summary', st.get('phase') == SUMMARY, str(st))
         rig.screenshot('training_summary')
 
         # Flat launch, marked against the new base.
         key(rig, 'a')
         st = training_state(rig)
         base = number(st.get('run_base'), 0)
-        rig.check('A on the summary goes on to Flat launch, marked against the new base', st.get('drill') == '1' and st.get('phase') == BRIEF and
-                  abs(base - 10000) <= 300, str(st))
-        key(rig, 'a')
+        rig.check('A on the summary goes on to Flat launch, armed against the new base', st.get('drill') == '1' and st.get('phase') == READY and
+                  st.get('count') == '0' and abs(base - 10000) <= 300, str(st))
         f = training_launch(rig, 9000, WEAR_LEVEL, 320, 'Flat launch 1/5: level, 90%')
         rig.check('Flat launch 1/5: a hit', f.get('hit') == '1', str(f))
         hold_still(rig, TRAINING_TILT, 15)
@@ -4498,29 +4862,80 @@ def training(rig):
         flat = d.wait(lambda l: l.text.startswith('TRAINING_SET') and l.f.get('drill') == '1', 3.0, since=began)
         rig.check('Flat launch: three hits of five, one star', flat is not None and flat.f.get('hits') == '3/5' and flat.f.get('stars') == '1',
                   flat.text if flat else 'no TRAINING_SET')
-        added = d.since(began, 'HISTORY_ADDED')
-        rig.check('every launch a drill marked is in history (the one under Min RPM is not)', len(added) == 10, f'{len(added)} HISTORY_ADDED')
         key(rig, 'a')
+        st = training_state(rig)
+        rig.check('A on the last result shows the summary', st.get('phase') == SUMMARY, str(st))
+        # New session, as the phone sends it: the drill stays the page drawn, so
+        # the next launch opens no recap over it (1.0.0; Main was drawn before).
+        start = d.mark()
+        key(rig, 'n')
+        rig.check('a new session starts', bool(d.since(start, 'HISTORY_SESSION')))
+        rig.screenshot('training_new_session')
+        f = training_launch(rig, 9000, WEAR_LEVEL, 330, 'Launched again on the summary')
+        rig.check('a launch on the summary is the first of the next set', f.get('drill') == '1' and f.get('rep') == '1/5' and f.get('hit') == '1', str(f))
+        rig.check('after a new session the drill is still on the screen: no recap over it', ui_state(rig).get('page') == TRAINING_PAGE and
+                  not d.since(start, 'MAIN_FEEDBACK shown=1'), str([l.text for l in d.since(start, 'MAIN_FEEDBACK')]))
+
+        # B to the drills and A back at once, before the motion is in where the
+        # link is quick enough: the launch counts whichever comes first.
+        rig.wait_ready(15)
+        start = d.mark()
+        rig.pull(signals.standard_pull(9000), signals.launch_motion(tilt_rate_dps=250, axis=WEAR_LEVEL, pull_g=1.5, seed=331, held=True),
+                 until='HISTORY_ADDED')
+        key(rig, 'h', 0.05)
+        key(rig, 'a', 0.05)
+        line = d.wait('TRAINING_LAUNCH', 4.0, since=start)
+        rig.check('a launch counts after a look at the drills', line is not None and line.f.get('counted') == '1' and line.f.get('rep') == '2/5' and
+                  ui_state(rig).get('page') == TRAINING_PAGE, line.text if line else 'no TRAINING_LAUNCH')
+
+        # The player's own targets, from the armed page: A Targets, A the tilt's next value, hold B back.
+        key(rig, 'a')
+        st = training_state(rig)
+        rig.check('A on a result goes to the next launch', st.get('phase') == READY and st.get('count') == '2', str(st))
+        key(rig, 'a')
+        rig.check('A opens Targets', ui_state(rig).get('page') == TARGETS_PAGE)
+        rig.screenshot('training_targets')
+        key(rig, 'a')
+        for _ in range(2):  # tilt, power, launches
+            key(rig, 'h', 0.3)
+        key(rig, 'o', 0.6)  # hold A: 5 launches back to 3
         key(rig, 'b', 0.6)
-        rig.check('hold B leaves the drill for its playlist', ui_state(rig).get('page') == DRILLS_PAGE)
+        st = training_state(rig)
+        rig.check('hold B: armed again on the new targets, a set of 3 that is not ranked', ui_state(rig).get('page') == TRAINING_PAGE and
+                  st.get('phase') == READY and st.get('count') == '0' and st.get('reps') == '3' and st.get('tilt') == '0-10' and st.get('ranked') == '0', str(st))
+        for i in range(3):
+            f = training_launch(rig, 9000, WEAR_LEVEL, 340 + i, f'Own targets {i + 1}/3')
+            rig.check(f'Own targets {i + 1}/3: a hit', f.get('hit') == '1' and f.get('rep') == f'{i + 1}/3', str(f))
+        own = d.wait(lambda l: l.text.startswith('TRAINING_SET') and l.f.get('ranked') == '0', 3.0, since=began)
+        rig.check("own targets: three hits, no stars, the drill's best as it was", own is not None and own.f.get('hits') == '3/3' and
+                  own.f.get('stars') == '0' and own.f.get('best_stars') == '1' and own.f.get('sets') == '1', own.text if own else 'no TRAINING_SET')
+        added = d.since(began, 'HISTORY_ADDED')
+        rig.check('every launch a drill marked is in history (the one under Min RPM is not)', len(added) == 15, f'{len(added)} HISTORY_ADDED')
+        key(rig, 'h')
+        rig.check('B opens the drills', ui_state(rig).get('page') == DRILLS_PAGE)
+        rig.screenshot('training_drills')
         key(rig, 'b', 0.6)
+        rig.check('hold B: back on the drill', ui_state(rig).get('page') == TRAINING_PAGE)
         key(rig, 'b', 0.6)
         u = ui_state(rig)
-        rig.check('hold B twice more: back on the Menu', u.get('page') == MENU_PAGE, str(u))
+        rig.check('hold B once more: back on the Menu', u.get('page') == MENU_PAGE, str(u))
         key(rig, 'b', 0.6)
 
-        # The record is saved with the settings: it survives a reboot.
+        # The record and the setup are saved with the settings, once off Training: they survive a reboot.
         settle(rig, 4)
         want = training_state(rig)
-        rig.check('the record: Full power 3 stars, Flat launch 1 star, each played once',
+        rig.check('the record: Full power 3 stars, Flat launch 1 star, each ranked set once',
                   want.get('played') == '0:3/1,1:1/1' and abs(number(want.get('base'), 0) - 10000) <= 300, str(want))
+        rig.check('the setup is saved: Flat launch last, tilt 0-10, sets of 3',
+                  want.get('saved') == '1' and want.get('last') == '1' and want.get('tilt') == '0-10' and want.get('launches') == '3', str(want))
         start = d.mark()
         d.hil('reboot', expect='HIL_REBOOT')
         restarted(rig, start, rig.boot_id)
         st = training_state(rig)
-        rig.check('after a reboot the record is the same', st.get('base') == want.get('base') and st.get('played') == want.get('played'), str(st))
+        kept = ('base', 'played', 'last', 'launches', 'tilt', 'power')
+        rig.check('after a reboot the record and the setup are the same', all(st.get(k) == want.get(k) for k in kept), str(st))
 
-        # In the backup (format 8), and back from it.
+        # The record in the backup (format 8), and back from it; the setup is the device's own.
         text = d.backup()
         begin = next((l for l in text.splitlines() if l.startswith('BACKUP_BEGIN')), '')
         rig.check('backup: format 8, carrying Training', 'format=8' in begin and 'training=1' in begin, begin)
@@ -4530,7 +4945,8 @@ def training(rig):
         d.restore(text)
         cut_boot(rig, start)
         st = training_state(rig)
-        rig.check('restored from the backup: the record is back', st.get('base') == want.get('base') and st.get('played') == want.get('played'), str(st))
+        rig.check('restored from the backup: the record is back, the setup is not in it', st.get('base') == want.get('base') and
+                  st.get('played') == want.get('played') and st.get('last') == '0' and st.get('launches') == '5', str(st))
     finally:
         d.hil('training clear', expect='HIL_OK training')
         line = d.hil(f'set {MIN_RPM_ROW} {MIN_RPM_OFF}', expect='HIL_SET', timeout=8)
@@ -5225,6 +5641,116 @@ def min_rpm(rig):
     drain_history(rig)
 
 
+SPINS_CLOSED, SPINS_LIST, SPINS_COMPARE = '0', '1', '2'  # SpinHistory::Browser::View
+VERDICT_UNMEASURED, VERDICT_RIGHT = '2', '5'  # SpinHistory::Verdict::Kind
+
+
+def spins_state(rig, timeout=0.0):
+    """`!spins`, once every listed spin is read or after `timeout`; tick_max_us
+    is the longest pass of the whole wait."""
+    deadline, longest = time.time() + timeout, 0
+    while True:
+        line = rig.dev.hil('spins', expect='HIL_OK spins')
+        f = dict(line.f) if line else {}
+        longest = max(longest, int(number(f.get('tick_max_us'), 0)))
+        f['tick_max_us'] = str(longest)
+        if time.time() >= deadline or (number(f.get('count'), 0) > 0 and f.get('waiting') == '0'):
+            return f
+        time.sleep(0.2)
+
+
+def spins(rig):
+    """Analysis's past spins (1.0.0) through the real buttons: the list from the
+    flash archive, Compare one press from a spin just stopped, both given up to
+    the next launch, and the same figures after a reboot.
+
+    The sound is synthetic (`!mictone`): a tone from 118 Hz falling 2.5 or 3 Hz
+    a second passes 5,000 RPM 13.2 or 10.9 s after the launch
+    (test_spin_history.cpp, the rig's tones), so stopping after 31 and 21 s
+    makes times after 5K of about 18 and 10 s. It proves reading, memory and paths, not
+    what the mic hears. The spins stay in the unit's archive, like mic_page's.
+    From a fresh boot, since the counters it reads count from one."""
+    reboot(rig)
+    d = rig.dev
+    settle(rig)
+    d.hil(f'micfloor {heap_floor(rig)}', expect='HIL_OK')
+    st = spins_state(rig)
+    rig.check('nothing is held while Analysis is closed', st.get('view') == SPINS_CLOSED and st.get('held') == '0', str(st))
+    mic_open(rig)
+    time.sleep(1.5)
+
+    # The list, from flash, however many spins the unit has.
+    block = d.status()
+    base, stalls = mic_counters(block), int(number(block.get('PERF', {}).get('ui_stalls'), 0))
+    start = d.mark()
+    key(rig, 'a', 0.1)
+    began = time.time()
+    st = spins_state(rig, 15)
+    rig.check('A on a ready Analysis opens Spins', st.get('view') == SPINS_LIST, str(st))
+    rig.check('every stored spin is read', st.get('waiting') == '0', str(st))
+    rig.note(f"list: {st.get('count')} spins, {st.get('unreadable')} unreadable, read in {time.time() - began:.1f} s, longest pass {st.get('tick_max_us')} us, {st.get('held')} bytes")
+    rig.screenshot('spins_list')
+    if number(st.get('count'), 0) > 1:
+        key(rig, 'h', 0.2)
+        rig.check('B goes to the next spin', spins_state(rig).get('row') == '1')
+    key(rig, 'b', 0.2)
+    rig.check('a held B goes back to Analysis', spins_state(rig).get('view') == SPINS_CLOSED and ui_state(rig).get('page') == MIC_PAGE, str(ui_state(rig)))
+
+    # Two spins; the second loses its speed sooner and stops sooner.
+    seen = []
+    for label, fall, lasts, hold in (('first', 2.5, 31, 17.8), ('second', 3, 21, 10.1)):
+        r = mic_tone_pull(rig, 7500, (118, fall, lasts - 1, 0.5))
+        rig.check(f'{label} spin: its launch is measured', r.valid, r.summary())
+        analysis_stop(rig, lasts)
+        time.sleep(1)
+        key(rig, 'a', 0.1)
+        st = spins_state(rig, 15)
+        rig.check(f'{label} spin: A opens Compare, with it as the newest', st.get('view') == SPINS_COMPARE and st.get('end') == '1' and
+                  abs(number(st.get('launch'), 0) - 7500) <= 7500 * 0.03 and lasts - 1 <= number(st.get('seconds'), 0) <= lasts + 4, str(st))
+        # The stop is the host's tap, so the time after 5K is checked against the time it made.
+        expect = number(st.get('seconds'), 0) - lasts + hold
+        rig.check(f'{label} spin: its time after 5K', abs(number(st.get('after_5k'), -1) - expect) <= 1.5, f"{st.get('after_5k')} s, expected about {expect:.1f}")
+        rig.screenshot(f'spins_compare_{label}')
+        seen.append(st)
+    rig.check('the older of the two held longer', st.get('verdict') == VERDICT_RIGHT and number(st.get('percent'), 0) > 40, str(st))
+
+    # The next launch takes the page back at once, and is recorded.
+    r = mic_tone_pull(rig, 7500, (118, 1, 5, 0.5))
+    st = spins_state(rig)
+    rig.check('a launch closes Compare and is measured', r.valid and st.get('view') == SPINS_CLOSED, f'{r.summary()} {st}')
+    analysis_stop(rig, 5)
+    time.sleep(1)
+    key(rig, 'a', 0.1)
+    st = spins_state(rig, 15)
+    rig.check('a spin stopped above 5,000 RPM has no time after 5K and no verdict', str(st.get('after_5k')).lstrip('-') == 'nan' and st.get('verdict') == VERDICT_UNMEASURED, str(st))
+    rig.screenshot('spins_compare_unheard')
+
+    block = d.status()
+    mic, after = block.get('MIC_STATUS', {}), mic_counters(block)
+    rig.check('the mic kept its memory and lost no sound', number(mic.get('heap_low'), 0) >= heap_floor(rig) and mic.get('lost_steps') == '0' and
+              mic.get('overruns') == '0', str(mic))
+    beyond = missed_polls_beyond_saves(d.since(start), base, after)
+    rig.check('no missed poll or gate miss, beyond a save\'s', beyond == 0 and after['gate_misses'] == base['gate_misses'], f'{base} -> {after}; {beyond} beyond the saves')
+    rig.check('the UI did not stall', int(number(block.get('PERF', {}).get('ui_stalls'), 0)) == stalls, str(block.get('PERF')))
+
+    # Once saved, a reboot changes nothing.
+    settle(rig, 6)
+    reboot(rig)
+    d.hil(f'micfloor {heap_floor(rig)}', expect='HIL_OK')
+    mic_open(rig)
+    time.sleep(1.5)
+    key(rig, 'a', 0.1)
+    again = spins_state(rig, 15)
+    rig.check('the last spin is still the newest after a reboot', again.get('newest') == st.get('newest') and again.get('seconds') == st.get('seconds') and
+              again.get('after_5k') == st.get('after_5k') and again.get('waiting') == '0', f'{st} -> {again}')
+    rig.check('a pass of the reading stays under 50 ms', max(int(number(s.get('tick_max_us'), 1e9)) for s in seen + [again]) < 50000, again.get('tick_max_us', ''))
+    rig.screenshot('spins_after_reboot')
+    d.hil('home')
+    time.sleep(0.5)
+    st = spins_state(rig)
+    rig.check('leaving Analysis gives the memory back', st.get('view') == SPINS_CLOSED and st.get('held') == '0', str(st))
+
+
 SCENARIOS = {
     'rearm': rearm,
     'imu_timeline': imu_timeline,
@@ -5280,6 +5806,7 @@ SCENARIOS = {
     'training': training,
     'shutdown_pull': shutdown_pull,
     'mic_page': mic_page,
+    'spins': spins,
     # One round previews every drawn effect for its whole length (about 6 s each with the readout).
     'soak_effects': lambda rig, minutes=10: effect_frame_times(rig, rounds=max(1, int(minutes * 60 // (6.2 * len(EFFECTS))))),
     'soak_milestones': lambda rig, minutes=10: soak(rig, minutes, milestone_mode=True),

@@ -17,6 +17,8 @@ struct Settings {
   bool dimIgnoresMotion=true;
   uint8_t dimBacklight=0;  // raw backlight value while dimmed; 0: DIM_PERCENT
   uint32_t restMs=SensorIdle::IDLE_MS;  // stillness before the optical ADC rests
+  bool restOnPages=true;      // it rests on the lists and static pages too, not on Main alone (1.0.0)
+  bool slowAdvertising=true;  // Bluetooth's advertisement slows while the stick is unused (ble_advertising.h)
   bool changedRowsOnly=true;  // push only the rows that changed (frame_rows.h)
 };
 inline Settings settings;

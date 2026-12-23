@@ -16,6 +16,7 @@ prefix = r'''
 #include "history_log.h"
 #include "loaded_effects.h"
 #include "device_backup.h"
+#include "training_setting.h"
 #include "power_status.h"
 #include "nor_flash.h"
 #include "../../tools/fx/fx_compiler.h"
@@ -42,6 +43,8 @@ static LoadedEffects<SpiffsFlash> *loadedEffects=nullptr;
 static PracticeHistory practice;static Appearance::Config appearance;static Appearance::Bests personalBests;
 static LaunchMotion::Trace referenceMotion;static Themes::Library themeLibrary;static Milestones::Config milestones;
 static EffectSet::Config effectSet;static Training::Progress trainingProgress;
+static Preferences prefs;static uint8_t trainingProgressWaits=0;
+static bool copiesRead=true;[[maybe_unused]] static bool resolveUnread(){return copiesRead;}  // what it asks for: check_save_paths
 static InactivityTimer inactivity;
 static uint8_t brightnessPercent=80,minRpmSteps=0;
 static RpmEstimator::Mode rpmEstimator=RpmEstimator::DEFAULT_MODE;
@@ -108,6 +111,20 @@ int main(int argc,char **argv){
   Serial.text.clear();exportBackup();
   assert(Serial.text.rfind("BACKUP_BEGIN format=7 ",0)==0 && Serial.text.find(" effects=2 ")!=std::string::npos);
   assert(Serial.text.substr(Serial.text.find('\n')+1)==body+"BACKUP_END\n");
+  // Not while a copy that may hold more pulls or bests has not read.
+  copiesRead=false;refused("history_unread");copiesRead=true;
+  // Training's record, there at boot and giving nothing: not left out, but asked for again.
+  Training::Progress stars;stars.setBase(9000);stars.finish(3,3);prefs.begin("launchlab-mini",false);
+  assert(TrainingSetting::save(prefs,stars));
+  Preferences::zeroLengthKeys.insert("launchlab-minitraining");assert(!TrainingSetting::load(prefs,trainingProgress,&trainingProgressWaits) && trainingProgressWaits);
+  refused("training_unread");
+  Preferences::zeroLengthKeys.clear();Serial.text.clear();exportBackup();
+  assert(Serial.text.find(" training=1 ")!=std::string::npos && trainingProgress==stars && !trainingProgressWaits);
+  // One that never answers counts as damaged at the third ask, as for a save, and holds up no more backups.
+  Preferences::zeroLengthKeys.insert("launchlab-minitraining");assert(!TrainingSetting::load(prefs,trainingProgress,&trainingProgressWaits));
+  refused("training_unread");refused("training_unread");Serial.text.clear();exportBackup();
+  assert(Serial.text.find(" training=0 ")!=std::string::npos && Serial.text.find("BACKUP_END")!=std::string::npos);
+  Preferences::zeroLengthKeys.clear();
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

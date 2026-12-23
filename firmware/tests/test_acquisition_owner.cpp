@@ -294,12 +294,79 @@ int main() {
     owner.setLaunchFloor(0);drain();turns(20000,12);assert(rearmStatus()=="REARM");s=owner.snapshot();
     assert(s.launches==shown.launches+2 && std::fabs(s.resultRpm-3000)<3 && s.belowMin==1 && s.minRpm==0);
     // Hidden again, then the floor drops: the hidden result is not revived.
-    owner.setLaunchFloor(4000);turns(20000,12);optical(1200000);
+    owner.setLaunchFloor(4000);optical(10000);turns(20000,12);optical(1200000);
     owner.setLaunchFloor(1000);optical(100000);s=owner.snapshot();
     assert(s.launches==shown.launches+2 && s.belowMin==2 && std::fabs(s.resultRpm-3000)<3);
     owner.setLaunchFloor(0);drain();
   }
   std::puts("PASS: Min RPM keeps a slower result from being published, and the counts the UI sends match");
+  {
+    // ---- String wear check (1.0.0): a burst is judged by the page and the
+    // floor it began under. The page takes every result (floor 0); hold B can
+    // close it, or the Menu open it, before the burst ends.
+    const auto page=[](bool wear){owner.setLaunchFloor(wear?StickS3Acquisition::WEAR_CHECK:4000);};
+    const auto result=[]{Snapshot e,found{};while(owner.takeEvent(e))if(e.valid && e.launches==owner.snapshot().launches)found=e;return found;};
+    page(true);optical(1200000);drain();
+    const Snapshot main=owner.snapshot();const uint32_t before=main.launches,slow=main.belowMin;assert(main.valid);
+    turns(24000,12);optical(1200000);Snapshot e=result();
+    assert(e.launches==before+1 && e.wearCheck && std::fabs(e.resultRpm-2500)<3);
+    // The screens keep the last launch's number, as for a pull Min RPM keeps
+    // back: Main showed the string's until the next pull.
+    {const Snapshot s=owner.snapshot();
+      if(s.resultRpm!=main.resultRpm)std::printf("Main shows %.0f, the string's; the last launch was %.0f\n",s.resultRpm,main.resultRpm);
+      assert(s.valid && s.resultRpm==main.resultRpm && s.peakRpm==main.peakRpm && s.launches==before+1);}
+    // Closed while the string goes back: still the string's.
+    turns(20000,6);assert(owner.detector_.phase==D::Phase::Launch);page(false);turns(20000,6);optical(1200000);e=result();
+    assert(e.launches==before+2 && e.wearCheck && owner.snapshot().belowMin==slow);
+    // The next pull is a launch, by Min RPM again.
+    turns(8000,12);optical(1200000);e=result();assert(e.launches==before+3 && !e.wearCheck && std::fabs(e.resultRpm-7500)<3);
+    // Opened during a pull: a launch, and one slower than Min RPM is none.
+    turns(8000,6);page(true);turns(8000,6);optical(1200000);e=result();assert(e.launches==before+4 && !e.wearCheck);
+    page(false);optical(100000);turns(20000,6);page(true);turns(20000,6);optical(1200000);drain();
+    assert(owner.snapshot().launches==before+4 && owner.snapshot().belowMin==slow+1);
+    // The burst began with its first turn, not with the third, which confirms
+    // it, and a pull from rest with the slow turns the recap starts at.
+    for(const bool fromRest:{false,true}) {
+      const auto began=[&]{if(fromRest){turns(90000,1);turns(45000,1);}else turns(8000,2);assert(owner.detector_.phase==D::Phase::Ready);};
+      page(true);optical(100000);const uint32_t at=owner.snapshot().launches;
+      began();page(false);turns(8000,12);optical(1200000);e=result();
+      if(!e.wearCheck)std::printf("a retraction whose page closed in its first turns became a launch%s\n",fromRest?" (from rest)":"");
+      assert(e.launches==at+1 && e.wearCheck);
+      began();page(true);turns(8000,12);optical(1200000);e=result();
+      if(e.wearCheck)std::printf("a pull begun just before Wear check opened was lost%s\n",fromRest?" (from rest)":"");
+      assert(e.launches==at+2 && !e.wearCheck);
+      // A stray turn with the page open says nothing about a later pull.
+      turns(8000,2);page(false);optical(400000);turns(8000,12);optical(1200000);e=result();assert(e.launches==at+3 && !e.wearCheck);
+    }
+    page(false);owner.setLaunchFloor(0);optical(100000);drain();
+  }
+  std::puts("PASS: a burst is the string's or a launch by the page it began on");
+  {
+    // ---- A short pull can start, be confirmed and end inside one DMA frame
+    // (20 ms): it is judged by Min RPM as it is, not by the pull's before it.
+    const auto method=owner.estimator_;owner.estimator_=RpmEstimator::Mode::ThreeTurn;
+    owner.setLaunchFloor(3000);optical(1200000);turns(8000,12);optical(1200000);drain();
+    const Snapshot before=owner.snapshot();assert(before.valid && before.minRpm==3000);
+    owner.setLaunchFloor(10000);optical(3000000);
+    // Its first turns a frame ahead, then the third and the two that end it.
+    turns(6200,2);
+    constexpr unsigned n=StickS3Acquisition::FRAME_BYTES/SOC_ADC_DIGI_RESULT_BYTES;
+    std::array<adc_digi_output_data_t,n> frame{};std::vector<uint16_t> marks;
+    for(unsigned period:{6200u,9200u,9600u}){marks.insert(marks.end(),period/40,1100);marks.insert(marks.end(),period/20-period/40,1000);}
+    marks.insert(marks.end(),60,1100);
+    // The frame starts so that the confirming edge and the one that ends the pull are both in it.
+    const unsigned lead=6000/20;unsigned at=0;for(;at<lead;++at)optical(20,marks[at]);
+    const uint32_t attempts=owner.detector_.attempts,revision=owner.detector_.resultRevision;
+    for(unsigned i=0;i<n;++i)frame[i].type2={at+i<marks.size()?marks[at+i]:uint16_t(1000),owner.channel_,0};
+    clockUs+=n*20;complete(sizeof(frame));owner.lastRead_=clockUs;
+    owner.process(reinterpret_cast<const uint8_t*>(frame.data()),sizeof(frame),owner.readEnd(sizeof(frame)));owner.publish(true);
+    assert(owner.detector_.attempts==attempts+1 && owner.detector_.resultRevision==revision+1 && owner.detector_.resultValid);
+    const Snapshot s=owner.snapshot();
+    if(s.launches!=before.launches)std::printf("a %.0f RPM pull passed a Min RPM of %.0f\n",s.resultRpm,s.minRpm);
+    assert(s.launches==before.launches && s.belowMin==before.belowMin+1 && std::fabs(s.belowMinRpm-9600)<150);
+    owner.estimator_=method;owner.setLaunchFloor(0);optical(1200000);drain();
+  }
+  std::puts("PASS: a pull inside one DMA frame is judged by the Min RPM in force");
   // Same contiguous DMA samples, with two frames still queued at each read.
   auto replay=[](unsigned lag){
     command(Action::Suspend);clockUs+=1000000;command(Action::Resume);

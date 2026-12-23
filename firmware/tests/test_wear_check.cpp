@@ -185,6 +185,35 @@ int main() {
     assert(stepLabel(Step::Hold,false)==std::string("HOLD") && stepLabel(Step::LetGo,true)==std::string("LET GO"));
   }
 
+  // undo() takes back one pull at a time (1.0.0), across stages, down to none.
+  {
+    Session u;uint32_t n=0;
+    assert(!u.undo() && u.stage()==Stage::Horizontal);
+    for(unsigned i=0;i<3;++i)u.observePull(++n,true,3000.0f+i,levelOk);
+    assert(u.stage()==Stage::VerticalUp);
+    u.observePull(++n,true,2000.0f,vertDownPull);assert(u.hasVerticalAxis() && u.evaluate(vertUpPull)==Alignment::FlipVert);
+    // The pull that set which way is down is taken back with that direction.
+    assert(u.undo() && u.stage()==Stage::VerticalUp && u.stageCount(1)==0 && !u.hasVerticalAxis());
+    assert(u.evaluate(vertUpPull)==Alignment::Ready && u.lastOutcome()==Outcome::None);
+    // From a stage with none, the last pull of the one before it.
+    assert(u.undo() && u.stage()==Stage::Horizontal && u.stageCount(0)==2 && u.pullRpm(0,2)==0.0f && near(u.lastRpm(),3001.0f));
+    assert(near(u.stageMean(0),3000.5f));
+    // The same launch is not counted twice after it; the next one is.
+    assert(u.observePull(n,true,3100.0f,levelOk)==Outcome::None);
+    assert(u.observePull(++n,true,3100.0f,levelOk)==Outcome::Accepted && u.stage()==Stage::VerticalUp && near(u.pullRpm(0,2),3100.0f));
+    for(unsigned i=0;i<3;++i)assert(u.undo());
+    assert(!u.undo() && !u.totalAccepted());
+    // A pull under way starts over: its string is not taken for held.
+    uint64_t t=1000000;uint32_t turns=0;
+    u.observeOptics(t,turns,true);u.observeOptics(t+=STILL_US,turns+=RUN_TURNS,true);assert(u.step()==Step::Hold);
+    u.observePull(++n,true,3000.0f,levelOk);assert(u.undo() && u.step()==Step::PullOut);
+    // A finished check is reset, not undone.
+    for(unsigned i=0;i<3;++i)u.observePull(++n,true,3000.0f,levelOk);
+    for(unsigned i=0;i<3;++i)u.observePull(++n,true,2000.0f,vertDownPull);
+    for(unsigned i=0;i<3;++i)u.observePull(++n,true,3500.0f,vertUpPull);
+    assert(u.complete() && !u.undo() && u.totalAccepted()==TOTAL_PULLS);
+  }
+
   // The tilt is read in the selected Mounting (0.20.4, owner): IMU samples are
   // mapped to the Top launcher frame before fusion, so the same launcher pose
   // passes the same stage for both mounts. A Sidecar unit sits on its side:
