@@ -4768,18 +4768,20 @@ def training_launch(rig, rpm, gravity, seed, label, shot=None):
 def training(rig):
     """Training (1.0.0's flow) through the real buttons. The Menu's Training row
     lands on an armed page: Full power on a cleared unit, with no further
-    press. Five level launches; with the record and the bests cleared there is
-    no power base yet, so only the tilt is marked: five hits, three stars, and
-    the set's fastest launch becomes the base. A on the summary goes on to
-    Flat launch, armed and marked against that base: a level hit, a 15-degree
-    launch missed on its tilt, a 60% launch missed on its power, a pull under
-    Min RPM that the drill never sees and says so, two more hits; one star.
+    press. Its targets are plain RPM, the same for everyone (1.0.1): with the
+    record and the bests cleared, a first launch at 7,000 rpm is a miss under
+    8,000 (1.0.0 had nothing to mark it against), and four over it are hits;
+    two stars. A on the summary goes on to Flat launch, 6,000 rpm and up: a
+    level hit at 6,500 (a miss at 1.0.0's 70% of the 10,000 just launched), a
+    15-degree launch missed on its tilt, a 5,500 rpm launch missed on its
+    power, a pull under Min RPM that the drill never sees and says so, two
+    more hits; one star.
     Launching again on the summary starts the next set by itself, also after a
     new session, which leaves the drill on the screen; a launch followed at once
     by B and A counts too. Then the
-    player's own targets: two presses move the tilt limit and hold B is back
-    on the armed page, in a set of three whose hits leave the drill's stars as
-    they were. The launches are in history. The record and the setup survive a
+    player's own targets: the tilt limit and the RPM each a step up, and hold B
+    is back on the armed page, in a set of three whose hits leave the drill's
+    stars as they were. The launches are in history. The record and the setup survive a
     reboot (Training opens on the same drill and targets); the record travels
     in the backup (format 8) and is restored from it, the setup stays the
     device's. Leaves both cleared, so later backups stay the format they were."""
@@ -4797,7 +4799,7 @@ def training(rig):
         mark = d.mark()
         d.wait('HISTORY_SAVE', 20, since=mark)
         st = training_state(rig)
-        rig.check('cleared: no power base, no drill played, the drills as they come', st.get('base') == '0' and st.get('played') == 'none' and
+        rig.check('cleared: no drill played, the drills as they come', st.get('base') == '0' and st.get('played') == 'none' and
                   st.get('last') == '0' and st.get('launches') == '5', str(st))
         hold_still(rig, WEAR_LEVEL, 0)
 
@@ -4809,42 +4811,42 @@ def training(rig):
         rig.check('B goes down the Menu to Training', u.get('page') == MENU_PAGE and u.get('menu') == str(TRAINING_MENU_ROW), str(u))
         key(rig, 'a')
         st = training_state(rig)
-        rig.check('A opens Training armed: Full power, ready for launch 1 of 5, no power base', ui_state(rig).get('page') == TRAINING_PAGE and
+        rig.check('A opens Training armed: Full power, ready for launch 1 of 5', ui_state(rig).get('page') == TRAINING_PAGE and
                   st.get('open') == '1' and st.get('drill') == '0' and st.get('phase') == READY and st.get('count') == '0' and st.get('reps') == '5' and
-                  st.get('ranked') == '1' and st.get('run_base') == '0', str(st))
+                  st.get('ranked') == '1' and st.get('power') == '8000-0', str(st))
         rig.screenshot('training_launch')
 
-        # Full power: five level launches; the fastest becomes the power base.
-        rpms = (9200, 9600, 10000, 9800, 9400)
+        # Full power: five level launches, the first under the drill's 8,000 rpm.
+        rpms = (7000, 9600, 10000, 9800, 9400)
         for i, rpm in enumerate(rpms):
             f = training_launch(rig, rpm, WEAR_LEVEL, 300 + i, f'Full power {i + 1}/5 at {rpm}', shot='training_hit' if i == 0 else None)
-            rig.check(f'Full power {i + 1}/5: level and a hit, power not marked without a base',
-                      f.get('rep') == f'{i + 1}/5' and f.get('hit') == '1' and number(f.get('tilt_deg'), 99) < 5, str(f))
+            rig.check(f'Full power {i + 1}/5: level, ' + ('over 8,000 rpm, a hit' if i else 'under 8,000 rpm, a miss on a unit with no launches'),
+                      f.get('target_rpm') == '8000-0' and f.get('rep') == f'{i + 1}/5' and f.get('hit') == ('1' if i else '0') and
+                      number(f.get('tilt_deg'), 99) < 5, str(f))
         done = d.wait('TRAINING_SET', 3.0, since=began)
-        rig.check('Full power: five hits, three stars, the fastest launch is the base',
-                  done is not None and done.f.get('drill') == '0' and done.f.get('hits') == '5/5' and done.f.get('stars') == '3' and
-                  abs(number(done.f.get('base_rpm'), 0) - 10000) <= 300, done.text if done else 'no TRAINING_SET')
+        rig.check('Full power: four hits, two stars',
+                  done is not None and done.f.get('drill') == '0' and done.f.get('hits') == '4/5' and done.f.get('stars') == '2', done.text if done else 'no TRAINING_SET')
         # The last result gives way to the summary by itself (Run::RESULT_MS), and takes A once it has settled.
         time.sleep(5.0)
         st = training_state(rig)
         rig.check('the last result gives way to the summary', st.get('phase') == SUMMARY, str(st))
         rig.screenshot('training_summary')
 
-        # Flat launch, marked against the new base.
+        # Flat launch: 6,000 rpm and up, whatever Full power's launches were.
         key(rig, 'a')
         st = training_state(rig)
-        base = number(st.get('run_base'), 0)
-        rig.check('A on the summary goes on to Flat launch, armed against the new base', st.get('drill') == '1' and st.get('phase') == READY and
-                  st.get('count') == '0' and abs(base - 10000) <= 300, str(st))
-        f = training_launch(rig, 9000, WEAR_LEVEL, 320, 'Flat launch 1/5: level, 90%')
-        rig.check('Flat launch 1/5: a hit', f.get('hit') == '1', str(f))
+        rig.check('A on the summary goes on to Flat launch, armed, 6,000 rpm and up', st.get('drill') == '1' and st.get('phase') == READY and
+                  st.get('count') == '0' and st.get('power') == '6000-0', str(st))
+        f = training_launch(rig, 6500, WEAR_LEVEL, 320, 'Flat launch 1/5: level, 6,500 rpm')
+        rig.check('Flat launch 1/5: a hit over 6,000 rpm', f.get('hit') == '1' and f.get('target_rpm') == '6000-0', str(f))
         hold_still(rig, TRAINING_TILT, 15)
-        f = training_launch(rig, 9000, TRAINING_TILT, 321, 'Flat launch 2/5: 15 degrees, 90%', shot='training_miss_tilt')
+        f = training_launch(rig, 9000, TRAINING_TILT, 321, 'Flat launch 2/5: 15 degrees, 9,000 rpm', shot='training_miss_tilt')
         # The filter reads this pull's 15 degrees at about 16.5 (17.3 on rig 70:04).
         rig.check('Flat launch 2/5: missed on the tilt, read at 15 degrees', f.get('hit') == '0' and abs(number(f.get('tilt_deg'), 0) - 15) <= 4, str(f))
         hold_still(rig, WEAR_LEVEL, 0)
-        f = training_launch(rig, round(0.6 * base), WEAR_LEVEL, 322, 'Flat launch 3/5: level, 60%', shot='training_miss_power')
-        rig.check('Flat launch 3/5: missed on power at 60% of the base', f.get('hit') == '0' and abs(number(f.get('power_pct'), 0) - 60) <= 3, str(f))
+        f = training_launch(rig, 5500, WEAR_LEVEL, 322, 'Flat launch 3/5: level, 5,500 rpm', shot='training_miss_power')
+        rig.check('Flat launch 3/5: missed on power under 6,000 rpm', f.get('hit') == '0' and number(f.get('tilt_deg'), 99) < 8.5 and
+                  number(f.get('rpm'), 9999) < 5999, str(f))
         # Under Min RPM (3,000 by default): never recorded, so never the drill's; the page says so.
         rig.wait_ready(15)
         start = d.mark()
@@ -4857,7 +4859,7 @@ def training(rig):
                   d.since(start, 'LAUNCH_BELOW_MIN') and not d.since(start, 'TRAINING_LAUNCH') and st.get('count') == '3' and st.get('notice') == UNDER_MIN, str(st))
         rig.screenshot('training_under_min')
         for i in (4, 5):
-            f = training_launch(rig, 9000, WEAR_LEVEL, 320 + i, f'Flat launch {i}/5: level, 90%')
+            f = training_launch(rig, 9000, WEAR_LEVEL, 320 + i, f'Flat launch {i}/5: level, 9,000 rpm')
             rig.check(f'Flat launch {i}/5: a hit', f.get('hit') == '1', str(f))
         flat = d.wait(lambda l: l.text.startswith('TRAINING_SET') and l.f.get('drill') == '1', 3.0, since=began)
         rig.check('Flat launch: three hits of five, one star', flat is not None and flat.f.get('hits') == '3/5' and flat.f.get('stars') == '1',
@@ -4895,17 +4897,19 @@ def training(rig):
         key(rig, 'a')
         rig.check('A opens Targets', ui_state(rig).get('page') == TARGETS_PAGE)
         rig.screenshot('training_targets')
-        key(rig, 'a')
-        for _ in range(2):  # tilt, power, launches
-            key(rig, 'h', 0.3)
+        key(rig, 'a')       # tilt: 8 up to 10
+        key(rig, 'h', 0.3)
+        key(rig, 'a')       # RPM: 6,000 up to 6,500
+        key(rig, 'h', 0.3)
         key(rig, 'o', 0.6)  # hold A: 5 launches back to 3
         key(rig, 'b', 0.6)
         st = training_state(rig)
         rig.check('hold B: armed again on the new targets, a set of 3 that is not ranked', ui_state(rig).get('page') == TRAINING_PAGE and
-                  st.get('phase') == READY and st.get('count') == '0' and st.get('reps') == '3' and st.get('tilt') == '0-10' and st.get('ranked') == '0', str(st))
+                  st.get('phase') == READY and st.get('count') == '0' and st.get('reps') == '3' and st.get('tilt') == '0-10' and st.get('power') == '6500-0' and
+                  st.get('ranked') == '0', str(st))
         for i in range(3):
             f = training_launch(rig, 9000, WEAR_LEVEL, 340 + i, f'Own targets {i + 1}/3')
-            rig.check(f'Own targets {i + 1}/3: a hit', f.get('hit') == '1' and f.get('rep') == f'{i + 1}/3', str(f))
+            rig.check(f'Own targets {i + 1}/3: a hit', f.get('hit') == '1' and f.get('rep') == f'{i + 1}/3' and f.get('target_rpm') == '6500-0', str(f))
         own = d.wait(lambda l: l.text.startswith('TRAINING_SET') and l.f.get('ranked') == '0', 3.0, since=began)
         rig.check("own targets: three hits, no stars, the drill's best as it was", own is not None and own.f.get('hits') == '3/3' and
                   own.f.get('stars') == '0' and own.f.get('best_stars') == '1' and own.f.get('sets') == '1', own.text if own else 'no TRAINING_SET')
@@ -4924,10 +4928,11 @@ def training(rig):
         # The record and the setup are saved with the settings, once off Training: they survive a reboot.
         settle(rig, 4)
         want = training_state(rig)
-        rig.check('the record: Full power 3 stars, Flat launch 1 star, each ranked set once',
-                  want.get('played') == '0:3/1,1:1/1' and abs(number(want.get('base'), 0) - 10000) <= 300, str(want))
-        rig.check('the setup is saved: Flat launch last, tilt 0-10, sets of 3',
-                  want.get('saved') == '1' and want.get('last') == '1' and want.get('tilt') == '0-10' and want.get('launches') == '3', str(want))
+        rig.check('the record: Full power 2 stars, Flat launch 1 star, each ranked set once',
+                  want.get('played') == '0:2/1,1:1/1' and want.get('base') == '0', str(want))
+        rig.check('the setup is saved: Flat launch last, tilt 0-10, 6,500 rpm and up, sets of 3',
+                  want.get('saved') == '1' and want.get('last') == '1' and want.get('tilt') == '0-10' and want.get('power') == '6500-0' and
+                  want.get('launches') == '3', str(want))
         start = d.mark()
         d.hil('reboot', expect='HIL_REBOOT')
         restarted(rig, start, rig.boot_id)

@@ -228,7 +228,7 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
 struct TrainingScreen {char id[32];char title[48];};
 inline constexpr Screen TRAINING_SCREENS[]={
   {"menu-training","Menu, Training"},
-  {"training-new","Training, a new player"},{"training-new-other","Training, no power base yet"},
+  {"training-new","Training, a new player"},
   {"training-off","Training, tilted off target"},{"training-wait","Training, detector rearming"},
   {"training-no-tilt","Training, no tilt"},{"training-again","Training, tilt not read"},{"training-under","Training, a pull under Min RPM"},
   {"training-floored","Training, Min RPM over the target"},{"training-set","Training, two launches in"},{"training-match-set","Training, matching the first launch"},
@@ -236,11 +236,11 @@ inline constexpr Screen TRAINING_SCREENS[]={
   {"training-hit","Result, a hit"},{"training-miss","Result, tilted too far"},{"training-miss-power","Result, too soft"},
   {"training-miss-match","Result, off the first launch"},{"training-last","Result, the last launch, rearming"},
   {"training-stars","Summary, three stars"},{"training-one","Summary, one star, a better best"},{"training-none","Summary, no stars"},
-  {"training-base","Summary, the power base set"},{"training-hits","Summary, the player's targets"},{"training-short","Summary, a short set"},
+  {"training-fastest","Summary, Full power's fastest"},{"training-hits","Summary, the player's targets"},{"training-short","Summary, a short set"},
   {"drills-new","Drills, nothing played"},{"drills","Drills, stars won"},{"drills-long","Drills, the longest name"},{"drills-own","Drills, My drill"},
   {"targets","Targets, tilt"},{"targets-power","Targets, power"},{"targets-launches","Targets, launches"},{"targets-done","Targets, Done"},
   {"targets-band","Targets, a power band"},{"targets-match","Targets, match"},{"targets-moved","Targets, moved"},{"targets-reset","Targets, Reset"},
-  {"targets-off","Targets, My drill without tilt"},{"targets-new","Targets, no power base yet"},
+  {"targets-off","Targets, My drill without tilt"},
 };
 inline constexpr unsigned TRAINING_FIXED=sizeof(TRAINING_SCREENS)/sizeof(TRAINING_SCREENS[0]);
 inline constexpr unsigned TRAINING_COUNT=TRAINING_FIXED+Training::DRILL_COUNT;
@@ -259,16 +259,15 @@ inline void trainingScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,
   auto prefix=[&](const char *name){return !std::strncmp(id,name,std::strlen(name));};
   g.fillScreen(c.background);g.setTextDatum(top_center);g.setTextColor(c.text,c.background);
   if(is("menu-training")){ControlsUI::list(g,"Menu",ControlsUI::MENU,Controls::MENU_COUNT,Controls::TRAINING_ROW,Controls::MENU_GROUPS);ControlsUI::cornerBattery(g,detail::corner(),true);return;}
-  // A player part of the way in: a power base, and three, two and one star.
+  // A player part of the way in: three, two and one star.
   enum {FULL,FLAT,SOFT,AGAIN,TILT,OWN=Training::DRILL_COUNT-1};
   Controls::State s;Training::Progress progress;
-  const bool fresh=std::strstr(id,"-new");const float base=fresh?0:8400;
-  if(!fresh){progress.setBase(base);for(unsigned i=0;i<3;++i)progress.finish(Training::drill(i).id,3-i);}
-  s.trainingBase=base;
+  const bool fresh=std::strstr(id,"-new");
+  if(!fresh)for(unsigned i=0;i<3;++i)progress.finish(Training::drill(i).id,3-i);
   auto choose=[&](unsigned drill){s.training.last=Training::drill(drill).id;};
   // The player's choices, by the presses that make them.
   auto turn=[&](unsigned row,unsigned times,bool back=false){s.targetRow=uint8_t(row);while(times--){if(back)s.holdA();else s.tapA();}};
-  choose(is("training-new") || is("drills-new") || is("training-base")?FULL:is("training-floored") || is("targets-band")?SOFT:
+  choose(is("training-new") || is("drills-new") || is("training-fastest")?FULL:is("training-floored") || is("targets-band")?SOFT:
     prefix("training-match") || is("training-miss-match") || is("targets-match")?AGAIN:is("drills-long")?9:
     is("training-own-off") || is("targets-off") || is("drills-own")?OWN:prefix("launch-")?index-TRAINING_FIXED:FLAT);
   if(is("training-floored"))s.run.setFloor(7000);
@@ -289,7 +288,7 @@ inline void trainingScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,
   }
   // Launches by what they do against the drill's target.
   const Training::Target &t=s.run.target();const unsigned of=s.run.reps();
-  const float inTilt=float(t.tilt.min)+2.0f,least=t.power.scored()?float(t.power.min):60,inPower=base*(least+6)/100.0f;
+  const float inTilt=float(t.tilt.min)+2.0f,inPower=(t.power.scored()?float(t.power.min):6000)+430;
   auto launch=[&](float rpm,bool motion,float tilt){s.trainingLaunch({rpm,motion,tilt,4.0f},0);};
   auto hit=[&](float more=0){launch(inPower+more,true,inTilt);};
   auto tiltedOff=[&]{launch(inPower,true,float(t.tilt.max)+7.0f);};
@@ -301,10 +300,10 @@ inline void trainingScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,
   else if(is("training-under"))s.trainingUnderMin();
   else if(is("training-hit")){hit();hit();hit(140);}
   else if(is("training-miss")){hit();tiltedOff();}
-  else if(is("training-miss-power")){hit();launch(base*(least-12)/100.0f,true,inTilt);}
+  else if(is("training-miss-power")){hit();launch(float(t.power.min)-840,true,inTilt);}
   else if(is("training-miss-match")){hit();launch(inPower*0.88f,true,inTilt);}
   else if(is("training-last"))for(unsigned i=0;i<of;++i)hit(float(i)*40);
-  else if(is("training-stars") || is("training-base") || is("training-one") || is("training-none") || is("training-hits") || is("training-short")) {
+  else if(is("training-stars") || is("training-fastest") || is("training-one") || is("training-none") || is("training-hits") || is("training-short")) {
     const unsigned hits=is("training-one")?3:is("training-none")?1:is("training-hits")?4:of;
     for(unsigned i=0;i<of;++i){if(i<hits)hit(float(i)*90);else tiltedOff();}
     next();

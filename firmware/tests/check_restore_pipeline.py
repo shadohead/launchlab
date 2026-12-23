@@ -468,7 +468,7 @@ int main() {
   // 8b. Training's record (format 8): restored with the rest; a restore NVS
   // refuses at it leaves the device's own, in RAM and in NVS.
   {
-    Training::Progress own,theirs,held;own.setBase(9000);own.finish(0,2);theirs.setBase(12500);theirs.finish(1,3);
+    Training::Progress own,theirs,held;own.base=9000;own.finish(0,2);theirs.base=12500;theirs.finish(1,3);
     auto c=backup(false);c.hasTraining=true;c.training=theirs;
     makeDevice(true);trainingProgress=own;if(!TrainingSetting::save(prefs,own))std::abort();
     Preferences::failWritePrefixes={"launchlab-minitraining"};reply=restore(c);Preferences::failWritePrefixes.clear();
@@ -484,7 +484,7 @@ int main() {
   // 8c. The device's own Training record did not read at boot, so RAM has an empty
   // one: a restore that then fails puts back what NVS held, not the empty one.
   {
-    Training::Progress own,theirs,held;own.setBase(9000);own.finish(0,2);theirs.setBase(12500);
+    Training::Progress own,theirs,held;own.base=9000;own.finish(0,2);theirs.base=12500;
     auto c=backup(false);c.hasTraining=true;c.training=theirs;
     for(bool answers:{true,false}) {
       makeDevice(true);if(!TrainingSetting::save(prefs,own))std::abort();

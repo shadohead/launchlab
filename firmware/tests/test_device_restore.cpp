@@ -82,7 +82,7 @@ static std::unique_ptr<Unit> device(bool withLog) {
   Preferences::data.clear();Preferences::failWritePrefixes.clear();
   auto u=std::unique_ptr<Unit>(new Unit);u->logOpen=withLog;u->boot();
   u->settings.sleepMinutes=3;u->settings.brightness=50;u->settings.flipped=true;u->settings.minRpmSteps=12;assert(saveSettings(u->prefs,u->settings));
-  u->training.setBase(9000);u->training.finish(0,2);u->training.finish(0,1);assert(TrainingSetting::save(u->prefs,u->training));
+  u->training.base=9000;u->training.finish(0,2);u->training.finish(0,1);assert(TrainingSetting::save(u->prefs,u->training));
   assert(u->look.select(Theme::Mint,Effect(2)) && u->lookStore.saveViewed(u->look));
   assert(u->themes.put(0,custom("Own",0x5c7f)) && u->themeStore.save(u->themes));
   const Milestones::Row rows[]={{9000,Effect::Orbit}};assert(u->milestones.set(Milestones::Mode::Both,rows,1)==Milestones::Problem::None && u->milestoneStore.save(u->milestones));
@@ -105,7 +105,7 @@ static DeviceBackup::Contents backup(bool everything=true) {
     const Milestones::Row rows[]={{11000,Effect::Slash},{13000,Effect::Orbit}};
     b.hasMilestones=true;assert(b.milestones.set(Milestones::Mode::Milestones,rows,2)==Milestones::Problem::None);
     b.hasEffectSet=true;b.effectSet.set(EffectSet::DEFAULT_MASK);
-    b.hasTraining=true;b.training.setBase(12000);b.training.finish(1,3);
+    b.hasTraining=true;b.training.base=12000;b.training.finish(1,3);
   }
   return b;
 }

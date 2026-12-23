@@ -26,26 +26,25 @@ struct Launch {
 enum class Mark:uint8_t {Unscored,Hit,Low,High};
 // min and max of zero: not scored. A max of zero with a min: no upper limit.
 struct Band {
-  uint8_t min=0,max=0;
+  uint16_t min=0,max=0;
   constexpr bool scored()const{return min || max;}
   constexpr bool operator==(const Band &o)const{return min==o.min && max==o.max;}
   constexpr Mark mark(float value)const {
     return !scored()?Mark::Unscored:value<float(min)?Mark::Low:max && value>float(max)?Mark::High:Mark::Hit;
   }
 };
-// What a launch must do to be a hit. tilt in degrees; power in percent of
-// the player's power base (base()); turn: the most the launcher may turn,
-// in degrees; match: each launch within this many percent of the drill's
-// first launch.
+// What a launch must do to be a hit. tilt in degrees; power in RPM, the same
+// for every player; turn: the most the launcher may turn, in degrees; match:
+// each launch within this many percent of the drill's first launch.
 struct Target {
   Band tilt,power;
   uint8_t turn=0,match=0;
   constexpr bool needsMotion()const{return tilt.scored() || turn;}
   constexpr bool operator==(const Target &o)const{return tilt==o.tilt && power==o.power && turn==o.turn && match==o.match;}
 };
-// SETS_BASE: its fastest launch becomes the power base. OWN: the player's own
-// drill, any of whose targets may be off and which earns no stars.
-enum Flag:uint8_t {SETS_BASE=1,OWN=2};
+// FASTEST: its summary also shows the set's fastest launch. OWN: the player's
+// own drill, any of whose targets may be off and which earns no stars.
+enum Flag:uint8_t {FASTEST=1,OWN=2};
 // SET: the launches of a standard set, the fewest that earn stars.
 static constexpr unsigned SET=5,MAX_REPS=8,STARS=3;
 struct Drill {
@@ -59,15 +58,11 @@ struct Drill {
 constexpr unsigned stars(unsigned hits,unsigned reps) {
   return !reps || !hits?0:hits>=reps?3:hits+1>=reps?2:hits*5>=reps*3?1:0;
 }
-// A launch's power in percent of the base; zero without a base.
-inline float percent(float rpm,float base){return base>0 && std::isfinite(rpm)?rpm*100.0f/base:0.0f;}
-// The RPM a percentage of the base is, to the nearest hundred.
-inline unsigned rpmAt(unsigned percentOfBase,float base){return unsigned(std::lround(base*float(percentOfBase)/10000.0f))*100u;}
 
-// A launch is marked on the whole numbers its result shows (degrees,
+// A launch is marked on the whole numbers its result shows (degrees, RPM,
 // percent), so a page never says "8 deg" beside a miss on "under 8".
 struct Rep {
-  float rpm=0,tilt=0,turn=0,power=0,off=0;  // power: percent of the base; off: percent from the set's first launch
+  float rpm=0,tilt=0,turn=0,off=0;  // off: percent from the set's first launch
   Mark tiltMark=Mark::Unscored,powerMark=Mark::Unscored,turnMark=Mark::Unscored,matchMark=Mark::Unscored;
   bool motion=false;
   constexpr bool hit()const {
@@ -128,11 +123,9 @@ public:
   static constexpr uint32_t SETTLE_MS=700;
   // Opens a new set, ready for its first launch. target and reps: what the
   // player plays it with; ranked: the drill's own targets in a full set, which
-  // is what its stars are for. base: the player's power base in RPM (zero:
-  // none yet).
-  void open(const Drill &drill,const Target &target,unsigned reps,bool ranked,float base) {
-    drill_=&drill;target_=target;of_=uint8_t(std::min(std::max(reps,1u),MAX_REPS));ranked_=ranked;
-    base_=base>0 && std::isfinite(base)?base:0;clear();
+  // is what its stars are for.
+  void open(const Drill &drill,const Target &target,unsigned reps,bool ranked) {
+    drill_=&drill;target_=target;of_=uint8_t(std::min(std::max(reps,1u),MAX_REPS));ranked_=ranked;clear();
   }
   void close(){drill_=nullptr;clear();}
   bool active()const{return drill_!=nullptr;}
@@ -140,17 +133,15 @@ public:
   const Target &target()const{return target_;}
   bool ranked()const{return ranked_;}
   Phase phase()const{return phase_;}
-  float base()const{return base_;}
   // Min RPM, below which the stick records no launch. The stick's as it is
   // now, not the set's: the phone can move it while one is open. True when it did.
   float floor()const{return floor_;}
   bool setFloor(float rpm){if(rpm==floor_)return false;floor_=rpm;return true;}
-  // The power target in RPM as the player can meet it: never below Min RPM.
-  unsigned lowRpm()const{return std::max(rpmAt(target_.power.min,base_),floorRpm());}
-  unsigned highRpm()const{return std::max(rpmAt(target_.power.max,base_),floorRpm());}
-  // Min RPM hides the launches this drill asks for: the slowest one the stick
-  // records is already marked as too hard.
-  bool floored()const{return drill_ && base_>0 && target_.power.mark(powerOf(floor_))==Mark::High;}
+  // The least RPM that is a hit, as the player can meet it: never below Min RPM.
+  unsigned lowRpm()const{return std::max(unsigned(target_.power.min),floorRpm());}
+  // Min RPM hides the launches this drill asks for. At the target's very top
+  // too: only a pull of exactly that RPM would be left to hit it.
+  bool floored()const{return drill_ && target_.power.max && floorRpm()>=target_.power.max;}
   unsigned count()const{return count_;}
   unsigned reps()const{return drill_?of_:0;}
   const Rep &rep(unsigned i)const{return reps_[i<count_?i:0];}
@@ -185,10 +176,8 @@ public:
     const float first=count_?reps_[0].rpm:l.rpm;
     Rep r;r.rpm=l.rpm;r.motion=l.motion;
     r.tilt=l.motion?std::round(l.tilt):0;r.turn=l.motion?std::round(l.turn):0;
-    r.power=powerOf(l.rpm);r.off=std::round((l.rpm-first)*100.0f/first);
-    r.tiltMark=t.tilt.mark(r.tilt);
-    // Without a base there is nothing to be a share of: the power is not scored.
-    if(base_>0)r.powerMark=t.power.mark(r.power);
+    r.off=std::round((l.rpm-first)*100.0f/first);
+    r.tiltMark=t.tilt.mark(r.tilt);r.powerMark=t.power.mark(std::round(l.rpm));
     if(t.turn)r.turnMark=r.turn>float(t.turn)?Mark::High:Mark::Hit;
     if(t.match)r.matchMark=r.off>float(t.match)?Mark::High:r.off<-float(t.match)?Mark::Low:Mark::Hit;
     reps_[count_++]=r;phase_=Phase::Result;shownAt_=now;
@@ -201,13 +190,11 @@ public:
     advance();settled_=false;shownAt_=now;return true;
   }
 private:
-  // A launch's power as it is shown and marked.
-  float powerOf(float rpm)const{return std::round(percent(rpm,base_));}
   unsigned floorRpm()const{return unsigned(std::lround(floor_));}
   void clear(){count_=0;phase_=Phase::Ready;notice_=Notice::None;shownAt_=0;settled_=true;for(auto &r:reps_)r=Rep{};}
   const Drill *drill_=nullptr;
   Target target_{};
-  float base_=0,floor_=0;
+  float floor_=0;
   Rep reps_[MAX_REPS]{};
   uint32_t shownAt_=0;
   uint8_t count_=0,of_=0;
@@ -216,11 +203,14 @@ private:
   Notice notice_=Notice::None;
 };
 
-// What the stick keeps: the power base and each drill's best stars and
-// finished sets, by drill id. One small NVS record (training_setting.h).
+// What the stick keeps: each drill's best stars and finished sets, by drill
+// id. One small NVS record (training_setting.h).
 struct Progress {
   static constexpr unsigned SLOTS=16,IMAGE_BYTES=3+2*SLOTS;
   static constexpr uint8_t VERSION=1;
+  // The RPM 0.22 and 1.0.0 took their power targets from, a percentage of the
+  // player's own full pull. Nothing uses it since 1.0.1: it stays in the record
+  // as it was read, so those releases find it after a rollback.
   uint16_t base=0;
   uint8_t best[SLOTS]={},sets[SLOTS]={};
   unsigned stars(unsigned id)const{return id<SLOTS?best[id]:0;}
@@ -231,12 +221,6 @@ struct Progress {
     if(sets[id]<255){++sets[id];changed=true;}
     if(starsWon>best[id] && starsWon<=STARS){best[id]=uint8_t(starsWon);changed=true;}
     return changed;
-  }
-  bool setBase(float rpm) {
-    if(!std::isfinite(rpm) || rpm<1000 || rpm>65000)return false;
-    const uint16_t value=uint16_t(std::lround(rpm));
-    if(value==base)return false;
-    base=value;return true;
   }
   // What was played on a record of its own joins the one kept from before.
   void join(const Progress &kept) {

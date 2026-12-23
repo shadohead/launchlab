@@ -114,7 +114,7 @@ int main(int argc,char **argv){
   // Not while a copy that may hold more pulls or bests has not read.
   copiesRead=false;refused("history_unread");copiesRead=true;
   // Training's record, there at boot and giving nothing: not left out, but asked for again.
-  Training::Progress stars;stars.setBase(9000);stars.finish(3,3);prefs.begin("launchlab-mini",false);
+  Training::Progress stars;stars.base=9000;stars.finish(3,3);prefs.begin("launchlab-mini",false);
   assert(TrainingSetting::save(prefs,stars));
   Preferences::zeroLengthKeys.insert("launchlab-minitraining");assert(!TrainingSetting::load(prefs,trainingProgress,&trainingProgressWaits) && trainingProgressWaits);
   refused("training_unread");

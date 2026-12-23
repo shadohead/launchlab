@@ -724,6 +724,15 @@
       "md5": "293b2774221eae78a26037d307f4d267",
       "elfSha256": "5b65cdd284d4de48565a26a535edbca2f9bfefaa3dbc5df94234309887a832a7",
       "sensor": "qre1113"
+    },
+    {
+      "version": "1.0.1",
+      "runtime": "1.0.1-sticks3-songs-pm",
+      "size": 2335616,
+      "sha256": "621bebd29c60b0f2aefc7764940b4c4bbc656d9b86ae638f6e3566105734949b",
+      "md5": "ae87a0e78abeb48b5174f31adeeb7c47",
+      "elfSha256": "6b12082f4bbd7f70b559725caa6aa3a0895b02045a7a2832f12f8160f36e21f1",
+      "sensor": "qre1113"
     }
   ],
   "published_channel": "beta"

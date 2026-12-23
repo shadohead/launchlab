@@ -74,7 +74,7 @@ int main(int argc,char **argv) {
     const Milestones::Row rows[]={{9000,Appearance::Effect::Sparkles},{12000,Milestones::Pool(EffectSet::flag(Appearance::Effect(96))|EffectSet::flag(Appearance::Effect(97)))}};
     c.hasMilestones=c.milestones.set(Milestones::Mode::Both,rows,2)==Milestones::Problem::None;
   }
-  if(training){c.hasTraining=true;c.training.setBase(10000);c.training.finish(0,3);c.training.finish(1,1);c.training.finish(1,0);}
+  if(training){c.hasTraining=true;c.training.base=10000;c.training.finish(0,3);c.training.finish(1,1);c.training.finish(1,0);}
   const char *runtime=training?"0.22.0-sticks3-songs-pm":loaded?"0.19.0-sticks3-pm":wide?"0.18.0-sticks3-anime-pm":effectSet?"0.17.0-sticks3-anime-pm":pools?"0.16.0-sticks3-effects-pm":milestones?"0.15.0-sticks3-milestone-pm":"0.11.0-sticks3-themes-backup";
   std::vector<uint8_t> buffer(DeviceBackup::encodedBound(c));const size_t n=DeviceBackup::encode(c,runtime,buffer.data(),buffer.size());
   if(!n){std::fprintf(stderr,"backup does not encode\n");return 1;}

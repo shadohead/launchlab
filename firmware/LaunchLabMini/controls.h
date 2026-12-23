@@ -132,17 +132,16 @@ struct State {
   // every launch counts while Page::Training is up. Drills lists them all,
   // Targets sets what the open one asks for; both keep the set until another
   // drill or other targets are chosen. The sketch keeps the player's setup in
-  // NVS, and the power base a set is marked against current.
+  // NVS.
   Training::Setup training;
   uint8_t drillRow=0,targetRow=0;
   uint8_t drillsOpened=0;  // which drill a pull was made for (Training::Window)
-  float trainingBase=0;
   Training::Run run;
   unsigned drillAt()const{return Training::drillIndex(training.last);}
   // A new set of the drill, as the player has it set up now.
   void beginSet() {
     const Training::Drill &d=Training::drill(drillAt());
-    run.open(d,training.target(d),training.launches,training.ranked(d),trainingBase);
+    run.open(d,training.target(d),training.launches,training.ranked(d));
   }
   void openDrill(unsigned index){training.open(Training::drill(index));++drillsOpened;beginSet();page=Page::Training;}
   // The Targets page: a row for each target the drill has, the launches a
@@ -161,9 +160,6 @@ struct State {
   }
   // The open set goes on unless its targets, or the launches a set, moved.
   bool setGoesOn()const{return run.target()==training.target(Training::drill(drillAt())) && run.reps()==training.launches;}
-  // The power base of the next launch back on the page: the open set keeps the
-  // one it was opened with, a new set takes the base as it is by then.
-  float nextBase()const{return setGoesOn() && !run.finished()?run.base():trainingBase;}
   // Back to the launch page.
   void leaveTargets(){if(setGoesOn())page=Page::Training;else openDrill(drillAt());}
   // A on a target: its next choice; hold A: the one before.
@@ -171,7 +167,7 @@ struct State {
     const Training::Drill &d=Training::drill(drillAt());
     TargetRow rows[TARGET_ROWS];const unsigned count=targetRows(rows);
     switch(rows[targetRow<count?targetRow:0]) {
-      case TargetRow::Tilt:training.stepTilt(d,back,trainingBase>0);break;
+      case TargetRow::Tilt:training.stepTilt(d,back);break;
       case TargetRow::Power:training.stepPower(d,back);break;
       case TargetRow::Match:training.stepMatch(d,back);break;
       case TargetRow::Launches:training.stepLaunches(back);break;
