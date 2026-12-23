@@ -5,8 +5,7 @@ The Menu's Training row lands on an armed page, and launches are published as
 the optical task publishes them. Each launch is recorded like any other
 (history takes it, its motion is captured), and once its motion is in, the
 sketch's own trainingLaunch() marks it for the open drill: the set's hits, its
-stars, the record saved with the settings, the power base the Full power drill
-sets, and the hit or miss sound. Every launch made with the page up counts;
+stars, the record saved with the settings, and the hit or miss sound. Every launch made with the page up counts;
 one made anywhere else never reaches a drill, a pull whose tilt was not
 captured does not count against the player, and neither does a pull made for
 another drill (its motion arrives later) or one Min RPM hid.
@@ -88,44 +87,46 @@ static void few_presses_to_an_armed_page() {
   std::cout<<"Main to an armed Training page: "<<presses<<" presses ("<<presses-2<<" of them down the Menu)\n";
 }
 
-// Full power with no base and no best yet: the tilt alone is marked, and the
-// set's fastest launch becomes the base, saved with the stars.
-static void the_first_set_makes_the_power_base() {
+// A new unit's very first set: marked on the tilt and on the same RPM as
+// anyone's, and its stars saved.
+static void the_first_set_is_marked_like_any_other() {
   reset();step();
-  assert(controls.trainingBase==0 && controls.run.floor()==MinRpm::rpm(MinRpm::DEFAULT_STEPS));
+  assert(controls.run.floor()==MinRpm::rpm(MinRpm::DEFAULT_STEPS));
   openDrill(0);
-  assert(byId(0).flags&Training::SETS_BASE);
+  assert(byId(0).target.power.min==8000);
   const size_t from=Serial.lines.size();
-  const float rpms[]={7600,8423.6f,8100,7900,8000};
+  const float rpms[]={7600,8423.6f,8100,9000,8000};
   for(unsigned i=0;i<5;++i) {
     assert(controls.run.count()==i);
     launch(rpms[i],i==3?25.0f:2.0f);
     assert(controls.run.count()==i+1 && controls.run.phase()==RunPhase::Result && dirty==false);
-    assert(controls.run.last().powerMark==Training::Mark::Unscored && controls.run.last().hit()==(i!=3));
+    assert(controls.run.last().powerMark==(i?Training::Mark::Hit:Training::Mark::Low) && controls.run.last().hit()==(i && i!=3));
   }
   auto marked=lines("TRAINING_LAUNCH",from);
   assert(marked.size()==5 && field(marked[1],"counted")=="1" && field(marked[1],"rep")=="2/5" && field(marked[1],"hit")=="1" && field(marked[1],"motion")=="1");
-  assert(field(marked[3],"hit")=="0" && field(marked[3],"tilt_deg")=="25.0" && field(marked[1],"rpm")=="8423.6");
+  assert(field(marked[3],"hit")=="0" && field(marked[3],"tilt_deg")=="25.0" && field(marked[1],"rpm")=="8423.6" && field(marked[1],"target_rpm")=="8000-0");
   auto sets=lines("TRAINING_SET",from);
-  assert(sets.size()==1 && field(sets[0],"drill")=="0" && field(sets[0],"hits")=="4/5" && field(sets[0],"ranked")=="1" && field(sets[0],"stars")=="2" && field(sets[0],"base_rpm")=="8424");
-  assert(trainingProgress.base==8424 && trainingProgress.stars(0)==2 && trainingProgress.sets[0]==1 && (settingsSave.marked&SettingsSave::Training));
-  // The last result waits for A, or a while; the base reaches the next drill opened.
-  step();assert(controls.run.phase()==RunPhase::Result && controls.trainingBase==8424);
+  assert(sets.size()==1 && field(sets[0],"drill")=="0" && field(sets[0],"hits")=="3/5" && field(sets[0],"ranked")=="1" && field(sets[0],"stars")=="1");
+  assert(trainingProgress.stars(0)==1 && trainingProgress.sets[0]==1 && (settingsSave.marked&SettingsSave::Training));
+  // The last result waits for A, or a while.
+  step();assert(controls.run.phase()==RunPhase::Result);
   buttonA();assert(controls.run.phase()==RunPhase::Summary);
-  // A on the summary: the next drill, armed and marked against the new base.
+  // A on the summary: the next drill, armed.
   buttonA();assert(controls.page==Page::Training && controls.run.phase()==RunPhase::Ready && &controls.run.drill()==&Training::drill(1) &&
-    controls.run.base()==8424 && controls.run.floor()==MinRpm::rpm(MinRpm::DEFAULT_STEPS));
+    controls.run.floor()==MinRpm::rpm(MinRpm::DEFAULT_STEPS));
 }
 
-// Without a base of Training's own, the stick's best launch stands in.
-static void the_best_launch_stands_in_for_a_base() {
-  reset();personalBests.rpm[1]=9000;personalBests.rpm[0]=7000;step();
-  assert(controls.trainingBase==9000);
-  openDrill(1);
+// The RPM a drill asks for is the drill's: neither the stick's best launch, the
+// base an earlier release left, nor a hard set of Full power moves it.
+static void no_launch_moves_a_target() {
+  reset();personalBests.rpm[1]=16000;personalBests.rpm[0]=7000;trainingProgress.base=14000;step();
+  openDrill(0);for(unsigned i=0;i<5;++i)launch(15000,2);
+  assert(controls.run.stars()==3 && trainingProgress.base==14000);
+  trainingProgress={};holdB();openDrill(1);
   const Training::Target &t=byId(1).target;
-  assert(t.tilt.scored() && t.power.scored() && controls.run.base()==9000);
-  launch(9000*float(t.power.min+3)/100,2);assert(controls.run.last().hit() && controls.run.last().powerMark==Training::Mark::Hit);
-  launch(9000*float(t.power.min-3)/100,2);assert(!controls.run.last().hit() && controls.run.last().powerMark==Training::Mark::Low);
+  assert(t.tilt.scored() && t.power.min==6000 && controls.run.target()==t);
+  launch(6000,2);assert(controls.run.last().hit() && controls.run.last().powerMark==Training::Mark::Hit);
+  launch(5999,2);assert(!controls.run.last().hit() && controls.run.last().powerMark==Training::Mark::Low);
   launch(9000,float(t.tilt.max)+4);assert(!controls.run.last().hit() && controls.run.last().tiltMark==Training::Mark::High);
   // A pull whose motion was lost is not held against the player: it does not count.
   const size_t from=Serial.lines.size();
@@ -134,8 +135,7 @@ static void the_best_launch_stands_in_for_a_base() {
   auto marked=lines("TRAINING_LAUNCH",from);assert(marked.size()==1 && field(marked[0],"counted")=="0" && field(marked[0],"motion")=="0");
   launch(9000,1);launch(9000,1);
   assert(controls.run.finished() && controls.run.hits()==3 && trainingProgress.stars(1)==1 && trainingProgress.sets[1]==1);
-  // This drill sets no base.
-  assert(!trainingProgress.base && lines("TRAINING_SET").size()==1);
+  assert(!trainingProgress.base && lines("TRAINING_SET").size()==2);
   // The next launch is the set again, by itself; a better set raises the best, a worse one never lowers it.
   buttonA();assert(controls.run.phase()==RunPhase::Summary);
   for(unsigned i=0;i<5;++i)launch(9000,1);
@@ -145,7 +145,7 @@ static void the_best_launch_stands_in_for_a_base() {
 }
 
 // A set against the player's own targets, or a short one, is played and
-// marked but never touches the drill's stars; Full power still sets the base.
+// marked but never touches the drill's stars, and saves nothing.
 static void own_targets_never_touch_the_stars() {
   reset();trainingProgress.finish(1,2);step();openDrill(1);
   // Two presses to the tilt's next value, a hold back to the page: armed again.
@@ -158,7 +158,7 @@ static void own_targets_never_touch_the_stars() {
   assert(sets.size()==1 && field(sets[0],"ranked")=="0" && field(sets[0],"hits")=="5/5" && field(sets[0],"stars")=="0" && field(sets[0],"best_stars")=="2");
   reset();step();openDrill(0);controls.training.launches=3;controls.openDrill(0);
   for(float rpm:{8000.0f,8500.0f,8100.0f})launch(rpm,2);
-  assert(controls.run.finished() && !controls.run.ranked() && trainingProgress.base==8500 && !trainingProgress.sets[0] && (settingsSave.marked&SettingsSave::Training));
+  assert(controls.run.finished() && !controls.run.ranked() && trainingProgress==Training::Progress{} && !(settingsSave.marked&SettingsSave::Training));
 }
 
 // Which drill was last and what a player set is saved once they leave
@@ -322,17 +322,6 @@ static void a_new_session_leaves_the_drill_up() {
   holdB();launch(8000,2);assert(controls.run.count()==3);
 }
 
-// The next set is marked against the base as it is now: the one the set
-// itself just made, not the best launch that stood in for it.
-static void the_next_set_takes_the_new_base() {
-  reset();personalBests.rpm[0]=9000;step();
-  openDrill(0);assert(controls.run.base()==9000);
-  for(unsigned i=0;i<5;++i)launch(7000,2);
-  assert(controls.run.stars()==0 && trainingProgress.base==7000 && trainingProgress.sets[0]==1);
-  for(unsigned i=0;i<5;++i)launch(7000,2);
-  assert(controls.run.base()==7000 && controls.run.stars()==3 && trainingProgress.stars(0)==3);
-}
-
 // A hit and a miss are heard, once each, in the detector's rearm second only:
 // a motion that comes in with the detector ready again is marked in silence,
 // and so is every launch with Sound off or a celebration's sound on its way.
@@ -371,9 +360,9 @@ static void a_pull_under_min_rpm_is_said() {
 }
 
 // Min RPM moved from the phone while a set is open: the page follows it at
-// once, and the set goes on, against the base it was opened with.
+// once, and the set goes on.
 static void the_open_set_follows_min_rpm() {
-  reset();trainingProgress.base=6250;minRpmSteps=12;step();openDrill(2);  // 50 to 80 percent of 6,250 under a Min RPM of 6,000
+  reset();minRpmSteps=14;step();openDrill(2);  // 4,000 to 6,000 under a Min RPM of 7,000
   // The page at rest; then Min RPM moves, and it is drawn once.
   const auto moved=[](uint8_t steps){
     buttonA();drawnDrillReady=wearDetectorReady(acquisition.state);step();
@@ -381,12 +370,12 @@ static void the_open_set_follows_min_rpm() {
     minRpmSteps=steps;step();if(draws==before)std::cout<<"Min RPM moved, and the page was not drawn again\n";
     assert(draws==before+1);step();assert(draws==before+1);
   };
-  launch(6000,2);assert(controls.run.floored() && controls.run.last().powerMark==Training::Mark::High);
+  launch(7000,2);assert(controls.run.floored() && controls.run.last().powerMark==Training::Mark::High);
   moved(10);
   if(controls.run.floored())std::cout<<"Min RPM is 5,000 now, and the page still says to lower it\n";
-  assert(!controls.run.floored() && controls.run.lowRpm()==5000 && controls.run.count()==1 && controls.run.base()==6250);
+  assert(!controls.run.floored() && controls.run.lowRpm()==5000 && controls.run.count()==1);
   launch(5000,2);assert(controls.run.count()==2 && controls.run.last().hit());
-  moved(12);assert(controls.run.floored() && controls.run.count()==2);
+  moved(14);assert(controls.run.floored() && controls.run.count()==2);
 }
 
 // The launch page redraws as the launcher tilts and when the detector rearms;
@@ -420,14 +409,13 @@ static void the_launch_page_follows_the_tilt() {
 
 int main() {
   few_presses_to_an_armed_page();
-  the_first_set_makes_the_power_base();
-  the_best_launch_stands_in_for_a_base();
+  the_first_set_is_marked_like_any_other();
+  no_launch_moves_a_target();
   launches_elsewhere_are_not_the_drills();
   a_pull_is_marked_by_the_drill_it_was_made_for();
   a_look_elsewhere_never_drops_a_launch();
   a_quick_second_pull_never_drops_the_first();
   a_new_session_leaves_the_drill_up();
-  the_next_set_takes_the_new_base();
   own_targets_never_touch_the_stars();
   the_setup_is_saved_away_from_the_armed_page();
   hits_and_misses_are_heard_between_launches();
@@ -435,7 +423,7 @@ int main() {
   the_open_set_follows_min_rpm();
   the_launch_page_follows_the_tilt();
   std::cout<<"PASS: Training through the actual loop: the Menu's row lands on an armed page, its launches are recorded like any other and marked "
-              "once their motion is in, a finished set saves its stars and the power base, own targets leave the stars alone, the setup is saved away from the armed page, "
+              "once their motion is in, a finished set saves its stars, no launch moves a target, own targets leave the stars alone, the setup is saved away from the armed page, "
               "and a pull without its tilt, one made for another drill or one under Min RPM does not count\n";
 }
 '''

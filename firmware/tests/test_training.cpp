@@ -18,13 +18,13 @@
 using namespace Training;
 using Phase=Run::Phase;using Verdict=Run::Verdict;
 
-static constexpr Drill FLAT{14,"Level","",{{0,6},{70,0},0,0},0};
-static constexpr Drill SOFT{15,"Soft","",{{0,8},{40,60},0,0},0};
+static constexpr Drill FLAT{14,"Level","",{{0,6},{5600,0},0,0},0};
+static constexpr Drill SOFT{15,"Soft","",{{0,8},{4000,6000},0,0},0};
 static constexpr Drill TILTED{13,"Tilted","",{{15,30},{0,0},0,0},0};
 static constexpr Drill SAME{12,"Same","",{{0,0},{0,0},0,5},0};
 static constexpr Drill STEADY{11,"Steady","",{{0,0},{0,0},10,0},0};
 // A drill played as it is, in a set of `reps`.
-static void open(Run &run,const Drill &d,float base,unsigned reps=SET,float floor=0){run.setFloor(floor);run.open(d,d.target,reps,true,base);}
+static void open(Run &run,const Drill &d,unsigned reps=SET,float floor=0){run.setFloor(floor);run.open(d,d.target,reps,true);}
 
 static void bands_and_stars() {
   static_assert(!Band{}.scored() && Band{0,6}.scored() && Band{70,0}.scored());
@@ -32,23 +32,22 @@ static void bands_and_stars() {
   // Level: up to and including the limit.
   static_assert(Band{0,6}.mark(0)==Mark::Hit && Band{0,6}.mark(6)==Mark::Hit && Band{0,6}.mark(6.1f)==Mark::High);
   // No upper limit; a band; under a limit.
-  static_assert(Band{70,0}.mark(69.9f)==Mark::Low && Band{70,0}.mark(70)==Mark::Hit && Band{70,0}.mark(400)==Mark::Hit);
+  static_assert(Band{5600,0}.mark(5599)==Mark::Low && Band{5600,0}.mark(5600)==Mark::Hit && Band{5600,0}.mark(65000)==Mark::Hit);
   static_assert(Band{15,30}.mark(14)==Mark::Low && Band{15,30}.mark(22)==Mark::Hit && Band{15,30}.mark(31)==Mark::High);
   // Every launch a hit, all but one, three in five; fewer is no star.
   static_assert(stars(5,5)==3 && stars(4,5)==2 && stars(3,5)==1 && stars(2,5)==0 && stars(0,5)==0);
   static_assert(stars(3,3)==3 && stars(2,3)==2 && stars(1,3)==0 && stars(0,0)==0 && stars(0,1)==0 && stars(1,1)==3);
   static_assert(stars(8,8)==3 && stars(7,8)==2 && stars(5,8)==1 && stars(4,8)==0);
-  assert(percent(4200,8400)==50.0f && percent(4200,0)==0 && rpmAt(70,8400)==5900 && rpmAt(100,8449)==8400);
 }
 
 static void a_set_is_marked_launch_by_launch() {
   Run run;assert(!run.active() && !run.reps() && run.launch({6000,true,2,3},0)==Verdict::Ignored);
   // Opened, it is armed: the next launch counts.
-  open(run,FLAT,8000);
-  assert(run.active() && run.phase()==Phase::Ready && run.reps()==5 && run.base()==8000 && run.ranked() && !run.count() && !run.finished() && !run.tick(99999));
+  open(run,FLAT);
+  assert(run.active() && run.phase()==Phase::Ready && run.reps()==5 && run.ranked() && !run.count() && !run.finished() && !run.tick(99999));
   // A hit: level and hard enough.
   assert(run.launch({6000,true,5.9f,20},1000)==Verdict::Counted && run.phase()==Phase::Result);
-  assert(run.count()==1 && run.last().hit() && run.last().tiltMark==Mark::Hit && run.last().powerMark==Mark::Hit && run.last().power==75.0f);
+  assert(run.count()==1 && run.last().hit() && run.last().tiltMark==Mark::Hit && run.last().powerMark==Mark::Hit && run.last().rpm==6000);
   assert(run.last().turnMark==Mark::Unscored && run.last().matchMark==Mark::Unscored && !*advice(run.last()));
   // The result gives way by itself, or to A, or to the next launch.
   assert(!run.tick(1000+Run::RESULT_MS-1) && run.phase()==Phase::Result);
@@ -72,7 +71,7 @@ static void a_set_is_marked_launch_by_launch() {
   run.advance();assert(run.phase()==Phase::Summary && run.settled());
   assert(run.launch({7000,true,1,0},40000)==Verdict::Ignored && run.count()==5);
   // By itself, it takes no press for a moment: one meant for the result it replaced.
-  open(run,FLAT,8000);
+  open(run,FLAT);
   for(unsigned i=0;i<5;++i)run.launch({7000,true,1,0},50000);
   assert(run.finished() && run.stars()==3 && !run.tick(50000+Run::RESULT_MS-1) && run.phase()==Phase::Result && run.settled());
   const uint32_t up=50000+Run::RESULT_MS;
@@ -82,65 +81,73 @@ static void a_set_is_marked_launch_by_launch() {
   assert(!run.tick(up+7200000) && run.phase()==Phase::Summary);
   run.close();assert(!run.active() && run.reps()==0 && run.phase()==Phase::Ready);
   // Sets of other lengths, held to what a run can hold.
-  open(run,FLAT,8000,3);assert(run.reps()==3);open(run,FLAT,8000,8);assert(run.reps()==8);
-  open(run,FLAT,8000,99);assert(run.reps()==MAX_REPS);open(run,FLAT,8000,0);assert(run.reps()==1);
+  open(run,FLAT,3);assert(run.reps()==3);open(run,FLAT,8);assert(run.reps()==8);
+  open(run,FLAT,99);assert(run.reps()==MAX_REPS);open(run,FLAT,0);assert(run.reps()==1);
   // A set that is not ranked has hits and no stars.
-  run.open(FLAT,FLAT.target,3,false,8000);for(unsigned i=0;i<3;++i)run.launch({7000,true,1,0},0);
+  run.open(FLAT,FLAT.target,3,false);for(unsigned i=0;i<3;++i)run.launch({7000,true,1,0},0);
   assert(run.finished() && run.hits()==3 && !run.ranked() && run.stars()==0);
   // Nonsense RPMs are not launches.
-  open(run,FLAT,8000);
+  open(run,FLAT);
   assert(run.launch({0,true,1,0},0)==Verdict::Ignored && run.launch({NAN,true,1,0},0)==Verdict::Ignored && !run.count());
 }
 
-static void power_needs_a_base() {
-  Run run;open(run,SOFT,0);
-  // No base yet: the tilt alone is marked.
-  assert(run.launch({9000,true,2,0},0)==Verdict::Counted && run.last().powerMark==Mark::Unscored && run.last().hit());
-  open(run,SOFT,10000);
+// The power is marked in RPM, on the very first launch and the same for every
+// player, on the whole number its result shows.
+static void power_is_a_plain_rpm() {
+  Run run;open(run,SOFT);
   assert(run.launch({3900,true,2,0},0)==Verdict::Counted && run.last().powerMark==Mark::Low && !strcmp(advice(run.last()),"Pull harder"));
   assert(run.launch({6100,true,2,0},0)==Verdict::Counted && run.last().powerMark==Mark::High && !strcmp(advice(run.last()),"Pull softer"));
   assert(run.launch({4000,true,2,0},0)==Verdict::Counted && run.last().hit() && run.launch({6000,true,2,0},0)==Verdict::Counted && run.last().hit());
-  // A base that is no number is no base.
-  open(run,SOFT,NAN);assert(run.base()==0);open(run,SOFT,-5);assert(run.base()==0);
+  open(run,SOFT);
+  assert(run.launch({3999.4f,true,2,0},0)==Verdict::Counted && run.last().powerMark==Mark::Low);
+  assert(run.launch({3999.6f,true,2,0},0)==Verdict::Counted && run.last().powerMark==Mark::Hit);
+  assert(run.launch({6000.4f,true,2,0},0)==Verdict::Counted && run.last().powerMark==Mark::Hit);
+  assert(run.launch({6000.6f,true,2,0},0)==Verdict::Counted && run.last().powerMark==Mark::High);
+  // What was launched before does not move it: a hard pull, then the same soft one is still a hit.
+  open(run,SOFT);run.launch({5000,true,2,0},0);assert(run.last().hit());run.launch({12000,true,2,0},0);
+  run.launch({5000,true,2,0},0);assert(run.last().hit());
 }
 
-// Min RPM is over a drill's power target only when no launch the stick records
-// can hit it: asked of the marking itself, over every Min RPM and bases up to
-// the fastest launch in scope. The figures the page then shows run upward.
+// Min RPM is over a drill's power target when a launch barely over it is
+// already too hard: asked of the marking itself, over every Min RPM and every
+// target a player can choose. At the target's very top nothing real is left to
+// hit it: the stick times a turn in whole microseconds, and 9,231 is 6,499.8
+// rpm, never recorded under a Min RPM of 6,500, while 9,230 is 6,500.5, a miss.
 static void min_rpm_is_over_a_target_only_when_nothing_can_hit_it() {
-  const auto marked=[](Run &run,float rpm){run.open(run.drill(),run.target(),SET,true,run.base());run.launch({rpm,true,2,0},0);return run.last().powerMark;};
+  const auto marked=[](Run &run,float rpm){run.open(run.drill(),run.target(),SET,true);run.launch({rpm,true,2,0},0);return run.last().powerMark;};
   Run run;
-  // Soft launch, 50 to 80 percent of 6,250: 5,000 is the top of the target and
-  // the slowest launch a Min RPM of 5,000 records.
-  const Drill &soft=drill(2);assert(soft.target.power.max==80);
-  open(run,soft,6250,SET,5000);assert(marked(run,5000)==Mark::Hit && !run.floored() && run.lowRpm()==5000 && run.highRpm()==5000);
-  open(run,soft,6200,SET,5000);assert(marked(run,5000)==Mark::High && run.floored());
-  for(unsigned base=1000;base<=30000;base+=90)for(uint8_t steps=MinRpm::MIN_STEPS;steps<=MinRpm::MAX_STEPS;++steps) {
+  const Drill &soft=drill(2);assert(soft.target.power.max==6000);
+  open(run,soft,SET,5500);assert(marked(run,5500)==Mark::Hit && !run.floored() && run.lowRpm()==5500);
+  open(run,soft,SET,6000);assert(run.floored());
+  open(run,soft,SET,6500);assert(marked(run,6500)==Mark::High && run.floored());
+  Setup s;unsigned walked=0;
+  do for(uint8_t steps=MinRpm::MIN_STEPS;steps<=MinRpm::MAX_STEPS;++steps) {
     const float floor=MinRpm::rpm(steps);
-    bool reachable=false;
-    for(float rpm=floor;rpm<=30000 && !reachable;rpm+=50){open(run,soft,float(base),SET,floor);run.launch({rpm,true,2,0},0);reachable=run.last().powerMark==Mark::Hit;}
+    bool reachable=false;run.setFloor(floor);
+    for(float rpm=floor+50;rpm<=30000 && !reachable;rpm+=50){run.open(soft,s.target(soft),SET,true);run.launch({rpm,true,2,0},0);reachable=run.last().powerMark==Mark::Hit;}
     assert(run.floored()==!reachable);
-    if(reachable)assert(float(run.lowRpm())>=floor && run.lowRpm()<=run.highRpm());
-  }
+    if(!run.floored())assert(float(run.lowRpm())>=floor && run.lowRpm()<run.target().power.max);
+  } while(s.stepPower(soft,false),++walked,s.moved(soft));
+  assert(walked>=5);
 }
 
 static void tilt_bands_turn_and_match() {
-  Run run;open(run,TILTED,8000,3);
+  Run run;open(run,TILTED,3);
   assert(run.launch({6000,true,10,0},0)==Verdict::Counted && run.last().tiltMark==Mark::Low && !strcmp(advice(run.last()),"Tilt more"));
   assert(run.launch({6000,true,35,0},0)==Verdict::Counted && run.last().tiltMark==Mark::High);
   assert(run.launch({6000,true,15,0},0)==Verdict::Counted && run.last().hit() && run.finished() && run.stars()==0);
   // The launcher's turn through the pull.
-  open(run,STEADY,8000,3);
+  open(run,STEADY,3);
   assert(run.launch({6000,false,0,0},0)==Verdict::Unmeasured);
   assert(run.launch({6000,true,40,10},0)==Verdict::Counted && run.last().hit() && run.last().tiltMark==Mark::Unscored);
   assert(run.launch({6000,true,2,10.5f},0)==Verdict::Counted && run.last().turnMark==Mark::High && !strcmp(advice(run.last()),"Hold it steadier"));
   // Each launch against the first; no motion is needed for it.
-  open(run,SAME,0);
+  open(run,SAME);
   assert(!SAME.target.needsMotion() && run.launch({6000,false,0,0},0)==Verdict::Counted && run.last().matchMark==Mark::Hit && !run.last().motion);
   assert(run.launch({6300,false,0,0},0)==Verdict::Counted && run.last().matchMark==Mark::Hit);
   // Marked on the whole percent the result shows: 5.02% off reads +5% and is a hit, 5.5% reads +6%.
   assert(run.launch({6301,false,0,0},0)==Verdict::Counted && run.last().matchMark==Mark::Hit && run.last().off==5);
-  open(run,SAME,0);run.launch({6000,false,0,0},0);run.launch({6300,false,0,0},0);
+  open(run,SAME);run.launch({6000,false,0,0},0);run.launch({6300,false,0,0},0);
   assert(run.launch({6330,false,0,0},0)==Verdict::Counted && run.last().matchMark==Mark::High && run.last().off==6 && !strcmp(advice(run.last()),"Pull softer"));
   assert(run.launch({5670,false,0,0},0)==Verdict::Counted && run.last().matchMark==Mark::Low && !strcmp(advice(run.last()),"Pull harder"));
   assert(run.launch({5700,false,0,0},0)==Verdict::Counted && run.last().hit() && run.hits()==3 && run.stars()==1);
@@ -149,7 +156,7 @@ static void tilt_bands_turn_and_match() {
 
 // A pull Min RPM hid is said, and a pull belongs to the drill it was made for.
 static void what_does_not_count_is_said() {
-  Run run;open(run,FLAT,8000);
+  Run run;open(run,FLAT);
   run.launch({7000,true,1,0},0);
   // On the launch page, from a result too, and cleared by the next launch.
   run.underMin();assert(run.notice()==Run::Notice::UnderMin && run.phase()==Phase::Ready && run.count()==1);
@@ -176,14 +183,17 @@ static void what_does_not_count_is_said() {
   assert(!w.holds(3));w.track(true,3,12600);assert(!w.holds(3));
 }
 
-// The record 0.22 wrote, and what it reads: byte for byte, so the stars and
-// the power base survive the update and a rollback after it.
+// The record 0.22 and 1.0.0 wrote, and what they read: byte for byte, so the
+// stars survive the update, and with them the power base survives a rollback.
 static void progress_is_as_0_22_keeps_it() {
   // base 8424, Full power three stars in four sets, Reverse X dash one in one.
   uint8_t wrote[35]={1,0xe8,0x20};wrote[3]=3;wrote[3+9]=1;wrote[19]=4;wrote[19+9]=1;
   static_assert(Progress::IMAGE_BYTES==35 && Progress::VERSION==1 && Progress::SLOTS==16);
   Progress p;assert(Progress::decode(wrote,sizeof(wrote),p) && p.base==8424 && p.stars(0)==3 && p.sets[0]==4 && p.stars(9)==1 && p.sets[9]==1);
   uint8_t image[35];p.encode(image);assert(!std::memcmp(image,wrote,sizeof(wrote)));
+  // A set played since leaves the base where it was.
+  p.finish(1,2);p.encode(image);assert(image[1]==0xe8 && image[2]==0x20 && image[3+1]==2 && image[19+1]==1);
+  Progress played;played.finish(4,1);played.join(p);assert(played.base==8424 && played.stars(0)==3 && played.stars(4)==1);
 }
 
 static void progress_is_kept_small_and_checked() {
@@ -195,9 +205,7 @@ static void progress_is_kept_small_and_checked() {
   // More stars than there are is a set played, never a best.
   assert(p.finish(2,4) && p.stars(2)==0 && p.sets[2]==1);
   p.sets[5]=255;p.best[5]=3;assert(!p.finish(5,3) && p.sets[5]==255);
-  assert(p.setBase(8423.6f) && p.base==8424 && !p.setBase(8424) && !p.setBase(999) && !p.setBase(NAN) && !p.setBase(70000) && p.base==8424);
-  // A lower base replaces a higher one: the player can set it again.
-  assert(p.setBase(6100) && p.base==6100);
+  p.base=6100;
   uint8_t image[Progress::IMAGE_BYTES];p.encode(image);
   Progress back;assert(Progress::decode(image,sizeof(image),back) && back==p);
   // Another version, another length, stars without a set, too many stars, a base no launch has: not read.
@@ -213,7 +221,7 @@ static void progress_is_kept_small_and_checked() {
 // The table itself: ids are the saved records' slots, the cue is there and
 // the targets can be met.
 static void the_drill_table_keeps_its_rules() {
-  std::set<unsigned> ids;std::set<std::string> names;unsigned bases=0,owns=0;
+  std::set<unsigned> ids;std::set<std::string> names;unsigned owns=0;
   for(unsigned i=0;i<DRILL_COUNT;++i) {
     const Drill &d=drill(i);
     assert(d.id<Progress::SLOTS && ids.insert(d.id).second && names.insert(d.name).second);
@@ -222,15 +230,18 @@ static void the_drill_table_keeps_its_rules() {
     assert(t.tilt.scored() || t.power.scored() || t.turn || t.match);
     if(t.tilt.max)assert(t.tilt.min<t.tilt.max && t.tilt.max<=60);
     if(t.power.max)assert(t.power.min<t.power.max);
-    assert(t.power.min<=100 && t.power.max<=100 && t.match<=20);
-    bases+=bool(d.flags&SETS_BASE);owns+=bool(d.flags&OWN);
+    // A power is in the steps a player moves it by, and one the stick records at the Min RPM a new unit has.
+    assert(t.power.min%Setup::RPM_STEP==0 && t.power.max%Setup::RPM_STEP==0 && t.power.max<=14000 && t.match<=20);
+    assert(!t.power.scored() || float(t.power.min)>=MinRpm::rpm(MinRpm::DEFAULT_STEPS));
+    owns+=bool(d.flags&OWN);
   }
   // The ids 0.22 saved stars under still name the same launches.
   static constexpr const char *WAS[]={"Full power","Flat launch","Soft launch","Same again","Tilt launch","X dash","Wind-up","Tungsten","Drop stall","Reverse X dash"};
   for(unsigned id=0;id<10;++id)assert(!strcmp(drill(drillIndex(id)).name,WAS[id]));
-  // One drill sets the power base, and it is the first: Training opens on it
-  // on a new unit, and every drill that marks the power comes after it.
-  assert(bases==1 && (drill(0).flags&SETS_BASE) && Setup{}.last==drill(0).id);
+  // Training opens on Full power on a new unit, the hardest pull of them all; Soft launch ends where Flat launch begins.
+  assert(Setup{}.last==drill(0).id && (drill(0).flags&FASTEST));
+  for(unsigned i=1;i<DRILL_COUNT;++i)assert(drill(i).target.power.min<drill(0).target.power.min && !(drill(i).flags&FASTEST));
+  assert(drill(2).target.power.max==drill(1).target.power.min);
   // The player's own is the last, and no set leads on to it.
   assert(owns==1 && (drill(DRILL_COUNT-1).flags&OWN));
   std::set<unsigned> walked;unsigned at=0;
@@ -244,42 +255,42 @@ static void the_drill_table_keeps_its_rules() {
 // the same, the drill's own is among them, and only standard sets are ranked.
 static void targets_are_chosen_from_what_makes_sense() {
   const Drill &full=drill(drillIndex(0)),&flat=drill(drillIndex(1)),&soft=drill(drillIndex(2)),&same=drill(drillIndex(3)),&steep=drill(drillIndex(7)),&own=drill(DRILL_COUNT-1);
-  for(unsigned i=0;i<DRILL_COUNT;++i)for(bool base:{false,true}) {
+  for(unsigned i=0;i<DRILL_COUNT;++i) {
     const Drill &d=drill(i);Setup s;assert(s.target(d)==d.target && !s.moved(d) && s.ranked(d)==!(d.flags&OWN));
     const auto walk=[&](auto step,auto read) {
       std::set<unsigned> seen;const Setup start=s;unsigned n=0;
       do {
         step(false);const Target t=s.target(d);++n;
-        assert(seen.insert(read(t)).second && n<=20);
+        assert(seen.insert(read(t)).second && n<=26);
         // Never a launch nothing marks, and each band is one a launch can be in.
         assert(t.tilt.scored() || t.power.scored() || t.match);
         if(t.tilt.scored())assert(t.tilt.min==d.target.tilt.min && t.tilt.max>=t.tilt.min+2 && t.tilt.max<=60);
-        if(t.power.scored())assert(t.power.min>=30 && t.power.min<=100 && t.power.max<=100 && (t.power.max?t.power.max-t.power.min:0)==(d.target.power.max?d.target.power.max-d.target.power.min:0));
+        if(t.power.scored())assert(t.power.min>=2000 && t.power.min%500==0 && std::max(t.power.min,t.power.max)<=14000 && (t.power.max?t.power.max-t.power.min:0)==(d.target.power.max?d.target.power.max-d.target.power.min:0));
         assert(s.moved(d)==!(t==d.target) && s.ranked(d)==(!s.moved(d) && !(d.flags&OWN)));
         // Back undoes it.
         const Setup now=s;step(true);step(false);assert(s==now);
       } while(!(s==start));
       return seen;
     };
-    const auto tilts=walk([&](bool back){s.stepTilt(d,back,base);},[](const Target &t){return unsigned(t.tilt.max);});
+    const auto tilts=walk([&](bool back){s.stepTilt(d,back);},[](const Target &t){return unsigned(t.tilt.max);});
     const auto powers=walk([&](bool back){s.stepPower(d,back);},[](const Target &t){return unsigned(t.power.min);});
     const auto matches=walk([&](bool back){s.stepMatch(d,back);},[](const Target &t){return unsigned(t.match);});
     assert((tilts.size()>=5)==d.target.tilt.scored() && (powers.size()>=5)==d.target.power.scored() && (matches.size()>=5)==(d.target.match>0));
-    // Off is My drill's alone, and its tilt's only with a base to mark the power against.
-    assert(tilts.count(0)==(!d.target.tilt.scored() || (&d==&own && base)) && powers.count(0)==(!d.target.power.scored() || &d==&own));
+    // Off is My drill's alone.
+    assert(tilts.count(0)==(!d.target.tilt.scored() || &d==&own) && powers.count(0)==(!d.target.power.scored() || &d==&own));
   }
-  // By example: tilt under 8 to under 10; a power of 70% to 75%; the soft band moves whole.
-  Setup s;s.stepTilt(flat,false,true);assert((s.target(flat).tilt==Band{0,10}));s.stepTilt(flat,true,true);s.stepTilt(flat,true,true);assert((s.target(flat).tilt==Band{0,5}));
-  s.stepPower(flat,false);assert((s.target(flat).power==Band{75,0}));
-  s.stepPower(soft,false);assert((s.target(soft).power==Band{55,85}));
-  s.stepTilt(steep,true,true);assert((s.target(steep).tilt==Band{20,40}));
+  // By example: tilt under 8 to under 10; a power of 6,000 to 6,500; the soft band moves whole.
+  Setup s;s.stepTilt(flat,false);assert((s.target(flat).tilt==Band{0,10}));s.stepTilt(flat,true);s.stepTilt(flat,true);assert((s.target(flat).tilt==Band{0,5}));
+  s.stepPower(flat,false);assert((s.target(flat).power==Band{6500,0}));
+  s.stepPower(soft,false);assert((s.target(soft).power==Band{4500,6500}));
+  s.stepTilt(steep,true);assert((s.target(steep).tilt==Band{20,40}));
   s.stepMatch(same,true);assert(s.target(same).match==5);
   // Each drill's own: moving one leaves the others.
   assert(!s.moved(full) && s.ranked(full) && !s.ranked(flat));
   // Never both off.
   Setup o;while(o.target(own).power.scored())o.stepPower(own,false);
-  assert(o.target(own).tilt.scored());o.stepTilt(own,true,true);o.stepTilt(own,true,true);
-  for(unsigned i=0;i<20;++i){o.stepTilt(own,false,true);assert(o.target(own).tilt.scored());}
+  assert(o.target(own).tilt.scored());o.stepTilt(own,true);o.stepTilt(own,true);
+  for(unsigned i=0;i<20;++i){o.stepTilt(own,false);assert(o.target(own).tilt.scored());}
   // Sets of 3, 5 and 8, for every drill; a short one is not ranked, a long one is.
   Setup n;n.stepLaunches(false);assert(n.launches==8 && n.ranked(flat) && n.changed(flat) && !n.moved(flat));
   n.stepLaunches(false);assert(n.launches==3 && !n.ranked(flat));n.stepLaunches(true);assert(n.launches==8);
@@ -289,14 +300,14 @@ static void targets_are_chosen_from_what_makes_sense() {
 
 static void the_setup_is_kept_whole_and_checked() {
   const Drill &flat=drill(1),&soft=drill(2),&own=drill(DRILL_COUNT-1);
-  Setup s;s.last=own.id;s.stepLaunches(false);s.stepTilt(flat,false,true);s.stepPower(soft,true);s.stepTilt(own,true,true);s.stepTilt(own,true,true);
+  Setup s;s.last=own.id;s.stepLaunches(false);s.stepTilt(flat,false);s.stepPower(soft,true);s.stepTilt(own,true);s.stepTilt(own,true);
   uint8_t image[Setup::IMAGE_BYTES];s.encode(image);
   Setup back;assert(Setup::decode(image,sizeof(image),back) && back==s);
   // Every choice a player can make comes back as it was.
   for(unsigned i=0;i<DRILL_COUNT;++i) {
     Setup w;for(unsigned n=0;n<200;++n) {
       const Drill &d=drill(i);
-      if(n%3==0)w.stepTilt(d,false,true);else if(n%3==1)w.stepPower(d,n&1);else w.stepMatch(d,false);
+      if(n%3==0)w.stepTilt(d,false);else if(n%3==1)w.stepPower(d,n&1);else w.stepMatch(d,false);
       w.encode(image);assert(Setup::decode(image,sizeof(image),back) && back==w);
     }
   }
@@ -304,12 +315,21 @@ static void the_setup_is_kept_whole_and_checked() {
   // Another version or length is not read, and leaves what was there.
   back=s;uint8_t bad[Setup::IMAGE_BYTES];std::memcpy(bad,image,sizeof(bad));bad[0]=Setup::VERSION+1;
   assert(!Setup::decode(bad,sizeof(bad),back) && !Setup::decode(image,sizeof(image)-1,back) && back==s);
+  // 1.0.0 kept a power as 30 to 100 percent: every one reads as the drill's own
+  // here, and every step of this one's is none of those (test_training_compat
+  // reads each with 1.0.0's own code).
+  for(unsigned percent=30;percent<=100;percent+=5) {
+    uint8_t was[Setup::IMAGE_BYTES]={1,2,3};was[3+flat.id]=5;was[3+Setup::SLOTS+flat.id]=was[3+Setup::SLOTS+soft.id]=uint8_t(percent);was[3+2*Setup::SLOTS+3]=10;
+    Setup r;assert(Setup::decode(was,sizeof(was),r));
+    assert(r.last==2 && r.launches==3 && r.target(flat).tilt.max==5 && r.target(flat).power==flat.target.power && !r.moved(soft) && r.target(drill(3)).match==10);
+  }
+  {Setup w;do {w.stepPower(own,false);w.encode(bad);const uint8_t kept=bad[3+Setup::SLOTS+own.id];assert(bad[0]==1 && (kept<30 || kept==Setup::OFF));} while(w.moved(own));}
   // A choice this firmware does not offer is the drill's own; the rest is kept.
   auto with=[&](unsigned at,uint8_t value){std::memcpy(bad,image,sizeof(bad));bad[at]=value;Setup r;assert(Setup::decode(bad,sizeof(bad),r));return r;};
   assert(with(1,200).last==0 && with(2,0).launches==SET && with(2,4).launches==SET);
   const unsigned tilt=3,power=3+Setup::SLOTS,match=3+2*Setup::SLOTS;
   assert(!with(tilt+flat.id,7).moved(flat) && with(tilt+flat.id,7).moved(soft) && !with(tilt+flat.id,60).moved(flat) && !with(tilt+flat.id,Setup::OFF).moved(flat));
-  assert(!with(power+soft.id,90).moved(soft) && !with(match+flat.id,5).match[flat.id]);
+  assert(!with(power+soft.id,25).moved(soft) && with(power+soft.id,24).moved(soft) && !with(match+flat.id,5).match[flat.id]);
   // My drill with both off would mark nothing: its power comes back.
   {std::memcpy(bad,image,sizeof(bad));bad[tilt+own.id]=bad[power+own.id]=Setup::OFF;Setup r;assert(Setup::decode(bad,sizeof(bad),r));
    assert(!r.target(own).tilt.scored() && r.target(own).power.scored());}
@@ -323,11 +343,11 @@ static void the_setup_is_kept_whole_and_checked() {
 // with, and the rest is as it was kept.
 static void choices_go_over_the_setup_kept_from_before() {
   const Drill &full=drill(drillIndex(0)),&flat=drill(drillIndex(1)),&soft=drill(drillIndex(2)),&same=drill(drillIndex(3));
-  Setup kept;kept.open(soft);kept.stepLaunches(true);kept.stepTilt(flat,false,true);kept.stepPower(flat,false);kept.stepPower(soft,false);kept.stepMatch(same,false);
+  Setup kept;kept.open(soft);kept.stepLaunches(true);kept.stepTilt(flat,false);kept.stepPower(flat,false);kept.stepPower(soft,false);kept.stepMatch(same,false);
   {Setup s;s.join(kept);assert(s==kept);}  // nothing chosen
   {Setup s;s.open(full);s.join(kept);assert(s.last==full.id && s.launches==3 && s.tilt[flat.id]==kept.tilt[flat.id]);}
   {Setup s;s.stepLaunches(false);s.stepLaunches(true);assert(s==Setup{});s.join(kept);assert(s.launches==SET && s.last==soft.id);}
-  {Setup s;s.stepTilt(flat,false,true);s.stepTilt(flat,true,true);s.join(kept);assert(!s.tilt[flat.id] && s.power[flat.id]==kept.power[flat.id] && s.power[soft.id]==kept.power[soft.id]);}
+  {Setup s;s.stepTilt(flat,false);s.stepTilt(flat,true);s.join(kept);assert(!s.tilt[flat.id] && s.power[flat.id]==kept.power[flat.id] && s.power[soft.id]==kept.power[soft.id]);}
   {Setup s;s.stepPower(soft,true);s.stepPower(soft,false);s.stepMatch(same,true);s.stepMatch(same,false);s.join(kept);assert(!s.moved(soft) && !s.moved(same) && s.moved(flat));}
   {Setup s;s.reset(flat);s.join(kept);assert(!s.changed(flat) && s.moved(soft) && s.last==soft.id);}
   // Joined with a set open: the drill on the page is still the one Training is on.
@@ -336,14 +356,14 @@ static void choices_go_over_the_setup_kept_from_before() {
 
 static Launch meets(const Run &run) {
   const Target &t=run.target();
-  return {8000*float(t.power.min?t.power.min+5:60)/100,true,float(t.tilt.min)+1,1};
+  return {float(t.power.min?t.power.min:5000)+400,true,float(t.tilt.min)+1,1};
 }
 static void the_pages_and_their_buttons() {
   using namespace Controls;using Row=State::TargetRow;
-  State s;s.page=Page::Menu;s.menu=TRAINING_ROW;s.trainingBase=8000;
+  State s;s.page=Page::Menu;s.menu=TRAINING_ROW;
   // A on the Menu's row is the last press: the drill is open and armed.
   assert(s.tapA()==Effect::None && s.page==Page::Training && !s.autoRecap() && !showsCornerBattery(s.page));
-  assert(s.run.active() && &s.run.drill()==&drill(0) && s.run.phase()==Phase::Ready && s.run.base()==8000 && s.drillsOpened==1);
+  assert(s.run.active() && &s.run.drill()==&drill(0) && s.run.phase()==Phase::Ready && s.drillsOpened==1);
   assert(s.trainingLaunch(meets(s.run),0)==Verdict::Counted && s.run.count()==1 && s.run.phase()==Phase::Result);
   // Hold A does nothing here; A on a result goes on; hold B leaves for the Menu.
   assert(s.holdA()==Effect::None && s.page==Page::Training && s.run.phase()==Phase::Result);
@@ -366,13 +386,13 @@ static void the_pages_and_their_buttons() {
   s.tapB();assert(s.drillRow==1);s.holdB();
 
   // A finished set: A goes on to the next drill, a launch starts the set
-  // again by itself, against the base and Min RPM as they are now.
+  // again by itself, under Min RPM as it is now.
   while(!s.run.finished())s.trainingLaunch(meets(s.run),0);
   s.tapA();assert(s.run.phase()==Phase::Summary && s.run.stars()==3);
-  s.trainingBase=7000;s.run.setFloor(3000);const unsigned before=s.drillsOpened;
-  assert(s.trainingLaunch({6000,true,1,0},0)==Verdict::Counted && s.run.count()==1 && s.run.base()==7000 && s.run.floor()==3000);
+  s.run.setFloor(3000);const unsigned before=s.drillsOpened;
+  assert(s.trainingLaunch({6000,true,1,0},0)==Verdict::Counted && s.run.count()==1 && s.run.floor()==3000);
   assert(s.drillsOpened==before);  // the same drill: a launch already on its way is still for it
-  s.trainingBase=8000;s.run.setFloor(0);
+  s.run.setFloor(0);
   while(!s.run.finished())s.trainingLaunch({6000,true,1,0},0);
   // From the last result too, before the summary is up.
   assert(s.run.phase()==Phase::Result && s.trainingLaunch(meets(s.run),0)==Verdict::Counted && s.run.count()==1);
@@ -478,7 +498,7 @@ int main() {
   the_two_sounds_are_short_and_clean();
   bands_and_stars();
   a_set_is_marked_launch_by_launch();
-  power_needs_a_base();
+  power_is_a_plain_rpm();
   min_rpm_is_over_a_target_only_when_nothing_can_hit_it();
   tilt_bands_turn_and_match();
   what_does_not_count_is_said();
@@ -490,6 +510,6 @@ int main() {
   choices_go_over_the_setup_kept_from_before();
   the_pages_and_their_buttons();
   a_pull_is_measured_from_its_trace();
-  std::cout<<"PASS: Training marks each launch on tilt, power, turn and match, runs a set to its stars, keeps the best and the power base, "
+  std::cout<<"PASS: Training marks each launch on tilt, power, turn and match, runs a set to its stars, keeps the best, "
              "holds its drill table and the player's targets to their rules, and its pages are armed and follow A, B and the holds\n";
 }

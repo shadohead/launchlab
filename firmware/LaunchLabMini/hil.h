@@ -885,11 +885,12 @@ LOOP_HELPER static void hilCommand(char *line) {
     hilSpinTickUs=0;return;
   }
   if(!strcmp(cmd,"training")) {
-    // !training: Training's record (each played drill's best stars and sets,
-    // the power base), the drill and targets it is set up with (saved: as NVS
-    // has them) and the open set, if any; !training clear forgets both
+    // !training: Training's record (each played drill's best stars and sets;
+    // base: the power base 1.0.0 left, kept for a rollback), the drill and
+    // targets it is set up with (saved: as NVS has them) and the open set, if
+    // any; !training clear forgets both
     // records as a new unit has them (saved with the settings), so a
-    // scenario's stars and base do not depend on what earlier runs left.
+    // scenario's stars do not depend on what earlier runs left.
     const char *what=arg();
     if(what && !strcmp(what,"clear")){trainingProgress=Training::Progress{};controls.training=Training::Setup{};settingsSave.mark(SettingsSave::Training|SettingsSave::TrainingSetup);}
     char best[10*Training::Progress::SLOTS+1]="";size_t at=0;
@@ -897,11 +898,11 @@ LOOP_HELPER static void hilCommand(char *line) {
       at+=snprintf(best+at,sizeof(best)-at,"%s%u:%u/%u",at?",":"",i,trainingProgress.best[i],trainingProgress.sets[i]);
     const auto &run=controls.run;const bool opened=run.active();
     const auto &setup=controls.training;const auto target=setup.target(Training::drill(controls.drillAt()));
-    Hil::reply("HIL_OK training base=%u played=%s last=%u launches=%u tilt=%u-%u power=%u-%u match=%u saved=%d open=%d drill=%u phase=%u count=%u reps=%u hits=%u notice=%u ranked=%d run_base=%.0f floor=%.0f\n",
+    Hil::reply("HIL_OK training base=%u played=%s last=%u launches=%u tilt=%u-%u power=%u-%u match=%u saved=%d open=%d drill=%u phase=%u count=%u reps=%u hits=%u notice=%u ranked=%d floor=%.0f\n",
       unsigned(trainingProgress.base),at?best:"none",unsigned(setup.last),unsigned(setup.launches),unsigned(target.tilt.min),unsigned(target.tilt.max),
       unsigned(target.power.min),unsigned(target.power.max),unsigned(target.match),!trainingSetupChanged(),
       controls.page==Controls::Page::Training,opened?unsigned(run.drill().id):255u,unsigned(run.phase()),
-      run.count(),run.reps(),run.hits(),unsigned(run.notice()),run.ranked(),run.base(),run.floor());return;
+      run.count(),run.reps(),run.hits(),unsigned(run.notice()),run.ranked(),run.floor());return;
   }
   if(!strcmp(cmd,"legacytable")) {
     // !legacytable write: 0.15's table record in both of its slots (mile0,

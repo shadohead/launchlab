@@ -38,8 +38,8 @@ template<class Record> struct TrainingBlob {
     return prefs.getBytes(key,readback,sizeof(readback))==sizeof(readback) && !std::memcmp(readback,image,sizeof(image));
   }
 };
-// Progress (training.h): the power base and each drill's best stars and
-// finished sets, as 0.22 wrote it. In the USB backup.
+// Progress (training.h): each drill's best stars and finished sets, as 0.22
+// wrote it. In the USB backup.
 class TrainingSetting {
 public:
   static constexpr const char *KEY="training";

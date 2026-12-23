@@ -102,11 +102,11 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "firmware_version.h"
 #if LAUNCHLAB_HIL
 // Test-only hardware-in-the-loop build; never a release. See tools/hil.
-static constexpr char VERSION[] = "1.0.0-sticks3-songs-hil-pm";
+static constexpr char VERSION[] = "1.0.1-sticks3-songs-hil-pm";
 #elif LAUNCHLAB_CPU_PM
-static constexpr char VERSION[] = "1.0.0-sticks3-songs-pm";
+static constexpr char VERSION[] = "1.0.1-sticks3-songs-pm";
 #else
-static constexpr char VERSION[] = "1.0.0-sticks3-songs";
+static constexpr char VERSION[] = "1.0.1-sticks3-songs";
 #endif
 static_assert(sizeof(VERSION)<=DeviceBackup::RUNTIME_BYTES,"Runtime must fit the USB backup header");
 #ifndef LAUNCHLAB_CPU_MHZ
@@ -293,7 +293,7 @@ static Battle::Session battle;
 static uint32_t loggedRivals=0;
 // Auto battles (battles_setting.h): whether a launch looks for a rival's, and
 // the match length this player chooses.
-// Training's saved record (training.h): the power base and each drill's best;
+// Training's saved record (training.h): each drill's best;
 // the player's setup as last saved (controls.training is the live one);
 // since when launches are the open drill's; Min RPM's count of hidden
 // results as the drill last saw it; the detector's readiness as last drawn.
@@ -1531,13 +1531,6 @@ LOOP_HELPER static void prepareMotion(const Snapshot &event,bool celebrate=true)
   }
   dirty=true;
 }
-// The power base a drill opened now is marked against: the one Training set
-// (its Full power drill), else the fastest launch the stick has kept.
-LOOP_HELPER static float trainingBase() {
-  if(trainingProgress.base)return float(trainingProgress.base);
-  float best=0;for(float rpm:personalBests.rpm)best=std::max(best,rpm);
-  return best;
-}
 // A hit or a miss, heard: at the Sound setting's volume, and only in the
 // detector's rearm second after the pull, when no launch can start. A motion
 // that came in later than that is marked in silence, and so is a pull marked
@@ -1548,8 +1541,8 @@ LOOP_HELPER static void trainingSound(bool hit) {
 }
 // A launch whose motion is in, pulled while its drill was open: the drill
 // marks it (training.h). The launch itself was already recorded like any other.
-// A finished set goes to Training's record, saved with the settings: its
-// stars when it was played as the drill is, and Full power's base either way.
+// A finished set played as the drill is goes to Training's record, saved with
+// the settings.
 LOOP_HELPER static void trainingLaunch() {
   auto &run=controls.run;
   if(!run.active() || !trainingWindow.holds(controls.drillsOpened))return;
@@ -1558,18 +1551,16 @@ LOOP_HELPER static void trainingLaunch() {
   if(verdict==Training::Run::Verdict::Ignored)return;
   dirty=true;
   const bool counted=verdict==Training::Run::Verdict::Counted;
-  Serial.printf("TRAINING_LAUNCH drill=%u launch=%lu counted=%d rep=%u/%u hit=%d rpm=%.1f power_pct=%.1f motion=%d tilt_deg=%.1f turn_deg=%.1f base_rpm=%.0f\n",
+  Serial.printf("TRAINING_LAUNCH drill=%u launch=%lu counted=%d rep=%u/%u hit=%d rpm=%.1f motion=%d tilt_deg=%.1f turn_deg=%.1f target_rpm=%u-%u\n",
     unsigned(run.drill().id),(unsigned long)latestMotion.number,counted,run.count(),run.reps(),counted && run.last().hit(),launch.rpm,
-    Training::percent(launch.rpm,run.base()),launch.motion,launch.tilt,launch.turn,run.base());
+    launch.motion,launch.tilt,launch.turn,unsigned(run.target().power.min),unsigned(run.target().power.max));
   if(!counted)return;
   trainingSound(run.last().hit());
   if(!run.finished())return;
   const unsigned id=run.drill().id;
-  bool changed=run.ranked() && trainingProgress.finish(id,run.stars());
-  if(run.drill().flags&Training::SETS_BASE)changed|=trainingProgress.setBase(run.bestRpm());
-  if(changed)settingsSave.mark(SettingsSave::Training);
-  Serial.printf("TRAINING_SET drill=%u hits=%u/%u ranked=%d stars=%u best_stars=%u sets=%u base_rpm=%u\n",id,run.hits(),run.reps(),run.ranked(),
-    run.stars(),trainingProgress.stars(id),unsigned(trainingProgress.sets[id]),unsigned(trainingProgress.base));
+  if(run.ranked() && trainingProgress.finish(id,run.stars()))settingsSave.mark(SettingsSave::Training);
+  Serial.printf("TRAINING_SET drill=%u hits=%u/%u ranked=%d stars=%u best_stars=%u sets=%u\n",id,run.hits(),run.reps(),run.ranked(),
+    run.stars(),trainingProgress.stars(id),unsigned(trainingProgress.sets[id]));
 }
 // The player's Training setup, once it differs from what was last saved. It
 // joins any settings save (writeSettings), so a sleep or power-off keeps it,
@@ -1577,13 +1568,11 @@ LOOP_HELPER static void trainingLaunch() {
 // the detector's rearm second, which must not follow a press on an armed page.
 // Over a setup that did not read, any choice is one, also what the drills come with.
 static bool trainingSetupChanged(){return !(controls.training==savedTraining) || (trainingSetupWaits && controls.training.chosen());}
-// Each loop pass: the power base a set opened now is marked against; Min RPM
-// as it is; which drill launches are for; a pull Min RPM hid from it; a
-// result giving way to the next launch's page; and the armed page following
-// the live tilt and the detector, as Main does.
+// Each loop pass: Min RPM as it is; which drill launches are for; a pull Min
+// RPM hid from it; a result giving way to the next launch's page; and the
+// armed page following the live tilt and the detector, as Main does.
 LOOP_HELPER static void tickTraining(const Snapshot &s) {
   using Page=Controls::Page;
-  controls.trainingBase=trainingBase();
   auto &run=controls.run;
   const bool open=controls.page==Page::Training;
   if(run.setFloor(MinRpm::rpm(minRpmSteps)) && open)dirty=true;

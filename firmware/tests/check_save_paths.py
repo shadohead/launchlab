@@ -926,7 +926,7 @@ static void battleRecordSaves() {
   // Training's record (the power base, each drill's best) is saved the same
   // way: in a checkpoint, read back whole, and a newer set replaces it.
   boot();trainingProgress={};assert(!prefs.isKey(TrainingSetting::KEY));
-  trainingProgress.setBase(8424);trainingProgress.finish(3,2);settingsSave.mark(SettingsSave::Training);
+  trainingProgress.base=8424;trainingProgress.finish(3,2);settingsSave.mark(SettingsSave::Training);
   passes(1000);assert(!settingsSave.pending() && prefs.getBytesLength(TrainingSetting::KEY)==Training::Progress::IMAGE_BYTES && running());
   {Training::Progress read;assert(TrainingSetting::load(prefs,read) && read==trainingProgress && read.base==8424 && read.stars(3)==2 && read.sets[3]==1);}
   trainingProgress.finish(3,3);trainingProgress.finish(9,1);settingsSave.mark(SettingsSave::Training);
@@ -935,7 +935,7 @@ static void battleRecordSaves() {
   // A record this firmware cannot read is kept, and play starts from nothing.
   {uint8_t later[Training::Progress::IMAGE_BYTES]={};later[0]=Training::Progress::VERSION+1;later[1]=0x10;later[2]=0x27;
    directWrites=true;assert(prefs.putBytes(TrainingSetting::KEY,later,sizeof(later))==sizeof(later));directWrites=false;
-   Training::Progress read;read.setBase(5000);assert(!TrainingSetting::load(prefs,read) && !read.base);
+   Training::Progress read;read.base=5000;assert(!TrainingSetting::load(prefs,read) && !read.base);
    uint8_t kept[sizeof(later)];assert(prefs.getBytes(TrainingSetting::KEY,kept,sizeof(kept))==sizeof(kept) && !memcmp(kept,later,sizeof(later)));}
   // A backup restore or a rollback leaves that record at 35 bytes under its own key:
   // the player's setup is another record, which 0.22 does not know.
@@ -954,7 +954,7 @@ static void trainingSetupSaves() {
   boot();assert(loaded()==Training::Setup{});  // never saved: the drills as they are
   const auto &flat=Training::drill(1);
   // Asked for (tickTraining, away from the page): saved in the next checkpoint, once.
-  controls.training.last=flat.id;controls.training.stepTilt(flat,false,true);settingsSave.mark(SettingsSave::TrainingSetup);
+  controls.training.last=flat.id;controls.training.stepTilt(flat,false);settingsSave.mark(SettingsSave::TrainingSetup);
   passes(1000);assert(!settingsSave.pending() && length()==Training::Setup::IMAGE_BYTES && loaded()==controls.training && loaded().moved(flat) && !trainingSetupChanged() && running());
   assert(!prefs.isKey(TrainingSetting::KEY));  // 0.22's record is not touched by it
   // With another setting's save.
@@ -1008,8 +1008,8 @@ static void trainingSetupSaves() {
 // before writing over it: what was played meanwhile joins it.
 static void trainingUnread() {
   const auto &flat=Training::drill(1),&power=Training::drill(2);
-  Training::Progress stars;stars.setBase(9000);stars.finish(3,3);stars.finish(3,1);stars.finish(4,2);
-  Training::Setup targets;targets.last=2;targets.stepTilt(flat,false,true);targets.stepPower(power,false);
+  Training::Progress stars;stars.base=9000;stars.finish(3,3);stars.finish(3,1);stars.finish(4,2);
+  Training::Setup targets;targets.last=2;targets.stepTilt(flat,false);targets.stepPower(power,false);
   const std::string progressKey=std::string("launchlab-mini")+TrainingSetting::KEY,setupKey=std::string("launchlab-mini")+TrainingSetupSetting::KEY;
   const auto turnOn=[&](unsigned failed) {
     boot();prefs.begin("launchlab-mini",false);directWrites=true;
@@ -1048,7 +1048,7 @@ static void trainingUnread() {
   // What the player chose is theirs when it is what the drills come with, too:
   // Full power opened, a target moved and put back, three launches a set.
   turnOn(9);controls.openDrill(Training::drillIndex(7));controls.openDrill(0);
-  controls.training.stepTilt(flat,false,true);controls.training.stepTilt(flat,true,true);controls.training.stepLaunches(true);
+  controls.training.stepTilt(flat,false);controls.training.stepTilt(flat,true);controls.training.stepLaunches(true);
   Preferences::zeroLengthKeys.clear();settingsSave.mark(SettingsSave::TrainingSetup);passes(1000);
   {Training::Setup s;assert(TrainingSetupSetting::load(prefs,s) && s==controls.training && !settingsSave.pending());
    if(s.last)std::cout<<"Training opens on "<<Training::drill(Training::drillIndex(s.last)).name<<", not on Full power as the player left it\n";
@@ -1360,7 +1360,7 @@ static void nvsLookupsFail() {
   historyLog=HistoryLog::Store<NorFlash>{};
   // Training's stars and targets, looked up in vain at boot.
   boot();directWrites=true;
-  const auto &flat=Training::drill(1);Training::Progress stars;stars.setBase(9000);stars.finish(3,3);Training::Setup targets;targets.stepTilt(flat,false,true);
+  const auto &flat=Training::drill(1);Training::Progress stars;stars.base=9000;stars.finish(3,3);Training::Setup targets;targets.stepTilt(flat,false);
   assert(TrainingSetting::save(prefs,stars) && TrainingSetupSetting::save(prefs,targets));directWrites=false;
   Preferences::lostPrefix="launchlab-minitraining";Preferences::lostLookups=100000;loadTrainingProgress();loadTrainingSetup();Preferences::lostLookups=0;
   trainingProgress.finish(5,1);controls.openDrill(Training::drillIndex(7));settingsSave.mark(SettingsSave::Training|SettingsSave::TrainingSetup);passes(1000);

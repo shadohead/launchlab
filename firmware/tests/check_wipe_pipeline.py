@@ -729,10 +729,10 @@ def run(tests, args=(), source=SOURCE):
     for name, result in (("wearDetectorReady", "bool"), ("observeWearMount", "void"), ("noteWearTap", "void"), ("logWearPull", "void")):
         if f"static {result} {name}(" in source:
             bodies += "\n" + function(source, name, result=result)
-    # Training's power base and its launch marking (0.22.0); a sketch without them marks nothing.
+    # Training's launch marking (0.22.0); a sketch without it marks nothing.
     if "static void trainingLaunch(" in source:
-        bodies += "\n" + function(source, "trainingBase", result="float")
-        for name, result in (("trainingSound", "void"), ("trainingSetupChanged", "bool")):  # 1.0.0
+        # The power base went with 1.0.1; the sound and the setup came with 1.0.0.
+        for name, result in (("trainingBase", "float"), ("trainingSound", "void"), ("trainingSetupChanged", "bool")):
             if f"static {result} {name}(" in source:
                 bodies += "\n" + function(source, name, result=result)
         bodies += "\n" + function(source, "trainingLaunch") + "\n" + function(source, "tickTraining")

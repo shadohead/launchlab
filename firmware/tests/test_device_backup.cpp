@@ -492,7 +492,7 @@ int main() {
   {
     using namespace DeviceBackup;
     Contents c=sample();assert(c.format()==LEGACY_FORMAT);
-    c.hasTraining=true;c.training.setBase(9800);c.training.finish(0,3);c.training.finish(4,1);c.training.finish(4,2);
+    c.hasTraining=true;c.training.base=9800;c.training.finish(0,3);c.training.finish(4,1);c.training.finish(4,2);
     assert(c.format()==TRAINING_FORMAT);
     Buffer out;const size_t n=encode(c,"0.22.0",out);assert(n && get32(out.data()+4)==TRAINING_FORMAT);
     Contents back;assert(decode(out.data(),n,back) && same(c,back) && back.hasTraining && back.training==c.training);

@@ -11,24 +11,27 @@
 // No competitive source gives a launch in degrees: players say level, slight
 // and steep. The bands below are the stick's reading of those words (level:
 // under 8 degrees at release; slight: 6 to 18; steep: 20 to 45), to be tuned
-// from hand tests, never facts about the launch. A player can move them
+// from hand tests, never facts about the launch. Nor does any source give an
+// RPM: they say firm, hard and full. The figures below are one set for every
+// player (1.0.1), read from 311 saved launches of one player: half reached
+// 6,500 rpm, a quarter 9,000. A player can move every target
 // (training_setup.h).
 // A drill's id is its slot in the saved records: never reuse one.
 namespace Training {
 static constexpr Band LEVEL{0,8},SLIGHT{6,18},STEEP{20,45};
 // In the order they are taught, which is the order of the list.
 inline constexpr Drill DRILLS[]={
-  {0,"Full power","Level, full force",{{0,10},{90,0},0,0},SETS_BASE},
-  {1,"Flat launch","Dead level, at centre",{LEVEL,{70,0},0,0},0},
-  {2,"Soft launch","Same pull, softer",{{0,10},{50,80},0,0},0},
+  {0,"Full power","Level, full force",{{0,10},{8000,0},0,0},FASTEST},
+  {1,"Flat launch","Dead level, at centre",{LEVEL,{6000,0},0,0},0},
+  {2,"Soft launch","Same pull, softer",{{0,10},{4000,6000},0,0},0},
   {3,"Same again","Repeat your first",{{0,0},{0,0},0,7},0},
-  {4,"Tilt launch","Pull along the tilt",{SLIGHT,{60,0},0,0},0},
-  {5,"X dash","Flat on the far rail",{LEVEL,{85,0},0,0},0},
-  {6,"Wind-up","Edge of centre ring",{{0,10},{70,0},0,0},0},
-  {7,"Tungsten","From left, tip ahead",{STEEP,{70,0},0,0},0},
-  {8,"Drop stall","Low, far left corner",{SLIGHT,{70,0},0,0},0},
-  {9,"Reverse X dash","Beside the rail, hard",{SLIGHT,{75,0},0,0},0},
-  {10,"My drill","Your own targets",{{0,10},{80,0},0,0},OWN},
+  {4,"Tilt launch","Pull along the tilt",{SLIGHT,{5000,0},0,0},0},
+  {5,"X dash","Flat on the far rail",{LEVEL,{7500,0},0,0},0},
+  {6,"Wind-up","Edge of centre ring",{{0,10},{6000,0},0,0},0},
+  {7,"Tungsten","From left, tip ahead",{STEEP,{6000,0},0,0},0},
+  {8,"Drop stall","Low, far left corner",{SLIGHT,{6000,0},0,0},0},
+  {9,"Reverse X dash","Beside the rail, hard",{SLIGHT,{6500,0},0,0},0},
+  {10,"My drill","Your own targets",{{0,10},{7000,0},0,0},OWN},
 };
 static constexpr unsigned DRILL_COUNT=sizeof(DRILLS)/sizeof(DRILLS[0]);
 // Bit i: drill i starts a group of the list: the basics, the attack
