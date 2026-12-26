@@ -93,7 +93,7 @@ static bool battlesOn=true;static uint8_t battleMatchTo=4;
 #include "training_launch.h"
 static Training::Progress trainingProgress;static Training::Setup savedTraining;static uint8_t trainingSetupWaits=0;static Training::Window trainingWindow;static uint32_t trainingBelowMin=0;static bool drawnDrillReady=false;
 static Appearance::Bests personalBests;static uint8_t minRpmSteps=MinRpm::DEFAULT_STEPS;static uint64_t motionEnd=0;
-namespace Battle {enum class Button:uint8_t {A,B,HoldB};static constexpr uint8_t MATCH_SHORT=4,MATCH_LONG=7;}
+namespace Battle {enum class Button:uint8_t {A,B,HoldB};static constexpr uint8_t MATCH_SHORT=4,MATCH_LONG=7;constexpr uint8_t stepMatch(uint8_t to,bool fewer){return uint8_t(fewer?to-1:to+1);}}
 namespace Battle {struct Session {enum class View {None,Versus};};}
 static struct {Battle::Session::View view(){return Battle::Session::View::None;}uint32_t card(){return 0;}}battle;
 namespace BattleFeed {static bool cardShown(){return false;}static bool press(Battle::Button){return false;}
@@ -214,7 +214,8 @@ struct Receiver {
   bool receiving=false;unsigned cancellations=0;
   bool active()const{return receiving;}void cancel(){receiving=false;++cancellations;}
   void start(uint32_t){receiving=true;normal();}
-}restoreRx,themeRx,milestoneRx,effectRx;
+}restoreRx,themeRx,milestoneRx,effectRx,splashRx;
+#include "splash_fake.h"
 enum class Action{IdleCheckpointBegin,CheckpointEnd,Pin,Reset};
 struct Snapshot {
   uint64_t burstStartHostUs=0,burstEndHostUs=0;
@@ -307,6 +308,8 @@ static void pollMilestoneRequest(const Snapshot &){normal();milestoneRx.receivin
 static void listMilestones(){normal();}static void milestoneReply(){}
 static void pollEffectRequest(const Snapshot &){normal();effectRx.receiving=false;}
 static void listEffects(){normal();}static void startEffectRequest(){effectRx.start(0);}
+static void pollSplashRequest(const Snapshot &){normal();splashRx.receiving=false;}static void endSplashRequest(){splashRx.cancel();}
+static void listSplash(){normal();}static void startSplashRequest(){splashRx.start(0);}
 static void startRestore(){restoreRx.start(0);}
 static uint8_t settingValue(unsigned){return 0;}
 static void exportPowerLog(){normal();}static void toggleHistory(){normal();}static void nextView(){normal();}
@@ -410,10 +413,10 @@ static void usbBlocked() {
   const auto stage=wipeConfirmation.stage();const auto writes=normalWrites;
   // A transfer can also become active externally after the dialog opens.
   // The entry guard must cancel it before pollRestore, not just ignore R.
-  restoreRx.receiving=true;themeRx.receiving=true;milestoneRx.receiving=true;effectRx.receiving=true;
-  Serial.feed("aaoooRgxE0SyzwntqcdhPuKeiMUFX\npp");
+  restoreRx.receiving=true;themeRx.receiving=true;milestoneRx.receiving=true;effectRx.receiving=true;splashRx.receiving=true;
+  Serial.feed("aaoooRgxE0SyzwntqcdhPuKeiMUFXBD\npp");
   while(Serial.available())pollCommands(acquisition.snapshot());
-  assert(!restoreRx.active() && !themeRx.active() && !milestoneRx.active() && !effectRx.active() && wipeConfirmation.stage()==stage && normalWrites==writes && statusReads>=2);
+  assert(!restoreRx.active() && !themeRx.active() && !milestoneRx.active() && !effectRx.active() && !splashRx.active() && wipeConfirmation.stage()==stage && normalWrites==writes && statusReads>=2);
   noErase();
 }
 static void pendingUsbPrefix() {

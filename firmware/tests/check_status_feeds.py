@@ -31,7 +31,7 @@ struct Snapshot {} snap;
 struct {Snapshot snapshot(){return {};}} acquisition;
 struct {unsigned feeds=0;void feedSong(){++feeds;}} soundPlayer;
 struct {bool connected=true;int room=8192;operator bool()const{return connected;}int availableForWrite(){return room;}} Serial;
-struct Rx {bool busy=false;bool active(){return busy;}} restoreRx,themeRx,milestoneRx,effectRx;
+struct Rx {bool busy=false;bool active(){return busy;}} restoreRx,themeRx,milestoneRx,effectRx,splashRx;
 unsigned periodicGroup=0,lastStatus=0,clockMs=2000;
 uint32_t millis(){return clockMs;}
 std::vector<unsigned> printed;
@@ -42,7 +42,7 @@ int main(){
   periodicStatus(1999,snap);assert(printed.empty());
   Serial.room=0;periodicStatus(2000,snap);assert(printed.empty());
   Serial.room=8192;
-  for(auto *rx:{&restoreRx,&themeRx,&milestoneRx,&effectRx}){
+  for(auto *rx:{&restoreRx,&themeRx,&milestoneRx,&effectRx,&splashRx}){
     rx->busy=true;periodicStatus(2001,snap);rx->busy=false;assert(printed.empty());
   }
   periodicStatus(2002,snap);assert(printed==std::vector<unsigned>{1});

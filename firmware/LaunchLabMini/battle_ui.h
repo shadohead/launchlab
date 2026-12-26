@@ -24,17 +24,19 @@ inline void title(lgfx::LGFXBase &g,const Palette::Colors &c,const Battle::Rival
   const int font=fit(g,text,width);
   g.drawString(text,g.width()/2,font==2?y:y+4,font);
 }
+constexpr int SMALLEST_PIP=4;
+constexpr bool pipsFit(unsigned of,int width){return int(of)*(SMALLEST_PIP+1)-1<=width;}
 // A player's way to the end of the match: a dot for each point scored, a ring
 // for each still to score, as many as the match is long, centered on `cx`
 // within `width`. Points past the length (a 3-point finish at 2 of 4) fill it.
 inline void pips(lgfx::LGFXBase &g,int cx,int y,unsigned scored,unsigned of,int width,uint16_t ink,uint16_t ring) {
   if(!of)return;
   // The largest dots that fit, the gaps shrinking first: seven still read as dots.
-  static constexpr struct {int8_t d,gap;} SIZES[]={{10,5},{9,4},{8,3},{7,2},{6,2},{6,1},{5,1},{4,1}};
+  static constexpr struct {int8_t d,gap;} SIZES[]={{10,5},{9,4},{8,3},{7,2},{6,2},{6,1},{5,1},{SMALLEST_PIP,1}};
   int d=0,gap=0;
   for(const auto &s:SIZES)if(int(of)*s.d+int(of-1)*s.gap<=width){d=s.d;gap=s.gap;break;}
   if(!d) {
-    // Too long a match for dots (only a later firmware asks for one): a bar.
+    // Too long a match for dots: a bar, with the points in figures beside it.
     const int x=cx-width/2,filled=int((std::min(scored,of)*unsigned(width-2))/of);
     g.drawRoundRect(x,y+1,width,8,3,ring);if(filled)g.fillRoundRect(x+1,y+2,filled,6,2,ink);
     return;
@@ -79,15 +81,21 @@ inline void versus(lgfx::LGFXBase &g,const Palette::Colors &c,const char *status
   const int font=g.textWidth(mine,&fonts::Font4)<=column && g.textWidth(theirs,&fonts::Font4)<=column?4:2;
   g.setTextColor(r.myRpm>=r.theirRpm?c.number:c.muted,c.background);g.drawString(mine,left,font==4?52:57,font);
   g.setTextColor(r.theirRpm>=r.myRpm?c.number:c.muted,c.background);g.drawString(theirs,right,font==4?52:57,font);
+  char line[24];
+  // A match too long for dots has the points beside the names.
+  const bool dots=pipsFit(r.matchTo,column-6);
   g.setTextColor(c.muted,c.background);
-  g.drawString("YOU",left,81,1);g.drawString("RIVAL",right,81,1);
+  if(dots)snprintf(line,sizeof(line),"YOU");else snprintf(line,sizeof(line),"YOU %u",unsigned(r.matchMe));
+  g.drawString(line,left,81,1);
+  if(dots)snprintf(line,sizeof(line),"RIVAL");else snprintf(line,sizeof(line),"RIVAL %u",unsigned(r.matchThem));
+  g.drawString(line,right,81,1);
   // The match under each launch: this stick's dots in the accent, the rival's in text.
   // Narrower than the columns, so the two sides stay apart.
   pips(g,left,93,r.matchMe,r.matchTo,column-6,c.accent,c.muted);
   pips(g,right,93,r.matchThem,r.matchTo,column-6,c.text,c.muted);
-  char line[24];
-  if(r.matchPoint()){g.setTextColor(c.alert,c.background);g.drawString("MATCH POINT",cx,106,1);}
-  else if(!r.matchMe && !r.matchThem){snprintf(line,sizeof(line),"First to %u",unsigned(r.matchTo));g.setTextColor(c.muted,c.background);g.drawString(line,cx,106,1);}
+  // How long the match is, as it starts: also one a single point wins.
+  if(!r.matchMe && !r.matchThem){snprintf(line,sizeof(line),"First to %u",unsigned(r.matchTo));g.setTextColor(c.muted,c.background);g.drawString(line,cx,106,1);}
+  else if(r.matchPoint()){g.setTextColor(c.alert,c.background);g.drawString("MATCH POINT",cx,106,1);}
 }
 
 // Entering the result: the four finishes, B moving down them and A sending.
@@ -190,7 +198,7 @@ inline void battles(lgfx::LGFXBase &g,const Battle::Book &book,unsigned row,bool
     g.drawString("Launch together with",cx,154,1);g.drawString("another LaunchLab:",cx,167,1);g.drawString("it finds your rival",cx,180,1);
   }
   ControlsUI::footer(g,row==0?(!bluetoothOn?"A Bluetooth  B Next":on?"A Turn off  B Next":"A Turn on  B Next"):
-    row==MATCH_ROW?(matchTo==Battle::MATCH_LONG?"A To 4  B Next":"A To 7  B Next"):row<FIRST_RIVAL_ROW+rivals?"A Open  B Next":"A Back  B Next");
+    row==MATCH_ROW?"A +  Hold A -  B Next":row<FIRST_RIVAL_ROW+rivals?"A Open  B Next":"A Back  B Next");
 }
 
 // One rival's record.

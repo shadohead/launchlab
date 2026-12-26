@@ -140,7 +140,7 @@ def check_sources():
             problems.append(f'{path.relative_to(FIRMWARE)} names a __wrap_ function: define it in {WRAPS.name}')
     if not public:
         build = (FIRMWARE / 'build-m5.sh').read_text()
-        if not re.search(r'^python3 tools/check_link_wraps\.py "\$build_dir" "\$radio_cal_link \$\{LAUNCHLAB_EXTRA_LINK_FLAGS:-\}"$', build, re.M):
+        if not re.search(r'^python3 tools/check_link_wraps\.py "\$build_dir" "\$radio_cal_link \$ipc_stack_link \$\{LAUNCHLAB_EXTRA_LINK_FLAGS:-\}"$', build, re.M):
             problems.append('build-m5.sh must run tools/check_link_wraps.py on the image with every link flag')
     assert not problems, '\n'.join(problems)
 

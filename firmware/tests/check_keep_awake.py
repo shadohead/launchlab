@@ -54,6 +54,8 @@ KEEP_AWAKE = [
      'bytes of a USB theme upload: computer, timeout (check_hil_themes)'),
     ('pollEffectRequest', 'inactivity.touch(now);',
      'bytes of a USB effect upload: computer, timeout'),
+    ('pollSplashRequest', 'inactivity.touch(now);',
+     'bytes of a USB splash screen upload: computer, timeout (check_splash_pipeline)'),
     ('pollMilestoneRequest', 'inactivity.touch(now);',
      'bytes of a USB milestone upload: computer, timeout (check_hil_milestones)'),
     ('setup', 'inactivity.begin(millis(),!keyWake && ((pm1WakeValid && (pm1WakeFlags&0x20)) || wakeCause==ESP_SLEEP_WAKEUP_EXT0));',

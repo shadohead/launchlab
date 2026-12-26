@@ -88,7 +88,8 @@ int main() {
       for(const char *status:{"Ready","Check sensor","New session ready","Settling","Measuring"}) {
         lgfx::LGFXBase g;BattleUI::versus(g,c,status,ScreensUI::Tone::Ready,r);
         ScreensUI::level(g,c,67,{StickS3Level::State::Valid,30,0,-1});
-        assert(g.drew("YOU") && g.drew("RIVAL") && g.drew("30.0 deg"));++renders;
+        // Too long a match for dots has its points in figures.
+        assert(g.drew(book==&longest?"YOU 14":"YOU") && g.drew(book==&longest?"RIVAL 14":"RIVAL") && g.drew("30.0 deg"));++renders;
       }
       for(unsigned o=1;o<=2;++o)for(unsigned f=0;f<FINISHES;++f) {
         lgfx::LGFXBase g;BattleUI::picker(g,c,r,Outcome(o),Finish(f));
@@ -104,8 +105,8 @@ int main() {
       {lgfx::LGFXBase g;BattleUI::rival(g,r);assert(g.footers==1 && g.drew("Wins by finish"));++renders;}
     }
     // Every result a battle can have, from every match score it can start at,
-    // in a match of either length.
-    for(unsigned to:{MATCH_SHORT,MATCH_LONG})
+    // in a match of every length.
+    for(unsigned to=1;to<=MATCH_MAX;++to)
     for(unsigned me=0;me<to;++me)for(unsigned them=0;them<to;++them)for(unsigned o=0;o<4;++o)for(unsigned f=0;f<FINISHES;++f) {
       Book book;book.begin(7,1,2,6000,6100,uint8_t(to));if(name[0])book.rename(7,name);
       // Up to the starting score: Spin finishes each way, then the battle.
@@ -114,6 +115,17 @@ int main() {
       const Rival &r=*book.find(7);
       assert(r.matchMe==me && r.matchThem==them && r.matchTo==to);
       if(o){Claim next;next.rev=1;next.outcome=Outcome(o);next.finish=o==3?Finish::Spin:Finish(f);assert(book.merge(7,r.theirTag,next));}
+      if(!o && !f) {
+        // The battle card, before it is entered: the length as the match starts,
+        // then its last point; past the longest match dots can show, the points in figures.
+        lgfx::LGFXBase v;BattleUI::versus(v,c,"Ready",ScreensUI::Tone::Ready,r);
+        char length[16],mine[8],theirs[12];
+        snprintf(length,sizeof(length),"First to %u",to);snprintf(mine,sizeof(mine),"YOU %u",me);snprintf(theirs,sizeof(theirs),"RIVAL %u",them);
+        assert(v.drew(length)==(!me && !them) && v.drew("MATCH POINT")==((me || them) && r.matchPoint()));
+        const bool dots=to<=11;
+        assert(v.drew("YOU")==dots && v.drew("RIVAL")==dots && v.drew(mine)==!dots && v.drew(theirs)==!dots);
+        ++renders;
+      }
       lgfx::LGFXBase g;BattleUI::result(g,c,r,BattleUI::Told::Agreed);
       assert(g.footers==1 && g.drew(o==1?"WIN":o==2?"LOSS":o==3?"NO RESULT":"OPEN"));
       const bool ended=o==1?me+points(Finish(f))>=to:o==2 && them+points(Finish(f))>=to;
@@ -137,12 +149,13 @@ int main() {
       if(names[i%4][0])book.rename(i,names[i%4]);
       book.claim(i,i&1?Outcome::Won:Outcome::Lost,Finish(i%FINISHES));
     }
-    for(unsigned row=0;row<rivals+3;++row)for(bool bluetooth:{false,true})for(bool on:{false,true})for(uint8_t to:{MATCH_SHORT,MATCH_LONG}) {
+    for(unsigned row=0;row<rivals+3;++row)for(bool bluetooth:{false,true})for(bool on:{false,true})for(uint8_t to=1;to<=MATCH_MAX;++to) {
+      char length[16];snprintf(length,sizeof(length),"First to %u",unsigned(to));
       lgfx::LGFXBase g;BattleUI::battles(g,book,row,bluetooth,on,to);
       assert(g.footers==1 && g.drew("Battles"));
       // Six rows to a page: the selected row is always on it.
       if(row==0)assert(g.drew("Auto battles") && g.drew(!bluetooth?"Needs Bluetooth":on?"On":"Off"));
-      if(row==1)assert(g.drew("Match") && g.drew(to==MATCH_LONG?"First to 7":"First to 4") && g.drew(to==MATCH_LONG?"A To 4  B Next":"A To 7  B Next"));
+      if(row==1)assert(g.drew("Match") && g.drew(length) && g.drew("A +  Hold A -  B Next"));
       if(row==rivals+2)assert(g.drew("Back") && g.drew("A Back  B Next"));
       if(!rivals)assert(g.drew("Launch together with"));
       ++renders;

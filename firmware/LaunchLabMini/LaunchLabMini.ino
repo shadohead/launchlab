@@ -90,6 +90,7 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "device_restore.h"
 #include "nvs_budget.h"
 #include "radio_calibration.h"
+#include "ipc_stack.h"
 #include "device_wipe_nvs.h"
 #include "wipe_confirmation.h"
 #include "settings_save.h"
@@ -102,11 +103,11 @@ namespace Lab {inline PowerLab::Knobs knobs;inline bool running=false,displayAsl
 #include "firmware_version.h"
 #if LAUNCHLAB_HIL
 // Test-only hardware-in-the-loop build; never a release. See tools/hil.
-static constexpr char VERSION[] = "1.0.1-sticks3-songs-hil-pm";
+static constexpr char VERSION[] = "1.1.0-sticks3-songs-hil-pm";
 #elif LAUNCHLAB_CPU_PM
-static constexpr char VERSION[] = "1.0.1-sticks3-songs-pm";
+static constexpr char VERSION[] = "1.1.0-sticks3-songs-pm";
 #else
-static constexpr char VERSION[] = "1.0.1-sticks3-songs";
+static constexpr char VERSION[] = "1.1.0-sticks3-songs";
 #endif
 static_assert(sizeof(VERSION)<=DeviceBackup::RUNTIME_BYTES,"Runtime must fit the USB backup header");
 #ifndef LAUNCHLAB_CPU_MHZ
@@ -125,6 +126,10 @@ static constexpr uint32_t ANALOG_SAMPLE_HZ = StickS3Acquisition::SAMPLE_HZ;
 #include <esp_app_desc.h>
 #include "analysis_result_ui.h"
 #include "spin_history_ui.h"
+#include "splash_store.h"
+#include "splash_setting.h"
+#include "splash_screen.h"
+#include "splash_show.h"
 static AnalysisResult::Service analysisResults;
 static AnalysisMode::Session analysis;
 static bool analysisCapturePending();
@@ -176,6 +181,11 @@ static SpiffsFlash spiffsFlash;static HistoryLog::Store<SpiffsFlash> historyLog;
 static LoadedEffects<SpiffsFlash> *loadedEffects=nullptr;
 // USB `X`: the request's base64 text and its bytes, in PSRAM, allocated at the first `X`.
 static FxTransfer::Receiver effectRx;static char *effectRxText=nullptr;static uint8_t *effectRxBytes=nullptr;
+// The splash screen (splash_image.h, docs/FIRMWARE_SPLASH.md): the player's
+// choice, their picture in the same partition, and whether it is on the panel.
+// USB `D` receives into PSRAM that is only held while a request runs.
+static Splash::Store<SpiffsFlash> splashStore;static Splash::Mode splashMode=Splash::Mode::Off;static SplashShow splashShow;
+static FxTransfer::Receiver splashRx;static uint8_t *splashRxBytes=nullptr;
 static int64_t effectGuardStart=0;
 static uint32_t loggedHistory=0,loggedBests=0;
 // Where the records came from at boot, and what of them has not read yet:
@@ -735,9 +745,9 @@ case 7:case 8:case 9:case 10:
 case 11:
   Serial.printf("SOUND_SYNC present_lag_us=%lu output_us=%lu clock_shift_ms=%ld skipped_samples=%lu\n",(unsigned long)presentLagUs,
     (unsigned long)soundPlayer.outputUs(),(long)soundShiftMs,(unsigned long)soundSkipped);
-  Serial.printf("UI_STATUS page=%u menu=%u history=%u setting=%u draft=%u battery_icon=%d corner_fill=%u corner_bolt=%d recording=%s\n",
+  Serial.printf("UI_STATUS page=%u menu=%u history=%u setting=%u draft=%u battery_icon=%d corner_fill=%u corner_bolt=%d splash=%d recording=%s\n",
     unsigned(controls.page),controls.menu,controls.history,controls.setting,controls.draft,batteryIcon,unsigned(drawnCornerBattery.fill),
-    drawnCornerBattery.tone==ControlsUI::CornerBattery::Charging,
+    drawnCornerBattery.tone==ControlsUI::CornerBattery::Charging,splashShow.shown(),
     s.resting?"idle_paused":LAUNCHLAB_MOTION_ADC_GATE?"motion_gated":"always");
   break;
 case 12:
@@ -885,7 +895,7 @@ static void periodicStatus(uint32_t now,const Snapshot &s) {
     if(now-lastStatus<2000)return;
     lastStatus=now;periodicGroup=1;
   }
-  if(restoreRx.active() || themeRx.active() || milestoneRx.active() || effectRx.active())return;
+  if(restoreRx.active() || themeRx.active() || milestoneRx.active() || effectRx.active() || splashRx.active())return;
   // Leave the loop free while a slow reader drains the TX ring.
   if(Serial.availableForWrite()<2048)return;
   if(!statusGroup(periodicGroup++,s))periodicGroup=0;
@@ -1009,7 +1019,8 @@ static bool displayDark(uint32_t now) {
 // button an app hears on the Beyblade X page.
 static void readPresses(uint32_t now) {
   const bool waking=darkDisplay.wakes(M5.BtnA.wasPressed() || M5.BtnB.wasPressed(),M5.BtnA.isPressed() || M5.BtnB.isPressed(),now);
-  const uint32_t screen=waking?0:pressAim.under(now);
+  const bool overSplash=splashShow.takes(M5.BtnA.wasPressed() || M5.BtnB.wasPressed(),M5.BtnA.isPressed() || M5.BtnB.isPressed());
+  const uint32_t screen=waking || overSplash?0:pressAim.under(now);
   if(M5.BtnA.wasPressed())gestureA.press(screen);
   if(M5.BtnB.wasPressed())gestureB.press(screen);
 }
@@ -1103,6 +1114,9 @@ static void drawDevice(lgfx::LGFXBase &g,uint32_t now) {
   ControlsUI::device(g,battery.valid(now),battery.percent,battery.millivolts,battery.chargeKnown,battery.charging,deviceFlash,id,practice.size());
 }
 
+// What the splash screen is: the logo when a chosen picture is not there (a
+// save that lost power, or one that no longer reads back).
+static Splash::Mode splashChoice(){return splashMode==Splash::Mode::Custom && !splashStore.stored()?Splash::Mode::LaunchLab:splashMode;}
 // The applied value of each editable Settings row, in Controls::Setting order.
 static uint8_t settingValue(unsigned row) {
   using S=Controls::Setting;
@@ -1120,6 +1134,7 @@ static uint8_t settingValue(unsigned row) {
     case S::ShakeWake:return uint8_t(shakeToWake);
     case S::BatteryIcon:return uint8_t(batteryIcon);
     case S::Compass:return uint8_t(compassMode);
+    case S::Splash:return uint8_t(splashChoice());
     case S::Bluetooth:return uint8_t(bluetoothOn);
     case S::MinRpm:return minRpmSteps;
     case S::WipeAll:case S::About:break;
@@ -2033,6 +2048,7 @@ static void writeSettings() {
   if((items&SettingsSave::Flip) && DisplayFlipSetting::save(prefs,displayFlipped))saved|=SettingsSave::Flip;
   if((items&SettingsSave::ShakeWake) && ShakeWakeSetting::save(prefs,shakeToWake))saved|=SettingsSave::ShakeWake;
   if((items&SettingsSave::Compass) && CompassSetting::save(prefs,compassMode))saved|=SettingsSave::Compass;
+  if((items&SettingsSave::Splash) && SplashSetting::save(prefs,splashMode))saved|=SettingsSave::Splash;
   if((items&SettingsSave::BatteryIcon) && BatteryIconSetting::save(prefs,batteryIcon))saved|=SettingsSave::BatteryIcon;
   if((items&SettingsSave::MinRpm) && MinRpmSetting::save(prefs,minRpmSteps))saved|=SettingsSave::MinRpm;
   if((items&SettingsSave::Bluetooth) && BluetoothSetting::save(prefs,bluetoothOn))saved|=SettingsSave::Bluetooth;
@@ -2097,6 +2113,11 @@ static bool applySetting(unsigned setting,uint8_t value,bool &changed) {
       applied=BeyCompass::valid(value);changed=applied && value!=uint8_t(compassMode);
       if(changed)compassMode=BeyCompass::Mode(value);
       break;
+    case Controls::Setting::Splash:
+      applied=Splash::valid(value) && (Splash::Mode(value)!=Splash::Mode::Custom || splashStore.stored());
+      changed=applied && Splash::Mode(value)!=splashMode;
+      if(changed)splashMode=Splash::Mode(value);
+      break;
     case Controls::Setting::BatteryIcon:changed=bool(value)!=batteryIcon;batteryIcon=value;break;
     // The optical owner takes the new floor on the next loop pass.
     case Controls::Setting::MinRpm:applied=MinRpm::valid(value);changed=applied && value!=minRpmSteps;if(changed)minRpmSteps=value;break;
@@ -2133,6 +2154,61 @@ static bool applySetting(unsigned setting,uint8_t value,bool &changed) {
   }
   return applied;
 }
+// ---- the splash screen --------------------------------------------------------
+// Puts it on the panel, straight from its own rows: at boot there is no canvas
+// yet. False when it is off, or a pull has begun.
+static bool pushSplash(bool booting) {
+  const auto choice=splashChoice();
+  if(choice==Splash::Mode::Off)return false;
+  uint8_t *bytes=nullptr;Splash::Image picture;
+  if(choice==Splash::Mode::Custom) {
+    bytes=static_cast<uint8_t *>(heap_caps_malloc(Splash::MAX_IMAGE_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    picture=splashStore.read(bytes);
+    if(!picture)Serial.println("SPLASH_NOTICE picture_unreadable_using_logo");
+  }
+  const bool clear=booting || acquisition.snapshot().phase!=AnalogTachometer::Phase::Launch;
+  if(clear) {
+    if(!booting)acquisition.displayBoundary(true);
+    M5.Display.startWrite();
+    if(picture)SplashUI::picture(M5.Display,picture);else SplashUI::logo(M5.Display,ui());
+    M5.Display.endWrite();
+    if(!booting)acquisition.displayBoundary(false);
+    frameRows.invalidate();splashShow.start(millis());
+  }
+  if(bytes)heap_caps_free(bytes);
+  return clear;
+}
+// Whether something on the screen matters more than the splash.
+static bool splashInTheWay(const Snapshot &s) {
+  uint32_t number=0;bool automatic=false;
+  return s.phase==AnalogTachometer::Phase::Launch || motionPending || emptyBattery.warned() || powerKeyRequested || wipeBlocked ||
+    controls.page==Controls::Page::Wipe || BleLink::comparison(number,automatic);
+}
+// Chosen or sent just now: the player sees what the next start will show.
+static void showSplash() {
+  const auto s=acquisition.snapshot();
+  if(!splashInTheWay(s) && !displayDark(millis()) && !darkDisplay.panelAsleep && !tournamentMode && !analysis.running())pushSplash(false);
+}
+// At boot, as soon as the choice, the theme and the way up are known. Not
+// after a crash, where a fault in it would keep the unit from starting, nor
+// where the player is on the way somewhere: a power-off being finished, or
+// the restart that brings them back to the Bluetooth page.
+static void bootSplash(bool returning) {
+  splashStore.open(spiffsFlash);controls.splashPicture=splashStore.stored();
+  const auto why=esp_reset_reason();
+  const bool crashed=why==ESP_RST_PANIC || why==ESP_RST_INT_WDT || why==ESP_RST_TASK_WDT || why==ESP_RST_BROWNOUT;
+  const int64_t started=esp_timer_get_time();bool shown=false;
+  if(!crashed && !finishStandby && !(returning && why==ESP_RST_SW)) {
+    M5.Display.setRotation(DisplayOrientation::rotation(displayFlipped));
+    shown=pushSplash(true);
+    if(shown)M5.Display.setBrightness(backlightValue());
+  }
+  Serial.printf("SPLASH_BOOT mode=%s picture=%d shown=%d reset=%d at_ms=%lld us=%lld\n",Splash::name(splashMode),splashStore.stored(),shown,int(why),
+    (long long)(started/1000),(long long)(esp_timer_get_time()-started));
+}
+LOOP_HELPER static void tickSplash(uint32_t now,const Snapshot &s) {
+  if(splashShow.ends(now,splashInTheWay(s)))dirty=true;
+}
 static void commitSetting() {
   const uint8_t value=controls.draft;
   bool changed=false;
@@ -2143,6 +2219,8 @@ static void commitSetting() {
     if(changed)settingsSave.mark(SettingsSave::item(controls.setting));
     controls.page=Controls::Page::Settings;restorePreview=true;previewSetting();
     saveSettings(millis(),acquisition.snapshot(),true);
+    // A splash screen saved here shows itself, as it will at the next start.
+    if(controls.setting==unsigned(Controls::Setting::Splash))showSplash();
   }
   syncNavigation();
 }
@@ -2535,8 +2613,8 @@ static void navigate(Controls::Effect effect,Controls::Page previous) {
       battlesOn=!battlesOn;settingsSave.mark(SettingsSave::Battles);dirty=true;
       Serial.printf("BATTLES_SETTING on=%d match_to=%u\n",battlesOn,unsigned(battleMatchTo));
       break;
-    case Controls::Effect::ToggleMatchLength:
-      battleMatchTo=battleMatchTo==Battle::MATCH_LONG?Battle::MATCH_SHORT:Battle::MATCH_LONG;settingsSave.mark(SettingsSave::Battles);dirty=true;
+    case Controls::Effect::LongerMatch:case Controls::Effect::ShorterMatch:
+      battleMatchTo=Battle::stepMatch(battleMatchTo,effect==Controls::Effect::ShorterMatch);settingsSave.mark(SettingsSave::Battles);dirty=true;
       Serial.printf("BATTLES_SETTING on=%d match_to=%u\n",battlesOn,unsigned(battleMatchTo));
       break;
     case Controls::Effect::None:break;
@@ -3776,6 +3854,66 @@ LOOP_HELPER static void finishEffectRequest(const Snapshot &s) {
   if(r!=Result::Ok){Serial.println("FX_ERROR op=clear reason=write_failed written=unknown");effectReply();return;}
   Serial.printf("FX_OK op=clear installed=%u\n",store.installed());effectReply();
 }
+// ---- USB splash screen ----------------------------------------------------------
+// `B` says what this LaunchLab starts with; `D` takes one framed, checksummed
+// request (splash_image.h: put a picture, select, clear), checked whole and
+// carried out while nothing is measured, or nothing changes.
+LOOP_HELPER static void listSplash() {
+  Serial.printf("SPLASH_LIST version=1 mode=%s picture=%s crc=%08lx colors=%u width=%u height=%u max_colors=%u show_ms=%lu\n",Splash::name(splashChoice()),
+    !splashStore.usable()?"unavailable":splashStore.stored()?"stored":"none",(unsigned long)splashStore.crc(),splashStore.colors(),
+    Splash::WIDTH,Splash::HEIGHT,Splash::MAX_COLORS,(unsigned long)SplashShow::SHOW_MS);effectReply();
+}
+static void endSplashRequest() {
+  if(splashRx.buffer())heap_caps_free(splashRx.buffer());
+  heap_caps_free(splashRxBytes);splashRxBytes=nullptr;splashRx.cancel();
+}
+LOOP_HELPER static void startSplashRequest() {
+  endSplashRequest();
+  auto *text=static_cast<char *>(heap_caps_malloc(Splash::Request::MAX_CHARS,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+  splashRxBytes=static_cast<uint8_t *>(heap_caps_malloc(Splash::Request::MAX_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+  if(!text || !splashRxBytes) {
+    heap_caps_free(text);endSplashRequest();
+    Serial.println("SPLASH_ERROR reason=out_of_memory written=0");effectReply();return;
+  }
+  splashRx.start(text,Splash::Request::MAX_CHARS,millis());
+  Serial.printf("SPLASH_READY max_chars=%u\n",unsigned(Splash::Request::MAX_CHARS));effectReply();
+}
+LOOP_HELPER static void runSplashRequest(const Snapshot &s) {
+  size_t n=0;Splash::Request request;
+  if(!splashRx.take(splashRxBytes,Splash::Request::MAX_BYTES,n) || !request.decode(splashRxBytes,n)){Serial.println("SPLASH_ERROR reason=invalid_request written=0");return;}
+  using Op=Splash::Request::Op;using Result=Splash::Store<SpiffsFlash>::Result;
+  const char *op=Splash::Request::name(request.op);
+  auto fail=[&](const char *reason){Serial.printf("SPLASH_ERROR op=%s reason=%s written=0\n",op,reason);};
+  if(motionPending || s.phase==AnalogTachometer::Phase::Launch)return fail("busy");
+  Result r=Result::Ok;
+  if(request.op==Op::Put)r=splashStore.save(request.image,[]{vTaskDelay(1);});
+  else if(request.op==Op::Clear)r=splashStore.clear();
+  else if(request.mode==Splash::Mode::Custom && !splashStore.stored())return fail("no_picture");
+  controls.splashPicture=splashStore.stored();
+  // An editor open on the device shows a draft of what was there before.
+  if(controls.page==Controls::Page::Edit && controls.setting==unsigned(Controls::Setting::Splash))cancelSettingEdit();
+  syncNavigation();
+  if(r==Result::Unavailable)return fail("storage_unavailable");
+  if(r==Result::WriteFailed){Serial.printf("SPLASH_ERROR op=%s reason=write_failed written=unknown\n",op);return;}
+  const auto mode=request.op!=Op::Clear?request.mode:splashMode==Splash::Mode::Custom?Splash::Mode::Off:splashMode;
+  if(mode!=splashMode){splashMode=mode;settingsSave.mark(SettingsSave::Splash);}
+  Serial.printf("SPLASH_OK op=%s mode=%s picture=%s crc=%08lx unchanged=%d\n",op,Splash::name(splashChoice()),splashStore.stored()?"stored":"none",
+    (unsigned long)splashStore.crc(),r==Result::Unchanged);
+  if(request.op!=Op::Clear)showSplash();
+}
+LOOP_HELPER static void pollSplashRequest(const Snapshot &s) {
+  const uint32_t now=millis();
+  if(splashRx.timedOut(now)){usbCommands.refused(now,splashRx.midLine());endSplashRequest();Serial.println("SPLASH_ERROR reason=timeout written=0");effectReply();return;}
+  for(unsigned n=0;n<256 && splashRx.active() && Serial.available();++n) {
+    inactivity.touch(now);
+    switch(splashRx.feed(Serial.read(),now)) {
+      case FxTransfer::Event::Chunk:Serial.printf("SPLASH_CHUNK chars=%u\n",unsigned(splashRx.received()));effectReply();break;
+      case FxTransfer::Event::Complete:runSplashRequest(s);endSplashRequest();effectReply();break;
+      case FxTransfer::Event::Error:usbCommands.refused(now,true);Serial.printf("SPLASH_ERROR reason=%s written=0\n",splashRx.error());endSplashRequest();effectReply();break;
+      case FxTransfer::Event::None:break;
+    }
+  }
+}
 LOOP_HELPER static void pollEffectRequest(const Snapshot &s) {
   const uint32_t now=millis();
   if(effectRx.timedOut(now)){effectRx.cancel();usbCommands.refused(now,effectRx.midLine());Serial.println("FX_ERROR reason=timeout written=0");effectReply();return;}
@@ -4150,6 +4288,7 @@ void setup() {
   bluetoothAtBoot=bluetoothOn;
   if(!ShakeWakeSetting::load(prefs,shakeToWake))Serial.println("SHAKE_WAKE_SETTING_NOTICE invalid_saved_value_retained_using_on");
   unusedWakes=prefs.getUChar(UnusedWakes::KEY,0);
+  if(!SplashSetting::load(prefs,splashMode))Serial.println("SPLASH_SETTING_NOTICE invalid_saved_value_retained_using_off");
   if(!CompassSetting::load(prefs,compassMode))Serial.println("COMPASS_SETTING_NOTICE invalid_saved_value_retained_using_right");
   if(!BatteryIconSetting::load(prefs,batteryIcon))Serial.println("BATTERY_ICON_SETTING_NOTICE invalid_saved_value_retained_using_on");
   if(!MinRpmSetting::load(prefs,minRpmSteps))Serial.printf("MIN_RPM_SETTING_NOTICE invalid_saved_value_retained_using_%u\n",unsigned(MinRpm::rpm(minRpmSteps)));
@@ -4166,6 +4305,7 @@ void setup() {
   if(!bestStore.ready() || bestStore.damaged())Serial.println("BEST_NOTICE invalid_record_retained_celebration_disabled");
   pickLoggedBests();
   if(themeStore.begin(themeLibrary)==ThemeStore::Status::Unreadable)Serial.println("THEME_NOTICE invalid_record_retained_using_default_colors");
+  bootSplash(restoredNavigation);
   // 0.17's slots, a packed record for a wider table, else 0.15's carried over (milestone_store.h).
   milestoneStore.begin(milestones);
   if(!milestoneStore.ready())Serial.println("MILESTONE_NOTICE storage_unavailable_using_defaults");
@@ -4446,6 +4586,8 @@ LOOP_HELPER static void runUsbCommand(const char *command,const Snapshot &s) {
   else if(c=='M')listMilestones();
   else if(c=='F')listEffects();
   else if(c=='X')startEffectRequest();
+  else if(c=='B')listSplash();
+  else if(c=='D')startSplashRequest();
   else if(c=='m') {
     // Analysis from the Main screen or the Menu, and back, as its menu row and a
     // hold of B would: firmware/tools/mic_capture.py, HIL.
@@ -4486,18 +4628,19 @@ LOOP_HELPER static void pollCommands(const Snapshot &s) {
   // run state-changing letters: see usb_command_guard.h.
   auto &guard=usbCommands;char command[UsbCommandGuard::MAX+1];
   if(controls.page==Controls::Page::Wipe || wipeBlocked) {
-    restoreRx.cancel();themeRx.cancel();milestoneRx.cancel();effectRx.cancel();guard.cancel();
+    restoreRx.cancel();themeRx.cancel();milestoneRx.cancel();effectRx.cancel();endSplashRequest();guard.cancel();
   } else {
     if(restoreRx.active())pollRestore(s);
     if(themeRx.active())pollThemeRequest(s);
     if(milestoneRx.active())pollMilestoneRequest(s);
     if(effectRx.active())pollEffectRequest(s);
+    if(splashRx.active())pollSplashRequest(s);
     // Quiet is the receive queue seen empty, not a slow pass.
     if(!Serial.available())guard.idle(millis());
     if(guard.due(millis(),command))runUsbCommand(command,s);
   }
   // Bound incoming work; an unending USB stream cannot starve button/draw work.
-  for(unsigned n=0;n<32 && !restoreRx.active() && !themeRx.active() && !milestoneRx.active() && !effectRx.active() && Serial.available();++n) {
+  for(unsigned n=0;n<32 && !restoreRx.active() && !themeRx.active() && !milestoneRx.active() && !effectRx.active() && !splashRx.active() && Serial.available();++n) {
     const char c=Serial.read();const uint32_t now=millis();
     // Wipe confirmations and the final hold belong to physical buttons.
     // Read-only status and cancellation cannot advance the confirmation.
@@ -4578,7 +4721,7 @@ static bool validValue(unsigned id,uint8_t v) {
     case S::Brightness:return Brightness::valid(v);
     case S::Flip:case S::ShakeWake:case S::BatteryIcon:return v<=1;
     case S::Theme:return v<Appearance::ALL_THEMES;
-    case S::Compass:case S::Celebrate:case S::Sound:return v<3;
+    case S::Compass:case S::Celebrate:case S::Sound:case S::Splash:return v<3;
     case S::Mount:return MountOrientation::valid(v);
     case S::MinRpm:return MinRpm::valid(v);
     default:return Controls::editable(id); // applySetting checks the rest.
@@ -4615,6 +4758,7 @@ LOOP_HELPER static size_t options(unsigned id,uint8_t *out,size_t capacity) {
     case S::Rpm:case S::Flip:case S::Sensor:case S::Mount:case S::ShakeWake:case S::BatteryIcon:case S::Bluetooth:
       for(unsigned v=0;v<2;++v)at=putOption(out,at,capacity,id,v);break;
     case S::Compass:case S::Celebrate:case S::Sound:for(unsigned v=0;v<3;++v)at=putOption(out,at,capacity,id,v);break;
+    case S::Splash:for(unsigned v=0;v<(splashStore.stored()?3u:2u);++v)at=putOption(out,at,capacity,id,v);break;
     case S::MinRpm:for(unsigned v=MinRpm::MIN_STEPS;v<=MinRpm::MAX_STEPS;++v)at=putOption(out,at,capacity,id,v);break;
     case S::Theme:
       for(unsigned v=0;v<Appearance::ALL_THEMES;++v)if(themeLibrary.available(Appearance::Theme(v)))at=putOption(out,at,capacity,id,v);
@@ -4947,7 +5091,8 @@ void loop() {
   // Avoid electrical display changes through an ordinary measured burst.
   // Stress mode intentionally exercises the screen even during a burst.
   // A dark screen stays due for its frame, so a press shows the latest at once.
-  if(dirty && labDraw && (stress || s.phase!=AnalogTachometer::Phase::Launch) && !displayDark(now) && !darkDisplay.panelAsleep) {
+  tickSplash(now,s);
+  if(dirty && labDraw && !splashShow.shown() && (stress || s.phase!=AnalogTachometer::Phase::Launch) && !displayDark(now) && !darkDisplay.panelAsleep) {
     const uint32_t frameStart=millis();
     if(draw(s)){lastEffectFrame=frameStart;effectWasMoving=effectMoving;lastDraw=millis();dirty=false;}
   }

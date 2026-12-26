@@ -44,6 +44,7 @@ PREFIX = r'''
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include "splash_fake.h"
 #define LOOP_HELPER
 struct SerialFake {
   std::vector<std::string> lines;

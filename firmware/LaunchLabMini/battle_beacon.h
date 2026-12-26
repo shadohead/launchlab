@@ -22,11 +22,16 @@ static constexpr unsigned FINISHES=4;
 constexpr unsigned points(Finish f){return f==Finish::Spin?1:f==Finish::Xtreme?3:2;}
 constexpr const char *label(Finish f){return f==Finish::Spin?"Spin":f==Finish::Over?"Over":f==Finish::Burst?"Burst":"Xtreme";}
 constexpr const char *name(Outcome o){return o==Outcome::Won?"won":o==Outcome::Lost?"lost":o==Outcome::Void?"void":"none";}
-// A match is won by the first to this many points: 4 as Beyblade X is played,
-// 7 for a longer one (a final). A frame may carry any length up to MATCH_MAX,
-// so a later firmware can offer another without older sticks refusing it.
+// A match is won by the first to this many points: 4 as Beyblade X is played
+// unless the player chooses another number up to MATCH_MAX (1.1.0; 4 or 7
+// before). A frame has always been able to carry any of them, so an older
+// stick plays the match a newer one asks for.
 static constexpr uint8_t MATCH_SHORT=4,MATCH_LONG=7,MATCH_MAX=15;
 constexpr bool validMatch(unsigned to){return to>=1 && to<=MATCH_MAX;}
+// One point more, or one fewer, round the ends.
+constexpr uint8_t stepMatch(uint8_t to,bool fewer) {
+  return !validMatch(to)?MATCH_SHORT:fewer?uint8_t(to==1?MATCH_MAX:to-1):uint8_t(to==MATCH_MAX?1:to+1);
+}
 
 // A battle's result as one stick holds it. `rev` counts the changes: a button
 // press takes the next one, and a stick that hears a higher one adopts it, so

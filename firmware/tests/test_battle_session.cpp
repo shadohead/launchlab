@@ -215,6 +215,21 @@ int main() {
     // A length nobody offers is taken as first to 4.
     max.session.matchLength(0);assert(max.session.matchLength()==MATCH_SHORT);
   }
+  // Any length a player can choose plays out on both sticks: chosen on one of
+  // them if it is the longer, and on both to be shorter than the usual 4.
+  for(unsigned to=1;to<=MATCH_MAX;++to) {
+    Stick kai(KAI,1,"Kai"),max(MAX,2,"Max");World w{&kai,&max};
+    kai.session.matchLength(uint8_t(to));if(to<MATCH_SHORT)max.session.matchLength(uint8_t(to));
+    unsigned launch=0;
+    for(unsigned won=0;won<to;++won) {
+      w.launch(kai,6000,uint16_t(100+launch));w.launch(max,6000,uint16_t(200+launch));++launch;w.run(MATCHED);
+      const Rival &mine=*kai.book.find(MAX),&theirs=*max.book.find(KAI);
+      assert(mine.matchTo==to && theirs.matchTo==to && mine.matchMe==won && theirs.matchThem==won && !mine.matchWins);
+      w.press(kai,Button::A);w.press(kai,Button::A);w.run(1500);  // Won, Spin
+      assert(mine.matchWins==(won+1==to) && theirs.matchLosses==(won+1==to));
+      w.run(Session::DETECT_MS);
+    }
+  }
   // Three sticks pulled together: two pair up and the third stays out.
   {
     Stick a(KAI,1,"A"),b(MAX,2,"B"),c(ZOE,3,"C");World w{&a,&b,&c};

@@ -21,7 +21,7 @@ namespace Controls {
 enum class Page:uint8_t {Main,Menu,HistoryMenu,History,Battery,Settings,Edit,NewSession,Tournament,Wipe,WearCheck,Analysis,About,
   Bluetooth,ForgetPhones,EnableBluetooth,BeybladeX,Battles,Rival,Training,Drills,Targets};
 enum class Effect:uint8_t {None,Recap,BeginEdit,Preview,Apply,CancelEdit,Older,NewSession,Tournament,BeginWipe,ConfirmWipe,CancelWipe,ForgetPhones,ToggleBluetooth,
-  ToggleBattles,ToggleMatchLength,AnalysisStop,AnalysisReplay,HistoryView,TournamentHint};
+  ToggleBattles,LongerMatch,ShorterMatch,AnalysisStop,AnalysisReplay,HistoryView,TournamentHint};
 // The Menu, top to bottom (1.0.0): what a player opens most, then the other
 // ways to play and measure, then Back. Tournament and Analysis also open from
 // Main with a hold, so their rows can be further down. Device and Bluetooth
@@ -52,9 +52,10 @@ static constexpr MenuRow MENU_ROWS_0220[]={HISTORY_ROW,NEW_SESSION_ROW,TOURNAMEN
 // Bluetooth (0.20.9, experimental) keeps a value and an editor (the protocol's
 // id 14, HIL), but its row opens its own page, which asks before turning it
 // on. Min RPM (0.21.0, value 15) is the slowest launch recorded (min_rpm.h).
+// Splash screen (1.1.0, value 17) is what the unit shows as it starts.
 // ROWS is the list's length; SETTING_COUNT stands for Back.
-enum class Setting:uint8_t {Sleep,Rpm,Brightness,Flip,Sensor,Theme,BestEffect,Celebrate,Sound,Mount,ShakeWake,WipeAll,About,BatteryIcon,Bluetooth,MinRpm,Compass};
-static constexpr unsigned SETTING_COUNT=17,ROWS=17;
+enum class Setting:uint8_t {Sleep,Rpm,Brightness,Flip,Sensor,Theme,BestEffect,Celebrate,Sound,Mount,ShakeWake,WipeAll,About,BatteryIcon,Bluetooth,MinRpm,Compass,Splash};
+static constexpr unsigned SETTING_COUNT=18,ROWS=18;
 static constexpr bool BATTERY_ICON_DEFAULT=true;
 // History's views, which A steps through: the launches, then the two trends.
 static constexpr unsigned HISTORY_VIEWS=3;
@@ -86,13 +87,14 @@ constexpr bool editable(unsigned setting) {
 // The Settings list, in pages of PAGE_ROWS: the look and the sound, which are
 // changed most, then how the unit sleeps and measures, then the unit itself,
 // ending with Wipe all and Back (SETTING_COUNT, after the last). B goes down
-// the rows; hold A turns the page (1.0.0), so no row is far away.
+// the rows; hold A turns the page (1.0.0), so no row is far away. Back is
+// under the last page's settings.
 static constexpr unsigned PAGE_ROWS=6;
-static constexpr Setting ORDER[ROWS]={Setting::Brightness,Setting::Sound,Setting::Theme,Setting::Celebrate,Setting::BestEffect,Setting::Flip,
-  Setting::Sleep,Setting::ShakeWake,Setting::Compass,Setting::Mount,Setting::MinRpm,Setting::Rpm,
-  Setting::Sensor,Setting::BatteryIcon,Setting::Bluetooth,Setting::About,Setting::WipeAll};
-static constexpr unsigned SETTINGS_PAGES=(ROWS+PAGE_ROWS)/PAGE_ROWS;
-static_assert((ROWS+1)%PAGE_ROWS==0,"every Settings page is full, Back included");
+static constexpr Setting ORDER[ROWS]={Setting::Brightness,Setting::Sound,Setting::Theme,Setting::Celebrate,Setting::BestEffect,Setting::Splash,
+  Setting::Flip,Setting::Mount,Setting::Sleep,Setting::ShakeWake,Setting::Compass,Setting::MinRpm,
+  Setting::Rpm,Setting::Sensor,Setting::BatteryIcon,Setting::Bluetooth,Setting::About,Setting::WipeAll};
+static constexpr unsigned SETTINGS_PAGES=ROWS/PAGE_ROWS;
+static_assert(ROWS%PAGE_ROWS==0,"every Settings page is full");
 // A row's place in ORDER (Back, SETTING_COUNT, is last), and the row after it.
 constexpr unsigned position(unsigned setting) {
   for(unsigned i=0;i<ROWS;++i)if(unsigned(ORDER[i])==setting)return i;
@@ -100,8 +102,9 @@ constexpr unsigned position(unsigned setting) {
 }
 constexpr unsigned rowAt(unsigned position){return position<ROWS?unsigned(ORDER[position]):SETTING_COUNT;}
 constexpr unsigned nextRow(unsigned setting){return rowAt((position(setting)+1)%(ROWS+1));}
-// The first row of the page after `setting`'s, the first page after the last.
-constexpr unsigned nextPage(unsigned setting){return rowAt((position(setting)/PAGE_ROWS+1)%SETTINGS_PAGES*PAGE_ROWS);}
+// The page a row is on (Back is on the last), and the first row of the page after it.
+constexpr unsigned pageOf(unsigned setting){return setting==SETTING_COUNT?SETTINGS_PAGES-1:position(setting)/PAGE_ROWS;}
+constexpr unsigned nextPage(unsigned setting){return rowAt((pageOf(setting)+1)%SETTINGS_PAGES*PAGE_ROWS);}
 struct State {
   Page page=Page::Main;
   uint8_t menu=0,history=0,setting=uint8_t(ORDER[0]),draft=0;
@@ -124,6 +127,7 @@ struct State {
   // Valid custom theme slots (bit i: theme THEMES+i), kept current by the
   // sketch; Theme cycles through the built-ins and then these.
   uint8_t customThemes=0;
+  bool splashPicture=false;  // one is stored: Splash screen offers it
   // The effect set (effect_set.h), kept current by the sketch; Best effect
   // cycles through Random, these and Off.
   EffectSet::Mask offeredEffects=EffectSet::DEFAULT_MASK;
@@ -232,7 +236,7 @@ struct State {
           if(!bluetoothOn){askBluetooth();break;}
           return Effect::ToggleBattles;
         }
-        if(battleRow==BATTLE_MATCH_ROW)return Effect::ToggleMatchLength;
+        if(battleRow==BATTLE_MATCH_ROW)return Effect::LongerMatch;
         if(battleRow<BATTLE_RIVAL_ROW+rivals){rival=uint8_t(battleRow-BATTLE_RIVAL_ROW);page=Page::Rival;}
         else page=Page::Menu;
         break;
@@ -308,6 +312,7 @@ struct State {
     if(page==Page::Tournament){page=Page::Main;return Effect::Tournament;}
     if(page==Page::Main && !recap){page=Page::Tournament;return Effect::Tournament;}
     if(page==Page::Targets)turnTarget(true);
+    if(page==Page::Battles && battleRow==BATTLE_MATCH_ROW)return Effect::ShorterMatch;
     if(page==Page::Settings){setting=uint8_t(nextPage(setting));return Effect::None;}
     if(page==Page::Edit && editable(setting)){draft=previousValue(draft);return Effect::Preview;}
     return Effect::None;
@@ -326,6 +331,8 @@ struct State {
         return value;
       case Setting::BestEffect:return uint8_t(EffectSet::next(Appearance::Effect(value),offeredEffects));
       case Setting::Celebrate:case Setting::Compass:case Setting::Sound:return uint8_t((value+1)%3);
+      // Custom once the player has sent a picture.
+      case Setting::Splash:return uint8_t((value+1)%(splashPicture?3:2));
       case Setting::WipeAll:case Setting::About:break;
     }
     return value;
@@ -391,11 +398,12 @@ struct Gesture {
 // its unpublished Bey Compass builds): an eleven-row state's row is found by
 // what it was (MENU_ROWS_0220). Bluetooth and About are Settings rows, where
 // their pages wake; a state saved on the History list wakes on the launches,
-// and one saved on New session on its Menu row.
+// and one saved on New session on its Menu row. 1.1.0 adds Splash screen (17)
+// under a new magic (0x4e68): Back moves to 18.
 static constexpr uint32_t LEGACY_WAKE_MAGIC=0x4e560000,WAKE7_MAGIC=0x4e570000,
   WAKE8_MAGIC=0x4e580000,WAKE9_MAGIC=0x4e590000,WAKE10_MAGIC=0x4e5a0000,WAKE11_MAGIC=0x4e5b0000,
   WAKE12_MAGIC=0x4e5c0000,WAKE13_MAGIC=0x4e5d0000,WAKE14_MAGIC=0x4e5e0000,WAKE15_MAGIC=0x4e5f0000,WAKE18_MAGIC=0x4e620000,
-  WAKE19_MAGIC=0x4e630000,WAKE20_MAGIC=0x4e640000,WAKE21_MAGIC=0x4e650000,WAKE22_MAGIC=0x4e660000,WAKE_MAGIC=0x4e670000;
+  WAKE19_MAGIC=0x4e630000,WAKE20_MAGIC=0x4e640000,WAKE21_MAGIC=0x4e650000,WAKE22_MAGIC=0x4e660000,WAKE23_MAGIC=0x4e670000,WAKE_MAGIC=0x4e680000;
 inline uint32_t encodeWake(State state,uint8_t tournamentView) {
   if(state.page==Page::Analysis)state.page=Page::Main;
   if(state.page==Page::Edit || state.page==Page::Wipe)state.page=Page::Settings;
@@ -415,7 +423,7 @@ inline bool decodeWake(uint32_t value,State &out,uint8_t &tournamentView) {
   // WAKE22 and WAKE21 have the eleven-row Menu. WAKE21's Settings Back was
   // 16: that ID now opens Bey Compass, and it must still land on Back.
   const uint32_t magic16=value&0xffff0000;
-  const bool current=magic16==WAKE_MAGIC,elevenRows=magic16==WAKE22_MAGIC || magic16==WAKE21_MAGIC,tenRows=magic16==WAKE20_MAGIC,minRpmRows=magic16==WAKE19_MAGIC,
+  const bool splashless=magic16==WAKE23_MAGIC,current=magic16==WAKE_MAGIC || splashless,elevenRows=magic16==WAKE22_MAGIC || magic16==WAKE21_MAGIC,tenRows=magic16==WAKE20_MAGIC,minRpmRows=magic16==WAKE19_MAGIC,
     nineRows=minRpmRows || (value&0xffff8000)==WAKE18_MAGIC,fiveSettingBits=current || elevenRows || tenRows || minRpmRows;
   state.menu=((value>>4)&7)|(current || elevenRows || tenRows || nineRows?((value>>14)&1)<<3:0);
   // Each layout's Back row is the one after its last setting.
@@ -424,7 +432,7 @@ inline bool decodeWake(uint32_t value,State &out,uint8_t &tournamentView) {
   if(wideMagic==WAKE_MAGIC || wideMagic==WAKE20_MAGIC || wideMagic==WAKE19_MAGIC || wideMagic==WAKE18_MAGIC || wideMagic==WAKE15_MAGIC || wideMagic==WAKE14_MAGIC || wideMagic==WAKE13_MAGIC || wideMagic==WAKE12_MAGIC || wideMagic==WAKE11_MAGIC || wideMagic==WAKE10_MAGIC || wideMagic==WAKE9_MAGIC || wideMagic==WAKE8_MAGIC) {
     setting=((value>>9)&15)|(fiveSettingBits?((value>>15)&1)<<4:0);tournamentView=(value>>13)&1;
     back=wideMagic==WAKE8_MAGIC?8:wideMagic==WAKE9_MAGIC?9:wideMagic==WAKE10_MAGIC?10:wideMagic==WAKE11_MAGIC?11:
-      current || magic16==WAKE22_MAGIC?SETTING_COUNT:fiveSettingBits?16:wideMagic==WAKE18_MAGIC?15:wideMagic==WAKE15_MAGIC?14:12;  // 12: Back in 0.20.2-0.20.7 (WAKE12-WAKE14)
+      splashless || magic16==WAKE22_MAGIC?17:current?SETTING_COUNT:fiveSettingBits?16:wideMagic==WAKE18_MAGIC?15:wideMagic==WAKE15_MAGIC?14:12;  // 12: Back in 0.20.2-0.20.7 (WAKE12-WAKE14)
   }
   else {
     const auto magic=value&0xffffe000;

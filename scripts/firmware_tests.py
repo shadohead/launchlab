@@ -61,6 +61,7 @@ FINGERPRINT_PATHS = ['firmware', 'scripts/test-firmware.sh', 'scripts/firmware_t
                      'scripts/firmware_test_inputs.py',
                      'scripts/check-release-gate.py', 'scripts/firmware-channel.py', 'scripts/firmware_proof.py',
                      'scripts/sync_public_firmware.py', 'docs/FIRMWARE_HAND_TEST_CHECKLIST.md',
+                     'scripts/build_splash_logo.py', 'brand/launchlab-mark-mono.svg', 'brand/launchlab-wordmark-dark.svg',
                      '.github/workflows/firmware-host-suite.yml', '.github/workflows/firmware-device-build.yml']
 SUITE_TIMEOUT_S = 900
 TREE_CHANGED = 3  # exit status: the result does not belong to one tree
@@ -87,8 +88,8 @@ eva_effects slayer_effects ninja_effects nier_effects sorcery_effects
 aura_effects alchemy_effects phantom_effects armory_effects grimoire_effects ripsaw_effects corsair_effects reaper_effects
 fx_effects fx_sound fx_music music_stream fx_fuzz fx_share effect_store effect_store_compat training_compat loaded_compat loaded_effects fx_transfer
 shake_wake wear_check rpm_curve power_lab frame_rows celebration_pacing adc_clock mic_rpm mic_view mic_session
-dark_display ble_advertising ble_security ble_battle_pass ble_motion bluetooth_setting radio_calibration
-battle_beacon rival_book battle_session battle_table battle_ui training training_ui
+dark_display ble_advertising ble_security ble_battle_pass ble_motion bluetooth_setting radio_calibration ipc_stack
+battle_beacon rival_book battle_session battle_table battle_ui training training_ui splash
 spin_forecast previous_forecast spin_history spin_history_curves
 '''.split()
 
@@ -121,7 +122,7 @@ pm1_idle power_key_pipeline idle_power_pipeline sensor_idle_pipeline save_paths
 cpu_power_pipeline hil_isolation mic_isolation usb_flush hil_rig_upload usb_command_pipeline
 ui_render hil_themes hil_milestones hil_commands usb_config wear_pipeline usb_standby_pipeline keep_awake status_feeds
 codec_handover sleep_scale hil_since_boot main_layout listing_pipeline restore_pipeline backup_export hil_power_bounds hil_stalled_transfers
-analysis_pipeline analysis_lifecycle spin_history_pipeline analysis_worker analysis_result_persistence calibration_export analysis_release forecast_score training_pipeline ble_link page_overlays press_aim
+analysis_pipeline analysis_lifecycle spin_history_pipeline analysis_worker analysis_result_persistence calibration_export analysis_release forecast_score training_pipeline ble_link page_overlays press_aim splash_pipeline
 '''.split()
 
 # Python unit tests: the private-corpus runner's synthetic contracts (no

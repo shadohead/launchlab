@@ -40,7 +40,7 @@ TIMEOUT_S = 0.3
 STATUS_PERIOD_S = 0.05
 STATUS_BLOCK = ['STATUS v=0.20.10-sticks3-hil-pm', 'RPM_STATUS state=READY', 'CPU_PM requested=1 enabled=1', 'MOTION_CLIP ok=1']
 IMMEDIATE = b'pPCKR'
-LETTERS = IMMEDIATE + b'OSxgiaodhceQEqbnutyzvwjsLTMUFXmAYWV'
+LETTERS = IMMEDIATE + b'OSxgiaodhceQEqbnutyzvwjsLTMUFXmAYWVBD'
 
 
 class FakeM5:

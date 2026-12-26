@@ -460,6 +460,21 @@ def set_bluetooth(rig, on):
     return [l.text for l in d.since(start)]
 
 
+def ipc_stack_room(rig):
+    """The SDK starts Bluetooth on its own small task (ipc0), and an interrupt
+    inside that overflowed its 1 KB in 1 of 13 starts (1.1.0's first gate,
+    firmware/LaunchLabMini/ipc_stack.h). At its deepest the start and one
+    interrupt take about 1,000 bytes, and one more on top about 250: 768 must
+    stay free. With the SDK's 1 KB at most 260 did."""
+    d = rig.dev
+    start = d.mark()
+    d.hil('tasks', expect='HIL_TASKS', timeout=6)
+    free = {l.f.get('name'): int(number(l.f.get('stack_free'), -1)) for l in d.since(start, 'HIL_TASK ')
+            if l.f.get('name') in ('ipc0', 'ipc1')}
+    rig.check("starting Bluetooth left room on the SDK's IPC stacks", len(free) == 2 and min(free.values()) >= 768,
+              f'free bytes {free}')
+
+
 def bluetooth_storage(rig):
     """Bluetooth takes none of the stick's storage (radio_calibration.h).
 
@@ -486,6 +501,7 @@ def bluetooth_storage(rig):
             time.sleep(1)
         ble = on.get('BLE_STATUS', {})
         rig.check('On: the stack started and advertises', ble.get('started') == '1' and ble.get('init_failed') == '0' and ble.get('adv_active') == '1', str(ble))
+        ipc_stack_room(rig)
         cal = on.get('RADIO_CAL', {})
         rig.check('On: the radio asked for its NVS namespace and was refused', number(cal.get('refused'), 0) >= 1, str(cal))
         used_on = number(on.get('NVS_STATUS', {}).get('used_entries'), -2)
@@ -794,9 +810,9 @@ def battle(rig):
         began = launched.t - float(launched.f['pull_began_ms_ago']) / 1000
         again = Rival(d, 6300, began + 0.2, tag=RIG_TAG + 1)
         again.prev_tag, again.prev_claim = RIG_TAG, claim(VOID, SPIN, 3)
-        # The rival's player has chosen first to 7 since. The first battle turns
+        # The rival's player has chosen first to 5 since. The first battle turns
         # out void, so this one starts a match: the longer of the two lengths.
-        again.match_to = 7
+        again.match_to = 5
         stick, tag = mine[0][1]['id'], mine[0][1]['tag']
 
         def named_again():
@@ -813,14 +829,14 @@ def battle(rig):
         matched = d.wait('BATTLE_MATCHED', 2, since=mark)
         rig.check('the second battle is on', named and matched is not None and matched.f.get('launches_together') == '2',
                   matched.text if matched else 'no BATTLE_MATCHED')
-        rig.check('a new match, first to 7 as the rival asked, while this stick still tells its own first to 4',
-                  matched is not None and matched.f.get('match_to') == '7' and matched.f.get('match') == '0-0' and
+        rig.check('a new match, first to 5 as the rival asked, while this stick still tells its own first to 4',
+                  matched is not None and matched.f.get('match_to') == '5' and matched.f.get('match') == '0-0' and
                   all(f['match_to'] == 4 for _, f in told(d, mark)), matched.text if matched else '')
         seen = rivals_reply(rig)
         rig.check('and the missed result of the first is in the record: void, nothing counted',
                   seen is not None and seen[1:4] == (0, 0, 0) and seen[4][0]['losses'] == 0 and seen[4][0]['points_against'] == 0 and
                   seen[4][0]['match_them'] == 0 and seen[4][0]['together'] == 2 and seen[4][0]['faster'] == 1 and seen[4][0]['last'] == 0 and
-                  seen[4][0]['match_to'] == 7, str(seen))
+                  seen[4][0]['match_to'] == 5, str(seen))
 
         # ---- Hold B puts the card away; the rival's result still arrives.
         card_up(rig, mark)
@@ -882,6 +898,51 @@ def battle(rig):
     said = [l.text for l in d.since(mark, 'BATTLE_') if l.text.startswith(('BATTLE_LAUNCH', 'BATTLE_RADIO ', 'BATTLE_TELL', 'BATTLE_MATCHED'))]
     rig.check('without a radio a pull tells nothing', not said, str(said))
     scenarios.drain_history(rig)
+    match_points(rig)
+
+
+def match_points(rig):
+    """The match length on this stick (Menu, Battles, Match): A is a point more,
+    hold A a point fewer, 1 after 15; saved, and there after a reboot."""
+    import scenarios
+    d = rig.dev
+
+    def open_row():
+        d.hil('home')
+        for letter in ['h'] * (1 + BATTLES_MENU_ROW) + ['a', 'h']:  # Main, down the Menu, into Battles, to Match
+            scenarios.key(rig, letter)
+
+    def step(letter):
+        mark = d.mark()
+        d.write(letter + '\n')
+        line = d.wait('BATTLES_SETTING', 2, since=mark)
+        return int(line.f['match_to']) if line else None
+
+    def chosen():
+        return int(battle_status(d).get('match_to', 0))
+
+    before = chosen()
+    open_row()
+    rig.screenshot('battles_match')
+    up = [step('a') for _ in range(15)]
+    want = [(before + i) % 15 + 1 for i in range(15)]
+    rig.check('A on Match: one point more each time, 1 after 15', up == want, f'{before}: {up}')
+    five = [step('o') for _ in range((before - 5) % 15)]
+    rig.check('hold A: one point fewer, down to first to 5', chosen() == 5 and (not five or five[-1] == 5), str(five))
+    rig.screenshot('battles_match_5')
+    time.sleep(1.5)
+    rig.check('saved', d.status().get('SETTINGS_SAVE_STATUS', {}).get('pending') == '0x000')
+    scenarios.reboot(rig)
+    rig.check('first to 5 after a reboot', chosen() == 5, str(battle_status(d)))
+    open_row()
+    while chosen() != before and step('a') is not None:
+        pass
+    rig.check('and back to what it was', chosen() == before, str(chosen()))
+    d.hil('home')
+    time.sleep(1.5)
+
+
+BATTLES_MENU_ROW = 4  # controls.h MenuRow
 
 
 def battle_air_soak(rig, minutes=10):
@@ -964,6 +1025,7 @@ def battle_air(rig):
                 break
             time.sleep(1)
         rig.check('Bluetooth is on and the stick advertises as itself', ble.get('started') == '1' and ble.get('adv_active') == '1', str(ble))
+        ipc_stack_room(rig)
         d.hil('battleclear', expect='HIL_OK battleclear')
         before = d.status()
         failures = before.get('BATTLE_RADIO_STATUS', {}).get('failures')

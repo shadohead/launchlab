@@ -78,6 +78,10 @@ cp -R LaunchLabMini/src build-source/LaunchLabMini/
 # linker flag go together in every build; the HIL image adds its own wraps.
 radio_cal_define=-DLAUNCHLAB_RADIO_CAL_WRAP=1
 radio_cal_link=-Wl,--wrap=nvs_open
+# The SDK's IPC tasks get 2 KB of stack, not 1 (LaunchLabMini/ipc_stack.h): starting
+# Bluetooth overflowed it. Again a define and a linker flag that go together.
+ipc_stack_define=-DLAUNCHLAB_IPC_STACK_WRAP=1
+ipc_stack_link=-Wl,--wrap=xTaskCreatePinnedToCore
 
 # build <dir> <extra C++ flags> [extra linker flags]
 build() {
@@ -89,15 +93,15 @@ build() {
   "$CLI" compile --config-file "$CACHE/launchlab-config.yaml" \
     --fqbn 'esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PartitionScheme=default_8MB,PSRAM=opi' \
     --build-property "tools.esp32-arduino-libs.path=$LAUNCHLAB_PM_SDK" \
-    --build-property "compiler.cpp.extra_flags=-DVQF_SINGLE_PRECISION -fstack-usage -mtext-section-literals -DLAUNCHLAB_MOTION_ADC_GATE=1 -DLAUNCHLAB_CPU_PM=1 $radio_cal_define${extra:+ $extra}" \
-    --build-property "compiler.c.elf.extra_flags=$radio_cal_link${link:+ $link}" \
+    --build-property "compiler.cpp.extra_flags=-DVQF_SINGLE_PRECISION -fstack-usage -mtext-section-literals -DLAUNCHLAB_MOTION_ADC_GATE=1 -DLAUNCHLAB_CPU_PM=1 $radio_cal_define $ipc_stack_define${extra:+ $extra}" \
+    --build-property "compiler.c.elf.extra_flags=$radio_cal_link $ipc_stack_link${link:+ $link}" \
     --build-path "$PWD/$dir" build-source/LaunchLabMini
   # loop() runs on an 8 KB task; 0.11.0 overflowed it. -fstack-usage does not change code.
   python3 tools/check_stack_usage.py "$PWD/$dir"
   # Static internal RAM taken before boot: too much leaves the ADC's DMA without memory.
   python3 tools/check_static_ram.py "$PWD/$dir"
   # A wrapped function must start at its first instruction (LaunchLabMini/src/link_wraps/link_wraps.cpp).
-  python3 tools/check_link_wraps.py "$PWD/$dir" "$radio_cal_link${link:+ $link}"
+  python3 tools/check_link_wraps.py "$PWD/$dir" "$radio_cal_link $ipc_stack_link${link:+ $link}"
   [[ $(python3 ../scripts/firmware_tests.py --fingerprint) == "$tree" ]] || {
     echo "The source changed during the build; build again." >&2
     exit 1
