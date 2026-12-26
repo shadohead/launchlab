@@ -55,7 +55,8 @@ class Unit:
 
     def next_page(self):
         rows = self.order + [COUNT]
-        return rows[(rows.index(self.setting) // PAGE_ROWS + 1) * PAGE_ROWS % len(rows)]
+        pages = len(self.order) // PAGE_ROWS  # Back is on the last
+        return rows[(min(rows.index(self.setting) // PAGE_ROWS, pages - 1) + 1) % pages * PAGE_ROWS]
 
     def write(self, text):
         letter = text.strip()

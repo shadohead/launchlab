@@ -105,6 +105,7 @@ static void sendStatus(bool,int){told.push_back(button);}
 static struct {bool shown=false;bool open()const{return shown;}void holdB(){}}spinBrowser;
 static struct {uint32_t number=0;}latestMotion;
 static PressAim pressAim;
+#include "splash_fake.h"
 static uint32_t screenOnTop();static uint32_t screenOnTop(bool pairing,uint32_t number);
 static struct {bool warned()const{return false;}}emptyBattery;
 static struct {void invalidate(){}}analysisCache;
@@ -400,14 +401,28 @@ static void recordingStarts() {
   }
 }
 
+// ---- The splash screen at boot: a press puts it away and does nothing else.
+static void overTheSplash() {
+  for(char key:{'a','b'})for(unsigned ms:{40u,1200u,2500u}) {  // a tap, a hold, and one that outlasts it
+    reset();splashShow.start(clockMs);press(key);
+    check(!splashShow.shown(),"a press puts the splash away at once");
+    run(ms);release(key);run(300);
+    check(controls.page==Page::Main && !effects && !tournamentMode,"and nothing on the page behind it");
+    tap(key);run(300);check(key=='a'?launchFeedback.shown() || effects || controls.page!=Page::Main:controls.page==Page::Menu,"the next press is the page's");
+  }
+  // Down since before it came up (a boot with a finger on the button), and none at all.
+  reset();press('b');splashShow.start(clockMs);run(200);check(splashShow.shown(),"a button already down leaves it up");release('b');
+  reset();splashShow.start(clockMs);run(SplashShow::SHOW_MS-50);check(splashShow.shown(),"it stays its time");run(100);check(!splashShow.shown(),"and goes by itself");
+}
+
 int main() {
   M5.BtnA.setHoldThresh(1000);M5.BtnB.setHoldThresh(1000);
   FakeHeap::psram=true;clockMs=1000;BleLink::initTask(nullptr);assert(BleLink::started);
   leavingTheBluetoothPage();lateReject();unseenRequest('a');unseenRequest('b');
   cardUnderAFinger();resultWhilePicking();coveredResult();
-  promptOverWipe();ownerGone();ordinaryPresses();unseenPicker();passButton();coveredPassButton();screensThatGiveWay();wearCheckEnds();recordingStarts();
+  promptOverWipe();ownerGone();ordinaryPresses();unseenPicker();passButton();coveredPassButton();screensThatGiveWay();wearCheckEnds();recordingStarts();overTheSplash();
   if(failures){std::cerr<<failures<<" failed\n";return 1;}
-  std::cout<<"PASS: a press answers the screen it went down on, once that could be read, and no other; no number covers Wipe all; a result's time starts on screen\n";
+  std::cout<<"PASS: a press answers the screen it went down on, once that could be read, and no other; no number covers Wipe all; a result's time starts on screen; a press on the splash only puts it away\n";
 }
 '''
 

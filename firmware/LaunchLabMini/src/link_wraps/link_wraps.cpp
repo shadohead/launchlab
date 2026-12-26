@@ -20,10 +20,20 @@
 // build whose wrapper does not start at its first instruction, and
 // tests/test_link_wraps.py holds the sources to this rule.
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP_PLATFORM)
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <nvs.h>
 #include "../../link_wraps.h"
 
 extern "C" {
+#if LAUNCHLAB_IPC_STACK_WRAP
+// The SDK's IPC tasks get the stack Bluetooth's start needs (ipc_stack.h).
+BaseType_t __real_xTaskCreatePinnedToCore(TaskFunction_t code,const char *name,uint32_t stack,void *argument,UBaseType_t priority,TaskHandle_t *task,BaseType_t core);
+BaseType_t __wrap_xTaskCreatePinnedToCore(TaskFunction_t code,const char *name,uint32_t stack,void *argument,UBaseType_t priority,TaskHandle_t *task,BaseType_t core) {
+  return __real_xTaskCreatePinnedToCore(code,name,LinkWraps::taskStackBytes(name,stack),argument,priority,task,core);
+}
+#endif
+
 #if LAUNCHLAB_RADIO_CAL_WRAP
 // The radio's calibration data stays out of NVS (radio_calibration.h).
 esp_err_t __real_nvs_open(const char *name,nvs_open_mode_t mode,nvs_handle_t *out);

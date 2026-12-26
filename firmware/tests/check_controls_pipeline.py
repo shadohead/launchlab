@@ -49,6 +49,8 @@ static uint32_t clockMs=10000;static int64_t esp_timer_get_time(){return int64_t
 #include "battery_icon_setting.h"
 #include "compass_setting.h"
 static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;
+#include "splash_setting.h"
+#include "splash_fake.h"
 #include "min_rpm_setting.h"
 #include "display_orientation.h"
 #include "sensor_profile_setting.h"
@@ -208,7 +210,7 @@ prefix+=function('readDeviceFlash')+'\n'
 tests=r'''
 static void reset(){
   controls={};appearance={};appearanceStore={};bestEffect={};tournamentMode=historyPage=dirty=diagnostics=demo=motionDemo=motionPending=settingsSaveError=restorePreview=displayFlipped=false;shakeToWake=ShakeWakeSetting::DEFAULT_ON;
-  compassMode=BeyCompass::Mode::Right;
+  compassMode=BeyCompass::Mode::Right;splashMode=Splash::Mode::Off;splashStore={};splashShows=0;
   batteryIcon=BatteryIconSetting::DEFAULT_ON;bluetoothOn=BluetoothSetting::DEFAULT_ON;bluetoothAtBoot=false;minRpmSteps=MinRpm::DEFAULT_STEPS;
   battlesOn=BattlesSetting::DEFAULT_ON;battleMatchTo=Battle::MATCH_SHORT;matchCheers=0;rivals={};battle={};battle.begin(0x11110001);BattleRadio::reset();
   gestureA={};gestureB={};wipeConfirmation={};wipeFailed=wipeBlocked=false;
@@ -297,6 +299,14 @@ static void bootDefaults() {
     freshStore();assert(prefs.putUChar(CompassSetting::KEY,value)==1);
     const auto before=Preferences::data;boot();
     assert(uint8_t(compassMode)==(value<3?value:0) && Preferences::data==before && !prefs.writes);
+  }
+  // Splash screen (1.1.0): Off with no saved choice, and with one this firmware does not know, which is kept.
+  freshStore();splashMode=Splash::Mode::LaunchLab;boot();assert(splashMode==Splash::Mode::Off && Preferences::data.empty() && !prefs.writes);
+  for(unsigned value:{0u,1u,2u,3u,255u}) {
+    freshStore();assert(prefs.putUChar(SplashSetting::KEY,value)==1);
+    const auto before=Preferences::data;boot();
+    assert(uint8_t(splashMode)==(value<3?value:0) && Preferences::data==before && !prefs.writes);
+    assert((Serial.last=="SPLASH_SETTING_NOTICE invalid_saved_value_retained_using_off")==(value>2));
   }
   freshStore();batteryIcon=false;boot();assert(batteryIcon && Preferences::data.empty() && !prefs.writes);
   freshStore();assert(prefs.putUChar(BatteryIconSetting::KEY,0)==1);{const auto before=Preferences::data;batteryIcon=true;boot();
@@ -477,15 +487,19 @@ static void battles() {
   retry(0);assert(!settingsSave.pending() && stored(BattlesSetting::KEY)==0);
   pass();assert(!battle.active() && !controls.battlesOn);  // and it ends the battle that was open
   buttonA();retry(1000);assert(battlesOn && stored(BattlesSetting::KEY)==1);
-  // The next row is the match length: A switches between first to 4 and 7,
-  // saved in the same byte, and the next launch tells it.
+  // The next row is the match length: A is a point more and hold A one fewer,
+  // round the ends; it is saved, and the next launch tells it.
   buttonB();assert(controls.battleRow==1);
-  buttonA();assert(battleMatchTo==Battle::MATCH_LONG && settingsSave.pending()==SettingsSave::Battles && controls.page==Page::Battles);
-  retry(2000);assert(!settingsSave.pending() && stored(BattlesSetting::KEY)==3);
-  pass();assert(battle.matchLength()==Battle::MATCH_LONG);
-  // What boot reads back.
-  {bool on=false;uint8_t to=0;assert(BattlesSetting::load(prefs,on,to) && on && to==Battle::MATCH_LONG);}
-  buttonA();retry(3000);assert(battleMatchTo==Battle::MATCH_SHORT && stored(BattlesSetting::KEY)==1);
+  uint32_t at=2000;
+  auto reads=[&]{bool on=false;uint8_t to=0;assert(BattlesSetting::load(prefs,on,to) && on);return unsigned(to);};
+  auto becomes=[&](unsigned to) {
+    assert(battleMatchTo==to && settingsSave.pending()==SettingsSave::Battles && controls.page==Page::Battles && controls.battleRow==1);
+    retry(at+=1000);assert(!settingsSave.pending() && stored(BattlesSetting::KEY)==(to==7?3:1) && reads()==to);
+    pass();assert(battle.matchLength()==to);
+  };
+  for(unsigned to=5;to<=Battle::MATCH_MAX;++to){buttonA();becomes(to);}
+  buttonA();becomes(1);holdA();becomes(Battle::MATCH_MAX);
+  for(unsigned to=Battle::MATCH_MAX-1;to>=4;--to){holdA();becomes(to);}
   // A value this firmware did not write is kept and reads as On, first to 4.
   directWrites=true;prefs.putUChar(BattlesSetting::KEY,7);directWrites=false;
   {bool on=false;uint8_t to=0;assert(!BattlesSetting::load(prefs,on,to) && on && to==Battle::MATCH_SHORT && stored(BattlesSetting::KEY)==7);}
@@ -577,7 +591,7 @@ int main(){
   // the draft back and previews it.
   reset();buttonB();for(unsigned i=0;i<Controls::SETTINGS_ROW;++i)buttonB();buttonA();
   assert(controls.page==Page::Settings && historyView==PracticeUI::View::Settings && controls.setting==unsigned(Controls::Setting::Brightness));
-  holdA();assert(controls.page==Page::Settings && controls.setting==unsigned(Controls::Setting::Sleep) && !prefs.writes && !tournamentMode);
+  holdA();assert(controls.page==Page::Settings && controls.setting==unsigned(Controls::Setting::Flip) && !prefs.writes && !tournamentMode);
   holdA();holdA();buttonA();holdA();assert(controls.page==Page::Edit && controls.draft==BRIGHT-10 && M5.Display.brightness==light(BRIGHT-10) && brightnessPercent==BRIGHT);
   holdB();assert(controls.page==Page::Settings && M5.Display.brightness==light(BRIGHT) && !prefs.writes);
   // The Device page is redrawn as the battery is read; leaving it is not.
@@ -742,6 +756,23 @@ int main(){
     assert(uint8_t(compassMode)==value && !settingsSave.pending() && !settingsSaveError);
     assert(prefs.getUChar(CompassSetting::KEY,0xff)==value);
   }
+  // Splash screen: Off and LaunchLab, and Custom once a picture is stored. Saving it shows it.
+  reset();edit(unsigned(Controls::Setting::Splash));assert(controls.draft==0);
+  buttonB();assert(controls.draft==1 && splashMode==Splash::Mode::Off && !splashShows);
+  holdB();assert(controls.page==Page::Settings && !prefs.writes && !splashShows);
+  edit(unsigned(Controls::Setting::Splash));buttonB();buttonA();
+  assert(controls.page==Page::Settings && splashMode==Splash::Mode::LaunchLab && !settingsSave.pending() && !settingsSaveError && splashShows==1);
+  assert(prefs.getUChar(SplashSetting::KEY,0xff)==1);
+  edit(unsigned(Controls::Setting::Splash));buttonB();assert(controls.draft==0);holdB();
+  // Custom without a picture is refused and stays in the editor (a phone can ask for it).
+  edit(unsigned(Controls::Setting::Splash));controls.draft=2;buttonA();
+  assert(controls.page==Page::Edit && settingsSaveError && splashMode==Splash::Mode::LaunchLab && splashShows==1);holdB();
+  splashStore.has=controls.splashPicture=true;
+  edit(unsigned(Controls::Setting::Splash));buttonB();assert(controls.draft==2);buttonA();
+  assert(controls.page==Page::Settings && splashMode==Splash::Mode::Custom && prefs.getUChar(SplashSetting::KEY,0xff)==2 && splashShows==2);
+  {const auto bytes=Preferences::data;edit(unsigned(Controls::Setting::Splash));assert(controls.draft==2);buttonA();
+   assert(Preferences::data==bytes && splashShows==3);}  // saved as it was: shown again, nothing written
+  splashStore={};splashMode=Splash::Mode::Off;
   // Min RPM: B steps 500 rpm and wraps from 10,000 to 1,000; drafts change
   // nothing, hold B cancels, Apply takes it at once and saves it inside a
   // checkpoint, and Apply of the same value writes nothing.

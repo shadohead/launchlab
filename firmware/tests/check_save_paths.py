@@ -82,6 +82,8 @@ static bool calibrationNeedsSave(){return !calibrationWritable;}
 #include "shake_wake_setting.h"
 #include "battery_icon_setting.h"
 #include "compass_setting.h"
+#include "splash_setting.h"
+#include "splash_fake.h"
 static BeyCompass::Mode compassMode=BeyCompass::Mode::Right;
 #include "min_rpm_setting.h"
 #include "display_orientation.h"
@@ -224,7 +226,7 @@ static void boot() {
   assert(acquisition.initAdc());ownerPump=pump;acquisition.setRequestHook(quietImuForFlash);
   dropReplies=dropCommands=false;imuAcquisition={};controls={};settingsSave={};
   motionPending=settingsSaveError=restorePreview=displayFlipped=dirty=extPower=saveError=wipeCheckpointHeld=orphanSeen=false;shakeToWake=ShakeWakeSetting::DEFAULT_ON;
-  compassMode=BeyCompass::Mode::Right;
+  compassMode=BeyCompass::Mode::Right;splashMode=Splash::Mode::Off;splashStore={};
   batteryIcon=BatteryIconSetting::DEFAULT_ON;bluetoothOn=BluetoothSetting::DEFAULT_ON;battlesOn=BattlesSetting::DEFAULT_ON;battleMatchTo=Battle::MATCH_SHORT;minRpmSteps=MinRpm::DEFAULT_STEPS;
   rivals={};loggedRivals=0;trainingProgress={};savedTraining={};
   brightnessPercent=Brightness::DEFAULT_PERCENT;orphanSince=lastSaveTry=saveCount=saveErrors=maxSaveUs=lastAcceptedAt=historyPendingSince=0;
@@ -281,6 +283,19 @@ static void compassSave() {
   passes(1000);assert(!settingsSave.pending() && stored(CompassSetting::KEY)==1 && running());
   apply(unsigned(Controls::Setting::Compass),2);passes(1000);
   assert(!settingsSave.pending() && stored(CompassSetting::KEY)==2 && running());
+}
+// Splash screen (1.1.0): one byte, never held back by the NVS reserve.
+static void splashSave() {
+  constexpr unsigned ROW=unsigned(Controls::Setting::Splash);
+  boot();freeEntries=0;apply(ROW,1);
+  assert(splashMode==Splash::Mode::LaunchLab && SettingsSave::item(ROW)==SettingsSave::Splash);
+  passes(1000);assert(!settingsSave.pending() && stored(SplashSetting::KEY)==1 && running());
+  apply(ROW,2);assert(settingsSaveError && splashMode==Splash::Mode::LaunchLab && !settingsSave.pending());  // no picture
+  splashStore.has=true;apply(ROW,2);passes(1000);
+  assert(!settingsSave.pending() && stored(SplashSetting::KEY)==2 && running());
+  apply(ROW,0);passes(1000);assert(splashMode==Splash::Mode::Off && stored(SplashSetting::KEY)==0);
+  freeEntries=158;
+  std::cout<<"PASS: Splash screen applies at once and saves its own key in the next checkpoint, never held back by the NVS reserve; Custom needs a picture\n";
 }
 static void batteryIconSave() {
   using S=Controls::Setting;
@@ -919,10 +934,35 @@ static void battleRecordSaves() {
   boot();battlesOn=false;settingsSave.mark(SettingsSave::Battles);
   passes(1000);assert(!settingsSave.pending() && stored(BattlesSetting::KEY)==0 && running());
   {bool on=true;uint8_t to=0;assert(BattlesSetting::load(prefs,on,to) && !on && to==Battle::MATCH_SHORT);}
-  // The match length shares the byte, saved the same way.
+  // The match length is saved with it: first to 7 in the same byte.
   battleMatchTo=Battle::MATCH_LONG;settingsSave.mark(SettingsSave::Battles);
   passes(1000);assert(!settingsSave.pending() && stored(BattlesSetting::KEY)==BattlesSetting::LONG_MATCH && running());
   {bool on=true;uint8_t to=0;assert(BattlesSetting::load(prefs,on,to) && !on && to==Battle::MATCH_LONG);}
+  assert(!prefs.isKey(BattlesSetting::MATCH_KEY));
+  // Any other length has a byte of its own, which counts while the first one
+  // does not say 7. 1.0.1 and before read the first byte alone.
+  auto length=[&]{bool on=true;uint8_t to=0;assert(BattlesSetting::load(prefs,on,to) && !on);return unsigned(to);};
+  auto oldReads=[&]{return stored(BattlesSetting::KEY)&BattlesSetting::LONG_MATCH?7u:4u;};
+  for(unsigned to:{5,7,15,7,4,7,1}) {
+    battleMatchTo=uint8_t(to);settingsSave.mark(SettingsSave::Battles);
+    passes(1000);assert(!settingsSave.pending() && length()==to && oldReads()==(to==7?7u:4u) && running());
+  }
+  // Every write that fails is tried again, and power lost at one leaves the old length or the new.
+  directWrites=true;
+  for(unsigned from=1;from<=Battle::MATCH_MAX;++from)for(unsigned to=1;to<=Battle::MATCH_MAX;++to)for(const char *lost:{BattlesSetting::MATCH_KEY,BattlesSetting::KEY}) {
+    assert(BattlesSetting::save(prefs,false,uint8_t(from)) && length()==from);
+    Preferences::failWriteKey=std::string("launchlab-mini")+lost;
+    const bool whole=BattlesSetting::save(prefs,false,uint8_t(to));Preferences::failWriteKey.clear();
+    assert(whole?length()==to:length()==from || length()==to);
+    assert(BattlesSetting::save(prefs,false,uint8_t(to)) && length()==to);
+  }
+  // A 7 chosen on the older release is a 7 here, and its 4 leaves the length as it was here.
+  assert(BattlesSetting::save(prefs,false,5));
+  prefs.putUChar(BattlesSetting::KEY,BattlesSetting::LONG_MATCH);assert(length()==7);
+  prefs.putUChar(BattlesSetting::KEY,0);assert(length()==5);
+  // A length from a later release than this one reads as first to 4.
+  for(unsigned odd:{0u,16u,200u}){prefs.putUChar(BattlesSetting::MATCH_KEY,uint8_t(odd));assert(length()==4);}
+  directWrites=false;
   // Training's record (the power base, each drill's best) is saved the same
   // way: in a checkpoint, read back whole, and a newer set replaces it.
   boot();trainingProgress={};assert(!prefs.isKey(TrainingSetting::KEY));
@@ -1535,7 +1575,7 @@ static void sensorFaultHistory() {
 main = r'''
 int main() {
   trainingSetupSaves();
-  freshEdgeAtApply();imuVeto();shakeWakeSave();compassSave();batteryIconSave();minRpmSave();applyDuringPull();lostReplies();usbDeviceSettings();shutdownFlush();startMarkSaves();logoRequests();themeRequests();milestoneRequests();milestoneImport();effectSetRequests();nvsReserve();historyLogSaves();bestBesideRefusedHistory();battleRecordSaves();historyLogNvsRefused();historyLogNvsErased();historyLogNvsLost();historyNvsUnread();historyDisownRefused();historyLogUnread();nvsLookupsFail();lastPullNvsUnread();storeDoesNotOpen();wipeConfirmedLate();powerLogAtBoot();bestsLogUnread();historyLogAnswersLate();trainingUnread();sensorFaultHistory();
+  freshEdgeAtApply();imuVeto();shakeWakeSave();compassSave();splashSave();batteryIconSave();minRpmSave();applyDuringPull();lostReplies();usbDeviceSettings();shutdownFlush();startMarkSaves();logoRequests();themeRequests();milestoneRequests();milestoneImport();effectSetRequests();nvsReserve();historyLogSaves();bestBesideRefusedHistory();battleRecordSaves();historyLogNvsRefused();historyLogNvsErased();historyLogNvsLost();historyNvsUnread();historyDisownRefused();historyLogUnread();nvsLookupsFail();lastPullNvsUnread();storeDoesNotOpen();wipeConfirmedLate();powerLogAtBoot();bestsLogUnread();historyLogAnswersLate();trainingUnread();sensorFaultHistory();
 }
 '''
 

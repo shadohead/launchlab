@@ -9,12 +9,13 @@
 #include "theme_library.h"
 #include "mount_orientation.h"
 #include "wipe_confirmation.h"
+#include "splash_image.h"
 
 namespace ControlsUI {
 static constexpr const char *MENU[]={"Training","History","New session","Settings","Battles","Tournament","Analysis","String wear check","Back"};
 static_assert(sizeof(MENU)/sizeof(MENU[0])==Controls::MENU_COUNT,"one label per menu row");
 // By Controls::Setting value; the list shows them in Controls::ORDER.
-static constexpr const char *SETTINGS[]={"Sleep after","RPM method","Brightness","Flip display","Sensor profile","Theme","Best effect","Celebrate","Sound","Mounting","Shake to wake","Wipe all","Device","Battery icon","Bluetooth","Min RPM","Bey Compass","Back"};
+static constexpr const char *SETTINGS[]={"Sleep after","RPM method","Brightness","Flip display","Sensor profile","Theme","Best effect","Celebrate","Sound","Mounting","Shake to wake","Wipe all","Device","Battery icon","Bluetooth","Min RPM","Bey Compass","Splash screen","Back"};
 static_assert(sizeof(SETTINGS)/sizeof(SETTINGS[0])==Controls::SETTING_COUNT+1,"one label per setting, then Back");
 // Set by the UI owner before rendering: the visible theme's colors, the
 // names the Theme row shows (custom themes; the built-in names otherwise),
@@ -69,6 +70,7 @@ inline void value(char *out,unsigned length,unsigned setting,unsigned value) {
     case Controls::Setting::BatteryIcon:snprintf(out,length,"%s",value?"On":"Off");break;
     case Controls::Setting::Compass:snprintf(out,length,"%s",value==0?"Right spin":value==1?"Left spin":"Off");break;
     case Controls::Setting::MinRpm:MinRpm::label(out,length,uint8_t(value));break;
+    case Controls::Setting::Splash:snprintf(out,length,"%s",Splash::label(Splash::Mode(value)));break;
   }
 }
 // What holding a button does, on the line above the footer, where a tap has
@@ -79,13 +81,15 @@ inline void holdHint(lgfx::LGFXBase &g,const char *label) {
 }
 inline void settings(lgfx::LGFXBase &g,const Controls::State &state,const uint8_t *values) {
   heading(g,"Settings");char text[24];
-  const unsigned first=Controls::position(state.setting)/Controls::PAGE_ROWS*Controls::PAGE_ROWS;
-  for(unsigned p=0;p<Controls::PAGE_ROWS;++p) {
+  // Six settings to a page, and Back under the last page's.
+  const unsigned page=Controls::pageOf(state.setting),first=page*Controls::PAGE_ROWS;
+  const unsigned rows=Controls::PAGE_ROWS+(page+1==Controls::SETTINGS_PAGES);
+  for(unsigned p=0;p<rows;++p) {
     const unsigned i=Controls::rowAt(first+p);
-    const int y=33+int(p)*31;
-    if(i==state.setting)g.drawRoundRect(4,y-3,g.width()-8,30,4,colors.accent);
+    const int y=32+int(p)*28;const bool back=i==Controls::SETTING_COUNT;
+    if(i==state.setting)g.drawRoundRect(4,y-3,g.width()-8,back?21:29,4,colors.accent);
     g.setTextColor(i==state.setting?colors.accent:colors.text,colors.background);
-    if(i==Controls::SETTING_COUNT){g.drawString(SETTINGS[i],g.width()/2,y+4,2);continue;}
+    if(back){g.drawString(SETTINGS[i],g.width()/2,y-2,2);continue;}
     g.drawString(SETTINGS[i],g.width()/2,y-2,2);
     value(text,sizeof(text),i,values[i]);g.drawString(text,g.width()/2,y+15,1);
   }
@@ -119,13 +123,16 @@ inline void editor(lgfx::LGFXBase &g,const Controls::State &state,bool failed,bo
     }
     case Controls::Setting::Compass:snprintf(note,sizeof(note),"%s",state.draft==2?"Level only":"Your Bey's spin");break;
     case Controls::Setting::MinRpm:snprintf(note,sizeof(note),"Slower is not saved");break;
+    case Controls::Setting::Splash:if(state.draft)snprintf(note,sizeof(note),"Shown as it starts");break;
     default:if(changedMetric)snprintf(note,sizeof(note),"Starts a new session");break;
   }
   g.setTextColor(colors.text,colors.background);
   if(*note)g.drawString(note,cx,146,1);
-  if(state.setting==unsigned(Controls::Setting::BestEffect)) {
-    // 0.21.1: where more effects come from, below the previewed effect's card.
-    g.drawString("More effects at",cx,146,1);
+  // Where more effects come from (0.21.1), below the previewed effect's card,
+  // and a splash screen of the player's own.
+  const bool splash=state.setting==unsigned(Controls::Setting::Splash);
+  if(state.setting==unsigned(Controls::Setting::BestEffect) || (splash && !state.draft)) {
+    g.drawString(splash?"Make your own at":"More effects at",cx,146,1);
     g.setTextColor(colors.muted,colors.background);
     g.drawString("launchlab.beywatch.gg",cx,160,1);
   }

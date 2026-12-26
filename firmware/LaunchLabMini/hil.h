@@ -970,6 +970,19 @@ LOOP_HELPER static void hilCommand(char *line) {
     controls.page=Controls::Page::Main;syncNavigation();
     Hil::replyLine("HIL_OK home");return;
   }
+  if(!strcmp(cmd,"panel")) {
+    // What the panel itself holds, in the form of `v`, which exports the frame
+    // buffer: the splash screen is drawn past it. The page waits meanwhile.
+    const int width=M5.Display.width(),height=M5.Display.height();uint16_t row[240];
+    if(width>240){Hil::replyLine("HIL_ERR panel");return;}
+    Serial.printf("SNAP %d %d %d\n",width,height,width*height*2);
+    for(int y=0;y<height;++y) {
+      M5.Display.readRect(0,y,width,1,reinterpret_cast<lgfx::rgb565_t *>(row));
+      for(int x=0;x<width;++x)row[x]=uint16_t(row[x]>>8|row[x]<<8);
+      Serial.write(reinterpret_cast<const uint8_t *>(row),size_t(width)*2);
+    }
+    return;
+  }
   Hil::reply("HIL_ERR unknown %s\n",cmd);
 }
 

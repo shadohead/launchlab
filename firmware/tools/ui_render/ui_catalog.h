@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include "controls_ui.h"
+#include "splash_screen.h"
 #include "practice_ui.h"
 #include "motion_ui.h"
 #include "screens_ui.h"
@@ -45,6 +46,7 @@ inline constexpr Screen SCREENS[]={
   {"bluetooth-beyblade-x","Bluetooth, Beyblade X page"},{"bluetooth-beyblade-x-held","Bluetooth, Beyblade X, pass button held"},
   {"theme-editor","Theme editor"},{"effect-editor","Best effect editor"},{"celebrate-editor","Celebrate editor"},
   {"battery-icon-editor","Battery icon editor, Off"},{"min-rpm-editor","Min RPM editor, 10000"},
+  {"splash-editor","Splash screen editor"},{"splash-editor-off","Splash screen editor, Off"},{"splash-editor-picture","Splash screen editor, My picture"},{"splash","Splash screen, LaunchLab"},{"splash-picture","Splash screen, a picture"},
   {"history","Launches"},{"history-older","Launches, an older session"},{"pull-trend","Launch trend"},{"session-trend","Session trend"},{"history-empty","History, empty"},
   {"battery","Device"},{"battery-low","Device, battery low"},{"hold","Hold to enter tournament"},
   {"wipe","Wipe all"},{"wear-check","Wear check"},{"wear-check-retry","Wear check, retry level"},
@@ -71,6 +73,16 @@ inline const PracticeHistory &demoHistory() {
     made=true;
   }
   return h;
+}
+// A picture with every palette entry, an edge on each side and nothing symmetric
+// about it: a turned, mirrored or shifted one shows.
+inline Splash::Image demoPicture() {
+  static uint8_t bytes[Splash::MAX_IMAGE_BYTES];
+  constexpr unsigned N=Splash::MAX_COLORS;
+  for(unsigned i=0;i<N;++i){const uint16_t color=uint16_t((i*31/(N-1))<<11|(63-i*63/(N-1))<<5|(i*7%32));bytes[2*i]=uint8_t(color);bytes[2*i+1]=uint8_t(color>>8);}
+  for(unsigned y=0;y<Splash::HEIGHT;++y)for(unsigned x=0;x<Splash::WIDTH;++x)
+    bytes[2*N+y*Splash::WIDTH+x]=!x || !y || x+1==Splash::WIDTH || y+1==Splash::HEIGHT?uint8_t(N-1):x<40 && y<40?0:uint8_t((x+y*2)*N/(Splash::WIDTH+2*Splash::HEIGHT));
+  return Splash::Image::of(bytes,sizeof(bytes),N);
 }
 inline const LaunchMotion::Trace &demoTrace() {
   static LaunchMotion::Trace t;static bool made=false;
@@ -142,14 +154,15 @@ inline constexpr Screen BATTLE_SCREENS[]={
   {"menu-battles","Menu, Battles"},{"battle-versus","Battle, open"},{"battle-versus-slower","Battle, the slower launch"},
   {"battle-versus-wide","Battle, long name and five digits"},{"battle-versus-skip","Battle, hold B to skip"},
   {"battle-versus-start","Battle, a match starts"},{"battle-versus-match-point","Battle, match point"},{"battle-versus-long","Battle, first to 7"},
+  {"battle-versus-five","Battle, first to 5"},{"battle-versus-fifteen","Battle, first to 15"},
   {"battle-pick-won","Battle, won by"},{"battle-pick-lost","Battle, lost by"},{"battle-pick-none","Battle, take a result back"},
   {"battle-result-win","Battle result, win"},{"battle-result-loss","Battle result, loss being told"},
   {"battle-result-match","Battle result, match won"},{"battle-result-match-lost","Battle result, match lost"},
   {"battle-result-void","Battle result, both claimed"},{"battle-result-later","Battle result, rival out of reach"},
   {"battle-result-match-point","Battle result, now match point"},{"battle-result-long","Battle result, first to 7"},
-  {"battle-result-long-match","Battle result, first to 7 won"},
+  {"battle-result-long-match","Battle result, first to 7 won"},{"battle-result-fifteen","Battle result, first to 15"},
   {"battles","Battles"},{"battles-off","Battles, off"},{"battles-bluetooth","Battles, Bluetooth off"},{"battles-rival","Battles, a rival row"},
-  {"battles-match","Battles, match length"},{"battles-match-long","Battles, first to 7"},
+  {"battles-match","Battles, match length"},{"battles-match-long","Battles, first to 5"},
   {"battles-more","Battles, second page"},{"battles-back","Battles, Back"},{"rival","Rival"},{"rival-new","Rival, no result yet"},
 };
 constexpr unsigned BATTLE_COUNT=sizeof(BATTLE_SCREENS)/sizeof(BATTLE_SCREENS[0]);
@@ -182,7 +195,7 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
     if(is("battles-more"))for(uint32_t i=0;i<5;++i){battle(0x70000000u+i,6000,5900,Outcome::Won,Finish::Spin);}
     const unsigned row=is("battles-rival")?BattleUI::FIRST_RIVAL_ROW:prefix("battles-match")?BattleUI::MATCH_ROW:is("battles-more")?8:
       is("battles-back")?book.count()+BattleUI::FIRST_RIVAL_ROW:0;
-    BattleUI::battles(g,book,row,!is("battles-bluetooth"),!is("battles-off"),is("battles-match-long")?Battle::MATCH_LONG:Battle::MATCH_SHORT);
+    BattleUI::battles(g,book,row,!is("battles-bluetooth"),!is("battles-off"),is("battles-match-long")?5:Battle::MATCH_SHORT);
     ControlsUI::cornerBattery(g,detail::corner());return;
   }
   if(is("rival")){BattleUI::rival(g,*book.find(KAI));return;}
@@ -191,6 +204,12 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
   const uint32_t ZED=0x2e0d4004;
   for(auto o:{Outcome::Won,Outcome::Lost,Outcome::Won}){begin(ZED,6100,6000,Battle::MATCH_LONG);book.claim(ZED,o,Finish::Over);}
   book.rename(ZED,"Zed");
+  // Ada: first to 5, 3 - 1. Noa: first to 15, 9 - 6, too long for dots on the battle card.
+  const uint32_t ADA=0x3f1a5005,NOA=0x4e2b6006;
+  for(auto o:{Outcome::Won,Outcome::Lost,Outcome::Won}){begin(ADA,6100,6000,5);book.claim(ADA,o,o==Outcome::Lost?Finish::Spin:book.find(ADA)->matchMe?Finish::Spin:Finish::Over);}
+  book.rename(ADA,"Ada");
+  for(unsigned i=0;i<5;++i){begin(NOA,6100,6000,Battle::MATCH_MAX);book.claim(NOA,i&1?Outcome::Lost:Outcome::Won,Finish::Xtreme);}
+  book.rename(NOA,"Noa");
   // The battle on screen: against Kai, 2 - 1 into the match.
   if(is("battle-versus-match-point"))battle(KAI,6100,6000,Outcome::Won,Finish::Spin);
   if(is("battle-versus-start"))battle(KAI,6100,6000,Outcome::Won,Finish::Spin),battle(KAI,6100,6000,Outcome::Won,Finish::Spin);
@@ -198,6 +217,8 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
   uint32_t rival=KAI;
   if(is("battle-versus-wide")){begin(LONG,12480,11250);rival=LONG;}
   if(prefix("battle-versus-long") || prefix("battle-result-long")){begin(ZED,6380,6215,Battle::MATCH_LONG);rival=ZED;}
+  if(is("battle-versus-five")){begin(ADA,6380,6215,5);rival=ADA;}
+  if(is("battle-versus-fifteen") || is("battle-result-fifteen")){begin(NOA,6380,6215,Battle::MATCH_MAX);rival=NOA;}
   if(prefix("battle-versus")) {
     BattleUI::versus(g,c,"Ready",ScreensUI::Tone::Ready,*book.find(rival));
     ScreensUI::level(g,c,WIDTH/2,StickS3Level::forDisplay({StickS3Level::State::Valid,1.4f,.2f,-.35f},flip));
@@ -218,6 +239,7 @@ inline void battleScreen(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bo
   else if(is("battle-result-match-point"))book.claim(KAI,Outcome::Won,Finish::Spin);
   else if(is("battle-result-long"))book.claim(ZED,Outcome::Lost,Finish::Burst);
   else if(is("battle-result-long-match"))book.claim(ZED,Outcome::Won,Finish::Xtreme);
+  else if(is("battle-result-fifteen"))book.claim(NOA,Outcome::Won,Finish::Over);
   BattleUI::result(g,c,*book.find(rival),told);
 }
 // Training's pages, reached through the navigation the device uses: the Menu
@@ -529,7 +551,7 @@ inline void draw(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip)
     Controls::State state;
     // A new unit's settings: every value is its default.
     const uint8_t values[]={InactivityTimer::DEFAULT_MINUTES,uint8_t(RpmEstimator::DEFAULT_MODE),Brightness::DEFAULT_PERCENT,uint8_t(flip),0,uint8_t(look.theme),uint8_t(Appearance::Effect::Random),uint8_t(Milestones::DEFAULT_MODE),0,0,uint8_t(InactivityTimer::SHAKE_WAKE_DEFAULT),
-      0,0,uint8_t(Controls::BATTERY_ICON_DEFAULT),0,MinRpm::DEFAULT_STEPS,0};  // Wipe all and About have no value; Bluetooth is Off
+      0,0,uint8_t(Controls::BATTERY_ICON_DEFAULT),0,MinRpm::DEFAULT_STEPS,0,uint8_t(Splash::Mode::Off)};  // Wipe all and About have no value; Bluetooth is Off
     static_assert(sizeof(values)==Controls::SETTING_COUNT,"a default for every setting");
     static const Milestones::Config defaults;ControlsUI::milestones=&defaults;
     ControlsUI::runtime="0.20.8-sticks3-songs-pm";  // fixed, so a release number never moves a pinned frame
@@ -553,6 +575,12 @@ inline void draw(lgfx::LGFX_Sprite &g,unsigned index,const Look &look,bool flip)
     }
     else if(is("theme-editor")){state.page=Page::Edit;state.setting=5;state.draft=uint8_t(look.theme);ControlsUI::editor(g,state,false,false);}
     else if(is("battery-icon-editor")){state.page=Page::Edit;state.setting=unsigned(Controls::Setting::BatteryIcon);state.draft=0;ControlsUI::editor(g,state,false,false);}
+    else if(prefix("splash-editor")) {
+      state.page=Page::Edit;state.setting=unsigned(Controls::Setting::Splash);state.draft=uint8_t(is("splash-editor")?Splash::Mode::LaunchLab:is("splash-editor-picture")?Splash::Mode::Custom:Splash::Mode::Off);
+      ControlsUI::editor(g,state,false,false);
+    }
+    else if(is("splash"))SplashUI::logo(g,c);
+    else if(is("splash-picture"))SplashUI::picture(g,detail::demoPicture());
     // Its widest value.
     else if(is("min-rpm-editor")){state.page=Page::Edit;state.setting=unsigned(Controls::Setting::MinRpm);state.draft=MinRpm::MAX_STEPS;ControlsUI::editor(g,state,false,false);}
     else if(is("effect-editor")) {

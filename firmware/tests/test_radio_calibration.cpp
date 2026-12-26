@@ -68,13 +68,13 @@ int main() {
     const std::string pub=file("scripts/build-firmware.sh");
     assert(!file("firmware/SYNC.json").empty() && !pub.empty());
     assert(has(pub,"radio_cal_define=-DLAUNCHLAB_RADIO_CAL_WRAP=1") && has(pub,"radio_cal_link=-Wl,--wrap=nvs_open"));
-    assert(has(pub,"compiler.c.elf.extra_flags=$radio_cal_link${link:+ $link}"));
-    assert(has(pub,"$radio_cal_define${extra:+ $extra}\""));
+    assert(has(pub,"compiler.c.elf.extra_flags=$radio_cal_link $ipc_stack_link${link:+ $link}"));
+    assert(has(pub,"$radio_cal_define $ipc_stack_define${extra:+ $extra}\""));
     assert(pub.find("compiler.c.elf.extra_flags")==pub.rfind("compiler.c.elf.extra_flags"));
   } else {
     assert(has(base,"radio_cal_define=-DLAUNCHLAB_RADIO_CAL_WRAP=1") && has(base,"radio_cal_link=-Wl,--wrap=nvs_open"));
-    assert(has(base,"compiler.c.elf.extra_flags=$radio_cal_link${LAUNCHLAB_EXTRA_LINK_FLAGS:+ $LAUNCHLAB_EXTRA_LINK_FLAGS}"));
-    assert(has(base,"$radio_cal_define\""));
+    assert(has(base,"compiler.c.elf.extra_flags=$radio_cal_link $ipc_stack_link${LAUNCHLAB_EXTRA_LINK_FLAGS:+ $LAUNCHLAB_EXTRA_LINK_FLAGS}"));
+    assert(has(base,"$radio_cal_define $ipc_stack_define\""));
     // build-m5-pm.sh replaces the C++ flags, so it names the define itself.
     assert(has(pm,"-DLAUNCHLAB_RADIO_CAL_WRAP=1") && !has(pm,"compiler.c.elf.extra_flags"));
     for(const char *path:{"firmware/build-m5-hil.sh","firmware/build-m5-lab.sh","firmware/build-m5-release.sh"}) {

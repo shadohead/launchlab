@@ -114,6 +114,8 @@ int main() {
     odd=f;odd.peer=0;odd.peerTag=0;assert(invalid(odd));      // a result with no opponent
     odd=f;odd.prevTag=0;assert(invalid(odd));                 // an earlier result with no earlier battle
     // Any match length up to MATCH_MAX is taken, so a later firmware may offer another.
+    for(unsigned to=1;to<=MATCH_MAX;++to){assert(stepMatch(stepMatch(uint8_t(to),false),true)==to && stepMatch(stepMatch(uint8_t(to),true),false)==to);}
+    assert(stepMatch(MATCH_SHORT,false)==5 && stepMatch(MATCH_MAX,false)==1 && stepMatch(1,true)==MATCH_MAX && stepMatch(0,false)==MATCH_SHORT && stepMatch(99,true)==MATCH_SHORT);
     for(unsigned to=0;to<=255;++to){odd=f;odd.matchTo=uint8_t(to);assert(invalid(odd)==!(to>=1 && to<=MATCH_MAX));}
     // A launch with no opponent yet and no earlier battle.
     LaunchFrame alone;alone.id=7;alone.tag=9;alone.rpm=5000;

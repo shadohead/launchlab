@@ -64,18 +64,18 @@ int main() {
   assert(s.tapA()==Effect::ConfirmWipe && s.holdA()==Effect::None);
   assert(s.tapB()==Effect::CancelWipe && s.holdB()==Effect::CancelWipe);
   s.page=Page::Settings; // The sketch consumes CancelWipe before navigating.
-  // Settings (1.0.0): three full pages by use. B walks every row once; hold A
+  // Settings (1.0.0): three full pages by use, Back under the last one's rows. B walks every row once; hold A
   // turns the page, to its first row, from any row of the page before.
   {
     static_assert(SETTINGS_PAGES==3 && PAGE_ROWS==6);
-    const Setting firsts[]={Setting::Brightness,Setting::Sleep,Setting::Sensor};
+    const Setting firsts[]={Setting::Brightness,Setting::Flip,Setting::Rpm};
     unsigned row=unsigned(ORDER[0]),seen=0,mask=0;
     do{assert(position(row)==seen);mask|=1u<<row;row=nextRow(row);++seen;}while(row!=unsigned(ORDER[0]) && seen<40);
     assert(seen==ROWS+1 && mask==(1u<<(SETTING_COUNT+1))-1);
     State p;p.page=Page::Settings;
     for(unsigned at=0;at<=ROWS;++at) {
       p.setting=uint8_t(rowAt(at));
-      assert(p.holdA()==Effect::None && p.page==Page::Settings && p.setting==unsigned(firsts[(at/PAGE_ROWS+1)%3]));
+      assert(p.holdA()==Effect::None && p.page==Page::Settings && p.setting==unsigned(firsts[(std::min(at/PAGE_ROWS,2u)+1)%3]));  // Back is on the last page
     }
     assert(position(SETTING_COUNT)==ROWS && nextRow(SETTING_COUNT)==unsigned(Setting::Brightness));
     assert(position(unsigned(Setting::WipeAll))==ROWS-1);
@@ -132,6 +132,13 @@ int main() {
   s.holdA();assert(s.draft==Appearance::THEMES+2);s.holdA();assert(s.draft==Appearance::THEMES);s.holdA();assert(s.draft==Appearance::THEMES-1);
   s.draft=Appearance::THEMES+1;s.holdA();assert(s.draft==Appearance::THEMES+1);
   s.customThemes=0;
+  // Splash screen: Off and LaunchLab, and Custom once a picture is stored.
+  static_assert(unsigned(Setting::Splash)==17);  // the protocol's id
+  s.setting=unsigned(Setting::Splash);s.draft=0;
+  s.tapB();assert(s.draft==1);s.tapB();assert(s.draft==0);s.holdA();assert(s.draft==1);
+  s.splashPicture=true;s.tapB();assert(s.draft==2);s.tapB();assert(s.draft==0);s.holdA();assert(s.draft==2);
+  // The picture went while its choice was open: B leads back to what there is.
+  s.splashPicture=false;s.tapB();assert(s.draft<2);
   // Hold/release must never execute both actions, including a synthetic
   // library release click and a new short press immediately afterwards.
   {
@@ -211,7 +218,7 @@ int main() {
     assert(decodeWake(WAKE19_MAGIC|uint32_t(Page::Settings)|(15u<<9),out,view) && out.setting==unsigned(Setting::MinRpm));
     assert(decodeWake(WAKE19_MAGIC|uint32_t(Page::Settings)|0x8000u,out,view) && out.setting==SETTING_COUNT);
     assert(!decodeWake(WAKE19_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view));
-    static_assert(WAKE18_MAGIC==0x4e620000 && WAKE19_MAGIC==0x4e630000 && WAKE20_MAGIC==0x4e640000 && WAKE21_MAGIC==0x4e650000 && WAKE22_MAGIC==0x4e660000 && WAKE_MAGIC==0x4e670000);
+    static_assert(WAKE18_MAGIC==0x4e620000 && WAKE19_MAGIC==0x4e630000 && WAKE20_MAGIC==0x4e640000 && WAKE21_MAGIC==0x4e650000 && WAKE22_MAGIC==0x4e660000 && WAKE23_MAGIC==0x4e670000 && WAKE_MAGIC==0x4e680000);
   }
   // 0.21.0 (WAKE20): ten rows, with Battles and before Training. A saved row
   // wakes on the same thing. Its settings are today's.
@@ -243,7 +250,11 @@ int main() {
     assert(decodeWake(magic|8u|(1u<<13),out,view) && out.page==Page::Tournament && view==1);
   }
   // Today's own rows are saved as they are.
-  for(unsigned row=0;row<8;++row)assert(decodeWake(WAKE_MAGIC|uint32_t(Page::Menu)|(row<<4),out,view) && out.menu==row);
+  for(uint32_t magic:{WAKE23_MAGIC,WAKE_MAGIC}) {
+    for(unsigned row=0;row<8;++row)assert(decodeWake(magic|uint32_t(Page::Menu)|(row<<4),out,view) && out.menu==row);
+    assert(decodeWake(magic|0x4000u|uint32_t(Page::Menu),out,view) && out.menu==BACK_ROW);
+    assert(decodeWake(magic|uint32_t(Page::Tournament)|(1u<<13),out,view) && out.page==Page::Tournament && view==1);
+  }
   // 0.20.7 (WAKE14): Settings Back at 12, where About is now: it still opens Back.
   assert(decodeWake(WAKE14_MAGIC|uint32_t(Page::Settings)|(12u<<9)|(1u<<13),out,view) && out.setting==SETTING_COUNT && view==1);
   assert(decodeWake(WAKE14_MAGIC|uint32_t(Page::Settings)|(11u<<9),out,view) && out.setting==unsigned(Setting::WipeAll));
@@ -270,7 +281,13 @@ int main() {
     assert(decodeWake(WAKE21_MAGIC|0x8000u|uint32_t(Page::Settings),out,view) && out.setting==SETTING_COUNT);
     assert(!decodeWake(WAKE21_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view));
     assert(decodeWake(WAKE_MAGIC|0x8000u|uint32_t(Page::Settings),out,view) && out.setting==unsigned(Setting::Compass));
-    assert(!decodeWake(WAKE_MAGIC|0x8000u|(2u<<9)|uint32_t(Page::Settings),out,view));
+    // 1.0.0 and 1.0.1 (WAKE23): Back at 17, where Splash screen is now. It still opens Back.
+    assert(decodeWake(WAKE23_MAGIC|0x8000u|uint32_t(Page::Settings),out,view) && out.setting==unsigned(Setting::Compass));
+    assert(decodeWake(WAKE23_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view) && out.setting==SETTING_COUNT);
+    assert(!decodeWake(WAKE23_MAGIC|0x8000u|(2u<<9)|uint32_t(Page::Settings),out,view));
+    assert(decodeWake(WAKE_MAGIC|0x8000u|(1u<<9)|uint32_t(Page::Settings),out,view) && out.setting==unsigned(Setting::Splash));
+    assert(decodeWake(WAKE_MAGIC|0x8000u|(2u<<9)|uint32_t(Page::Settings),out,view) && out.setting==SETTING_COUNT);
+    assert(!decodeWake(WAKE_MAGIC|0x8000u|(3u<<9)|uint32_t(Page::Settings),out,view));
   }
   // Nine menu rows: Back, row 8, takes bit 14.
   {
@@ -348,11 +365,14 @@ int main() {
     p.bluetoothOn=true;
     assert(p.tapA()==Effect::ToggleBattles && p.page==Page::Battles);
     assert(decodeWake(encodeWake(p,0),out,saved) && out.page==Page::Menu && out.menu==BATTLES_ROW);
-    // The match length, with Bluetooth on or off: a setting of its own.
+    // The match length, with Bluetooth on or off: a setting of its own. A is a
+    // point more, hold A one fewer, and hold A does nothing on the other rows.
+    assert(p.holdA()==Effect::None && p.battleRow==0);
     assert(p.tapB()==Effect::None && p.battleRow==State::BATTLE_MATCH_ROW);
-    assert(p.tapA()==Effect::ToggleMatchLength && p.page==Page::Battles && p.battleRow==State::BATTLE_MATCH_ROW);
-    p.bluetoothOn=false;assert(p.tapA()==Effect::ToggleMatchLength && p.page==Page::Battles);p.bluetoothOn=true;
-    assert(p.tapB()==Effect::None && p.battleRow==2 && p.tapA()==Effect::None && p.page==Page::Menu);  // Back
+    assert(p.tapA()==Effect::LongerMatch && p.page==Page::Battles && p.battleRow==State::BATTLE_MATCH_ROW);
+    assert(p.holdA()==Effect::ShorterMatch && p.page==Page::Battles && p.battleRow==State::BATTLE_MATCH_ROW);
+    p.bluetoothOn=false;assert(p.tapA()==Effect::LongerMatch && p.holdA()==Effect::ShorterMatch && p.page==Page::Battles);p.bluetoothOn=true;
+    assert(p.tapB()==Effect::None && p.battleRow==2 && p.holdA()==Effect::None && p.tapA()==Effect::None && p.page==Page::Menu);  // Back
     // Three rivals: rows 2 to 4 open them, row 5 is Back, and B comes round again.
     p.page=Page::Battles;p.battleRow=State::BATTLE_MATCH_ROW;p.rivals=3;assert(p.battleRows()==6);
     for(unsigned row=2;row<=4;++row) {

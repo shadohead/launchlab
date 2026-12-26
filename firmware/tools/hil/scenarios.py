@@ -15,6 +15,7 @@ import fx_client
 import milestones
 import ble_scenarios
 import signals
+import splash
 import themes
 from hil_device import DeviceError, Line, number
 from rig import GRAVITY
@@ -3289,6 +3290,117 @@ def cut_boot(rig, start):
     return boot
 
 
+def wait_history_saved(rig, seconds=25):
+    """True once no pull waits for its save (it comes 10 s after the last pull)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if rig.dev.status().get('HISTORY_PENDING', {}).get('unsaved_pulls') == '0':
+            return True
+        time.sleep(1)
+    return False
+
+
+def splash_screen(rig):
+    """The splash screen (docs/FIRMWARE_SPLASH.md): a picture sent as the
+    website sends it is stored, chosen, saved and shown, and shown again by the
+    next boot; the logo and Off are chosen the same way; a pull takes the panel
+    from it at once and is measured; a power cut anywhere in a save leaves a
+    whole picture or none; and it adds next to nothing to a boot.
+
+    Removes the picture the unit has: the backup does not hold it."""
+    settle(rig)
+    d = rig.dev
+
+    def shown():
+        return ui_state(rig).get('splash') == '1'
+
+    def boot(label, expected):
+        """Restarts; the SPLASH_BOOT line, and the ms from it to this boot's HIL_BOOT."""
+        start = d.mark()
+        reboot(rig)
+        lines = [l for l in d.since(start) if l.text.startswith('SPLASH_BOOT')]
+        if rig.boot_lines_lost or not lines:
+            rig.check(f'{label}: the boot said what it showed', False, 'its lines were lost', severity='info')
+            return None
+        f = lines[0].f
+        rig.check(f'{label}: the boot shows it', all(f.get(k) == v for k, v in expected.items()), lines[0].text)
+        return f
+
+    reply = splash.clear(d)
+    f = splash.state(d)
+    rig.check('cleared: no picture', reply.text.startswith('SPLASH_OK') and f.get('picture') == 'none' and f.get('mode') != 'custom', f'{reply.text} {f}')
+    reply = splash.select(d, splash.CUSTOM)
+    rig.check('Custom without a picture: no_picture', reply.f.get('reason') == 'no_picture', reply.text)
+    splash.select(d, splash.OFF)
+    time.sleep(1.5)
+    off = boot('Off', {'mode': 'off', 'shown': '0'})
+    # The logo: up at once, gone by itself.
+    reply = splash.select(d, splash.LAUNCHLAB)
+    rig.check('the logo shows as it is chosen', reply.text.startswith('SPLASH_OK') and shown(), reply.text)
+    time.sleep(1.8)
+    rig.check('and goes by itself', not shown())
+    rig.check('the choice is saved', d.status().get('SETTINGS_SAVE_STATUS', {}).get('pending') == '0x000')
+    logo = boot('LaunchLab', {'mode': 'launchlab', 'picture': '0', 'shown': '1'})
+    # A picture of the largest size, sent as the website sends it.
+    first, second = splash.picture(168, 1), splash.picture(60, 2)
+    began = time.monotonic()
+    reply = splash.put(d, first)
+    rig.note(f'a picture of {len(first)} bytes sent and stored in {time.monotonic() - began:.1f} s')
+    rig.check('picture stored, chosen and shown', reply.text.startswith('SPLASH_OK') and reply.f.get('mode') == 'custom' and shown(), reply.text)
+    f = splash.state(d)
+    rig.check('B says so', f.get('picture') == 'stored' and f.get('colors') == '168' and f.get('crc') == reply.f.get('crc'), str(f))
+    # Every pixel is the one sent.
+    splash.select(d, splash.CUSTOM)
+    up, snap = shown(), d.snapshot(panel=True)
+    rig.check('the panel holds the picture, pixel for pixel', up and snap is not None and snap.data == splash.pixels(first),
+              'no snapshot' if snap is None else f'{snap.width} x {snap.height}, splash up: {up}')
+    time.sleep(1.8)
+    custom = boot('Custom', {'mode': 'custom', 'picture': '1', 'shown': '1'})
+    reply = splash.put(d, first)
+    rig.check('the same picture again: nothing written', reply.f.get('unchanged') == '1', reply.text)
+    for label, b in (('Off', off), ('LaunchLab', logo), ('Custom', custom)):
+        if b:
+            rig.note(f'{label}: splash {int(b["us"]) / 1000:.1f} ms of the boot, {b["at_ms"]} ms after it began')
+            rig.check(f'{label}: adds under 150 ms to the boot', int(b['us']) < 150000, b['us'])
+    # A pull while it is up: the panel is its own, the result is the pull's.
+    for mode in (splash.LAUNCHLAB, splash.CUSTOM):
+        optical, motion = signals.standard_pull(9000), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=61)
+        signals.program_optical(d, optical)
+        signals.program_imu(d, motion, 0)
+        time.sleep(0.3)
+        splash.select(d, mode)
+        rig.check('up as the pull comes', shown())
+        r = rig.pull(optical, motion, program=False)
+        rig.check_pull(r, tolerance=0.03)
+        rig.check('gone with the pull', not shown())
+        settle(rig)
+    # The cut counts every byte written to the partition: the pulls are saved first.
+    rig.check('the pulls are saved', wait_history_saved(rig))
+    # The power cut anywhere in a save: the old picture is gone, never half a new one.
+    for point, cut in (('first sector', 40), ('middle', len(second) // 2), ('header', len(second) + 6)):
+        splash.put(d, first)
+        d.hil(f'fxcut {cut}')
+        start = d.mark()
+        try:
+            splash.put(d, second, timeout=5)
+        except Exception:
+            pass  # the unit restarts mid-request
+        cut_boot(rig, start)
+        f = splash.state(d)
+        rig.check(f'power cut in the {point}: no picture, and the logo in its place', f.get('picture') == 'none' and f.get('mode') == 'launchlab', str(f))
+    reply = splash.put(d, second)
+    f = splash.state(d)
+    rig.check('and the next save works', reply.text.startswith('SPLASH_OK') and f.get('colors') == '60' and f.get('picture') == 'stored', f'{reply.text} {f}')
+    # As the unit was new: no picture, Off.
+    splash.clear(d)
+    splash.select(d, splash.OFF)
+    time.sleep(1.5)
+    boot('removed', {'mode': 'off', 'picture': '0', 'shown': '0'})
+    settle(rig)
+    r = rig.pull(signals.standard_pull(8000), signals.launch_motion(tilt_rate_dps=300, pull_g=4, seed=62))
+    rig.check_pull(r, tolerance=0.03)
+
+
 def backup_effect_section(text):
     data = base64.b64decode(''.join(line.split()[1] for line in text.splitlines() if line.startswith('BACKUP_DATA ')), validate=True)
     if len(data) != int.from_bytes(data[8:12], 'little') or fx_client.fnv1a(data[:-4]) != int.from_bytes(data[-4:], 'little'):
@@ -3741,9 +3853,15 @@ def task_run_us(rig):
     return {l.f.get('name'): int(number(l.f.get('run_us'), 0)) for l in d.since(start, 'HIL_TASK ')}
 
 
+# The music task's share over one play varies by up to 0.3 points from play to play on one image, around
+# 20.7% (14 plays on two images, 2026-12-25), and one play in 1.1.0's gate read 21.03%, over the limit, on an
+# image whose average was the one before's. So the first worst song is judged on the average of three.
+WORST_SONG_PLAYS = 3
+
+
 def worst_song(rig, kind, floor, until_save=False, short_frames=False):
     """fx_client.worst_song_source(), a 6 s song at the render budget,
-    previewed to its end, back to back: once, or with `until_save` until a
+    previewed to its end, back to back: WORST_SONG_PLAYS times, or with `until_save` until a
     history save (the pull just before leaves one pending, 10-60 s later)
     lands inside a play, 90 s at most. A save waits while a celebration is
     shown, so for that the song comes after 1 s of frames (`short_frames`). Every play streams every block with no
@@ -3763,7 +3881,7 @@ def worst_song(rig, kind, floor, until_save=False, short_frames=False):
     d.hil('idle0 reset', expect='HIL_IDLE0')
     t0 = time.monotonic()
     samples, plays, saves, inside, busy = [], [], [], False, []
-    while not plays or (until_save and not inside and time.monotonic() - t0 < 90):
+    while len(plays) < (1 if until_save else WORST_SONG_PLAYS) or (until_save and not inside and time.monotonic() - t0 < 90):
         before = d.status().get('MUSIC_STATUS', {})
         start = d.mark()
         d.write(f"E{reply.f['id']}\n")
@@ -3806,7 +3924,7 @@ def worst_song(rig, kind, floor, until_save=False, short_frames=False):
     # The model refitted in 0.21 reads the device within a few percent (2.2% rms over 31
     # songs; repeated runs differ by up to 0.5 points): the budget plus a point of noise.
     rig.check('worst song: the music task within the 20% budget plus noise while it plays (at most 21%)', 0 <= share <= 0.21,
-              f'{share:.1%} over {len(busy)} plays, modelled {model:.1%} over the same window')
+              f"{share:.1%} over {len(busy)} plays ({', '.join(f'{u / (w * 1e6):.2%}' for u, w in busy)}), modelled {model:.1%} over the same window")
     rig.check('worst song: the music task within a point of the cost model', 0 <= share and abs(share - model) <= 0.01,
               f'{share:.1%} measured, {model:.1%} modelled', severity='warn')
     rig.check(f'worst song: each of {len(plays)} plays streamed its 6 s without an underrun',
@@ -4172,8 +4290,8 @@ HISTORY_MENU_ROW, SESSION_MENU_ROW = MENU_ROWS.index('History'), MENU_ROWS.index
 
 # Controls::Page::Settings, Edit, Battery (the Device page) and History; Setting::About, the row that opens Device.
 SETTINGS_PAGE, EDIT_PAGE, BATTERY_PAGE, HISTORY_PAGE, ABOUT_ROW = '5', '6', '4', '3', '12'
-# The Settings rows top to bottom (Controls::ORDER, then Back as SETTING_COUNT), six to a page.
-SETTINGS_ORDER = ['2', '8', '5', '7', '6', '3', '0', '10', '16', '9', '15', '1', '4', '13', '14', '12', '11', '17']
+# The Settings rows top to bottom (Controls::ORDER, then Back as SETTING_COUNT), six to a page and Back under the last.
+SETTINGS_ORDER = ['2', '8', '5', '7', '6', '17', '3', '9', '0', '10', '16', '15', '1', '4', '13', '14', '12', '11', '18']
 SETTINGS_PAGE_ROWS = 6
 
 
@@ -4243,7 +4361,7 @@ def about_page(rig):
     key(rig, 'b', 1.0)
     u = ui_state(rig)
     rig.check('hold B returns to the Device row too', u.get('page') == SETTINGS_PAGE and u.get('setting') == ABOUT_ROW, str(u))
-    pages = [SETTINGS_ORDER[i] for i in range(0, len(SETTINGS_ORDER), SETTINGS_PAGE_ROWS)]
+    pages = [SETTINGS_ORDER[i] for i in range(0, len(SETTINGS_ORDER) - 1, SETTINGS_PAGE_ROWS)]
     turned = []
     for _ in pages:
         key(rig, 'o', 0.3)
@@ -5799,6 +5917,7 @@ SCENARIOS = {
     'effect_times': effect_frame_times,
     'loaded_effects': loaded_effects,
     'loaded_store': loaded_store,
+    'splash': splash_screen,
     'restore_partial': restore_partial,
     'effect_times_low': effect_frame_times_low,
     'effect_stages': effect_stage_times,

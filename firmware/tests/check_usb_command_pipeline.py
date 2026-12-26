@@ -104,7 +104,7 @@ struct LineRx {
   }
   void clear(){*this=LineRx{name};}
 };
-static LineRx restoreRx{"restore_start"},themeRx{"theme_start"},milestoneRx{"milestone_start"},effectRx{"effect_start"};
+static LineRx restoreRx{"restore_start"},themeRx{"theme_start"},milestoneRx{"milestone_start"},effectRx{"effect_start"},splashRx{"splash_start"};
 static void startRestore(){restoreRx.start(millis());}
 static void finishRestore(const Snapshot &){act("restore_done");}
 namespace Themes {struct Request {static constexpr unsigned BYTES=44;};}
@@ -123,6 +123,10 @@ static void effectReply(){}
 static void listEffects(){act("effect_list");}
 static void startEffectRequest(){effectRx.start(millis());}
 static void finishEffectRequest(const Snapshot &){act("effect_done");}
+static void listSplash(){act("splash_list");}
+static void startSplashRequest(){splashRx.start(millis());}
+static void endSplashRequest(){splashRx.cancel();}
+static void runSplashRequest(const Snapshot &){act("splash_done");}
 namespace Appearance {enum class Effect:uint8_t{Orbit};inline bool drawn(unsigned d){return d<6;}inline bool celebrates(unsigned d){return drawn(d);}}
 static Appearance::Effect celebrationEffect(){return Appearance::Effect::Orbit;}
 static void previewBestEffect(Appearance::Effect){act("effect");}
@@ -161,7 +165,7 @@ static uint32_t loopRng=11;
 static void pass(){pollCommands(Snapshot{});loopRng=loopRng*1664525u+1013904223u;clockMs+=5+(loopRng>>24)%31;}
 static void send(const std::string &bytes){for(char c:bytes)Serial.input.push_back(c);while(Serial.available())pass();}
 static void idle(unsigned ms){for(unsigned t=0;t<ms;t+=5)pass();}
-static void reset(){acted.clear();Serial.input.clear();Serial.output.clear();restoreRx.clear();themeRx.clear();milestoneRx.clear();effectRx.clear();controls.page=Controls::Page::Main;captureBlocked=false;idle(100);}
+static void reset(){acted.clear();Serial.input.clear();Serial.output.clear();restoreRx.clear();themeRx.clear();milestoneRx.clear();effectRx.clear();splashRx.clear();controls.page=Controls::Page::Main;captureBlocked=false;idle(100);}
 static unsigned harmful() {
   unsigned n=0;
   for(auto &[what,count]:acted)
@@ -175,15 +179,15 @@ int main() {
     reset();
     for(unsigned burst=0;burst<12;++burst) {
       std::string bytes;
-      if(burst%3==1)bytes+="OSxgiaodhceQEqbnutyzvwjsLTMU"[next()%28];
+      if(burst%3==1)bytes+="OSxgiaodhceQEqbnutyzvwjsLTMUBD"[next()%30];
       bytes+=char(0x80|next());
       for(unsigned i=0;i<2048;++i) {
         const uint8_t r=next();
-        if(r<10)bytes+=std::string("OOSSxxnnggaa\n")+"OSxgiaodhceQEqbnutyzvwjsLTMU"[next()%28]+"\n";
-        else if(r<18)bytes+=std::string(1,"PpKC"[r%4])+"OSxgiaodhceQEqbnutyzvwjsLTMU"[next()%28]+"\n";
+        if(r<10)bytes+=std::string("OOSSxxnnggaa\n")+"OSxgiaodhceQEqbnutyzvwjsLTMUBD"[next()%30]+"\n";
+        else if(r<18)bytes+=std::string(1,"PpKC"[r%4])+"OSxgiaodhceQEqbnutyzvwjsLTMUBD"[next()%30]+"\n";
         else bytes+=char(next());
       }
-      if(burst%3==2)bytes+=std::string("\n")+"OSxgiaodhceQEqbnutyzvwjsLTMU"[next()%28];
+      if(burst%3==2)bytes+=std::string("\n")+"OSxgiaodhceQEqbnutyzvwjsLTMUBD"[next()%30];
       send(bytes);idle(60+next());
     }
     if(harmful()){for(auto &[w,n]:acted)std::cerr<<w<<"="<<n<<"\n";}
@@ -212,6 +216,11 @@ int main() {
   reset();send("F\n");idle(50);assert(acted["effect_list"]==1);
   reset();send("X\n");idle(50);assert(acted["effect_start"]==1 && effectRx.active());
   send("TExYAQAA\n.\n");idle(50);assert(!effectRx.active() && effectRx.completed==1 && effectRx.text=="TExYAQAA\n" && !effectRx.errors);
+  // The splash screen: B says what it is, D takes one framed request, the same way.
+  reset();send("B\n");idle(50);assert(acted["splash_list"]==1);
+  reset();send("D\n");idle(50);assert(acted["splash_start"]==1 && splashRx.active());
+  send("TExTAQAA\n.\n");idle(50);assert(!splashRx.active() && acted["splash_done"]==1 && splashRx.text=="TExTAQAA\n" && !splashRx.errors);
+  reset();send("xxBxxDxx");idle(50);assert(!acted.count("splash_list") && !acted.count("splash_start"));
   reset();send("xxFxxXxx");idle(50);assert(!acted.count("effect_list") && !acted.count("effect_start"));
   std::cout<<"updater: K backup and R restore lines intact\n";
   // A host that stalls past a transfer's 15 s timeout (a throttled tab), then
@@ -223,7 +232,7 @@ int main() {
   {
     const std::string line=std::string("KRCpPQUJDRA0KRCpPQUJDRA0KRCpPQUJDRA0KRCpPQUJDRA0")+"KRCpPQUJDRA0KRCpPQUJDRA0KRCpPQUJDRA0KRCpPQUJDRA0";
     struct Transfer {const char *opener;LineRx *rx;};
-    for(const Transfer &t:{Transfer{"R",&restoreRx},Transfer{"T\n",&themeRx},Transfer{"U\n",&milestoneRx},Transfer{"X\n",&effectRx}}) {
+    for(const Transfer &t:{Transfer{"R",&restoreRx},Transfer{"T\n",&themeRx},Transfer{"U\n",&milestoneRx},Transfer{"X\n",&effectRx},Transfer{"D\n",&splashRx}}) {
       // Shapes 0-3 stall between lines (the receiver holds no partial line),
       // 4-5 inside one. After the timeout the host sends: 0 its next line,
       // 1 that line in pieces of 64 and 33, 2 several lines and ".", 3 several
@@ -291,7 +300,7 @@ int main() {
 def main():
     source = SOURCE.read_text()
     bodies = "\n".join(function(source, name) for name in
-                       ("pollRestore", "pollThemeRequest", "pollMilestoneRequest", "pollEffectRequest",
+                       ("pollRestore", "pollThemeRequest", "pollMilestoneRequest", "pollEffectRequest", "pollSplashRequest",
                         "runUsbCommand", "pollCommands"))
     with tempfile.TemporaryDirectory(prefix="launchlab-usb-commands-") as temp:
         for hil in (0, 1):

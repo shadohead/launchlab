@@ -84,7 +84,7 @@ class DeviceError(RuntimeError):
 
 # A guarded USB command alone on its line, a letter or `E`/`g` with its digits
 # (usb_command_guard.h, which also lists the letters).
-GUARDED_COMMAND = re.compile(rb'^[OSxgiaodhceQEqbnutyzvwjsLTMUFXmAYWVGJZI][0-9]*\n$')
+GUARDED_COMMAND = re.compile(rb'^[OSxgiaodhceQEqbnutyzvwjsLTMUFXmAYWVGJZIBD][0-9]*\n$')
 # The guard runs one only after 20 ms of input quiet on the device's clock: the
 # 0.20.7 smoke lost a tap A and a song preview sent straight after a status
 # read. The device takes in a line only when the loop gets to it (after the
@@ -461,13 +461,15 @@ class Device:
                 block[line.tag] = line.f
             return block
 
-    def snapshot(self, timeout=10):
+    def snapshot(self, timeout=10, panel=False):
+        """The frame buffer's picture (`v`), or with `panel` what the panel itself holds
+        (`!panel`): the splash screen is drawn past the frame buffer."""
         with self.cond:
             before = len(self.snapshots)
         # A letter counts only after 20 ms of quiet (usb_commands.h), and the
         # status asked for just before may still be on its way out.
         time.sleep(0.1)
-        self.write('v')
+        self.write('!panel\n' if panel else 'v')
         deadline = time.monotonic() + timeout
         with self.cond:
             while len(self.snapshots) == before:
